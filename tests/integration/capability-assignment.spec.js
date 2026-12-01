@@ -11,7 +11,9 @@
  * the duration of this spec: its refusals can only come from the assigner check.
  * Since `@wxyc/shared` 12.20.0 (wxyc-shared#784) a `musicDirector` member role may
  * assign `reviews_beta` and nothing else, so with the flag that one write succeeds.
- * `test_dj1` keeps no flag and is refused at either layer.
+ * `test_dj1` keeps no flag and is refused at either layer. The last block clears the
+ * flag to show the plugin, not the guard, refuses an unflagged music director's
+ * `reviews_beta` write, then restores it.
  *
  * Audit rows are written after the response finishes, so row assertions poll.
  */
@@ -237,5 +239,52 @@ describe('capability assignment (BS#3570)', () => {
   test('rejects a non-array capabilities value with 400', async () => {
     const res = await post('stationManager', '/admin/create-user', createPayload('webmaster'));
     expect(res.status).toBe(400);
+  });
+
+  // The guard admits a music director's reviews_beta write (@wxyc/shared 12.22.0, BS#3813), so without the admin
+  // flag the only thing refusing it is the admin plugin. This pins that second gate: in production no music director
+  // carries the flag, and the write must stop at the plugin's 403 with nothing stored.
+  describe('a music director without the admin flag', () => {
+    let unflaggedCookie;
+
+    beforeAll(async () => {
+      await sql.unsafe(`UPDATE auth_user SET role = NULL WHERE username = 'test_music_director'`);
+      unflaggedCookie = (await signInAs(authBaseUrl, 'test_music_director')).cookie;
+    });
+
+    afterAll(async () => {
+      // Restore the flag the enclosing beforeAll set, so rows declared after this block see the same caller.
+      await sql.unsafe(`UPDATE auth_user SET role = 'admin' WHERE username = 'test_music_director'`);
+    });
+
+    const postUnflagged = (path, body) =>
+      fetch(`${authBaseUrl}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: unflaggedCookie },
+        body: JSON.stringify(body),
+      });
+
+    test.each([
+      ['/admin/update-user', 'YOU_ARE_NOT_ALLOWED_TO_UPDATE_USERS'],
+      ['/admin/create-user', 'YOU_ARE_NOT_ALLOWED_TO_CREATE_USERS'],
+    ])(
+      'is refused by the admin plugin on %s when sending reviews_beta, and nothing is written',
+      async (route, code) => {
+        if (route === '/admin/update-user') {
+          const targetId = await seedTarget();
+          const res = await postUnflagged(route, { userId: targetId, data: { capabilities: ['reviews_beta'] } });
+          expect(res.status).toBe(403);
+          expect((await res.json()).code).toBe(code);
+          expect(await storedCapabilities(targetId)).toEqual([]);
+        } else {
+          const payload = createPayload(['reviews_beta']);
+          const res = await postUnflagged(route, payload);
+          expect(res.status).toBe(403);
+          expect((await res.json()).code).toBe(code);
+          const rows = await sql.unsafe(`SELECT id FROM auth_user WHERE email = $1`, [payload.email.toLowerCase()]);
+          expect(rows).toHaveLength(0);
+        }
+      }
+    );
   });
 });

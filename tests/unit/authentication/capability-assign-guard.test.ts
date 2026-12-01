@@ -64,6 +64,29 @@ describe('assertCanAssignCapabilities', () => {
     }
   });
 
+  // A music director's update-user writes, as stored -> requested: removing reviews_beta is as allowed as adding it,
+  // an editor the caller could not grant may ride along unchanged, and removing that editor is refused.
+  it.each([
+    [['reviews_beta'], [], true],
+    [['reviews_beta', 'editor'], ['editor'], true],
+    [['reviews_beta', 'editor'], [], false],
+  ])('musicDirector changing %j to %j -> allowed=%s', async (current, requested, allowed) => {
+    const outcome = assertCanAssignCapabilities(
+      UPDATE,
+      bodyFor(UPDATE, requested),
+      actorWith(),
+      depsFor('musicDirector', current)
+    );
+    if (allowed) {
+      await expect(outcome).resolves.toBeUndefined();
+    } else {
+      await expect(outcome).rejects.toMatchObject({
+        statusCode: 403,
+        body: { code: 'CAPABILITY_ASSIGNMENT_FORBIDDEN' },
+      });
+    }
+  });
+
   it('refuses a removal the caller could not have granted', async () => {
     await expect(
       assertCanAssignCapabilities(UPDATE, bodyFor(UPDATE, []), actorWith(), depsFor('musicDirector', ['webmaster']))
