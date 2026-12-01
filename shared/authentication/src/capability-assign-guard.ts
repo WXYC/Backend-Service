@@ -21,7 +21,7 @@ const isCapability = (name: string): name is Capability => (CAPABILITIES as read
  * Refuse (403) a capabilities write whose added or removed capabilities the
  * caller may not assign, using `canAssignCapability` from `@wxyc/shared`
  * (`CAPABILITY_ASSIGNERS`: a station manager assigns any of them, a music
- * director only `reviews_beta`). The single check for every route in
+ * director only `reviews_beta`, and a `webmaster` holder `editor`). The single check for every route in
  * `CAPABILITY_WRITE_PATHS`; a capability the policy does not know is refused unless
  * the caller is a station manager. A request that does not touch `data.capabilities`, passes through; one
  * with `data.capabilities` and no resolved session is refused (401). Exported as a pure
