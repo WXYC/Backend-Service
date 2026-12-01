@@ -98,6 +98,8 @@ describe('lml-client policy', () => {
         'album-metadata-reask': 5,
         // BS#1442: the extended-column fill, its own label so its reads are attributable.
         'album-metadata-extended-fill': 5,
+        // BS#3793: the release picker's pin write, an MD waiting on Save; class 3's 8 s covers LML's get_release check.
+        'release-picker-set-pin': 3,
       };
       for (const [caller, expectedClass] of Object.entries(expected) as [LmlCaller, LmlCallerClass][]) {
         expect(resolveLmlPolicy(caller).class).toBe(expectedClass);

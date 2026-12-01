@@ -94,7 +94,22 @@ describe('resolveDiscogsReleasePrefill', () => {
       genres: ['Rock'],
       styles: ['Folk, World, & Country'],
       artwork_url: 'https://img.discogs.com/doga.jpg',
+      track_count: 0,
     });
+  });
+
+  // BS#3793: the release picker's preview shows how many tracks the release has.
+  const track = (position: string) => ({ position, title: `Track ${position}`, artists: [] });
+  it.each([
+    [0, []],
+    [1, [track('A1')]],
+    [3, [track('A1'), track('A2'), track('B1')]],
+  ])('reports track_count %i for the release tracklist', async (count, tracklist) => {
+    mockGetRelease.mockResolvedValue({ ...fullRelease, tracklist });
+
+    const prefill = await resolveDiscogsReleasePrefill(249504);
+
+    expect(prefill?.track_count).toBe(count);
   });
 
   it('coerces the Discogs "year unknown" sentinel (0) to null', async () => {
@@ -134,6 +149,7 @@ describe('resolveDiscogsReleasePrefill', () => {
       genres: [],
       styles: [],
       artwork_url: null,
+      track_count: 0,
     });
   });
 

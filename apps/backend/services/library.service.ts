@@ -2605,6 +2605,8 @@ export type DiscogsReleasePrefill = {
   genres: string[];
   styles: string[];
   artwork_url: string | null;
+  /** Tracks on the release's tracklist; the release picker's preview shows it (BS#3793). */
+  track_count: number;
 };
 
 /**
@@ -2641,6 +2643,7 @@ export async function resolveDiscogsReleasePrefill(releaseId: number): Promise<D
     genres: release.genres ?? [],
     styles: release.styles ?? [],
     artwork_url: filterSpacerGif(release.artwork_url),
+    track_count: release.tracklist.length,
   };
 }
 

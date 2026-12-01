@@ -122,11 +122,16 @@ const REPO_ROOT = resolve(__dirname, '..');
 const POLICY_PATH = resolve(REPO_ROOT, 'shared/lml-client/src/policy.ts');
 const INDEX_PATH = resolve(REPO_ROOT, 'shared/lml-client/src/index.ts');
 
-// The 12 caller-aware `@wxyc/lml-client` exports, split by whether `caller`
+// The 13 caller-aware `@wxyc/lml-client` exports, split by whether `caller`
 // is REQUIRED at the type level (see this file's header doc). Deliberately
 // excludes `resolveIdentity`, `refreshForIdentities`, `validateTrackOnRelease`
 // — none of the three accept a `caller` parameter at all.
-const TYPE_REQUIRED_METHODS = new Set(['bulkLookupMetadata', 'searchLibrary', 'checkStreamingAvailability']);
+const TYPE_REQUIRED_METHODS = new Set([
+  'bulkLookupMetadata',
+  'searchLibrary',
+  'checkStreamingAvailability',
+  'setReleasePin',
+]);
 const TYPE_OPTIONAL_METHODS = new Set([
   'lookupMetadata',
   'lookupBySong',
