@@ -8,9 +8,10 @@
  * The admin plugin only admits users carrying the global `admin` flag, which
  * only station managers get, so a non-manager would be refused by the plugin
  * even without the check. `test_music_director` is therefore given the flag for
- * the duration of this spec: its refusals can only come from the assigner check
- * (a `musicDirector` member role is not in `CAPABILITY_ASSIGNERS`). `test_dj1`
- * keeps no flag and is refused at either layer.
+ * the duration of this spec: its refusals can only come from the assigner check.
+ * Since `@wxyc/shared` 12.20.0 (wxyc-shared#784) a `musicDirector` member role may
+ * assign `reviews_beta` and nothing else, so with the flag that one write succeeds.
+ * `test_dj1` keeps no flag and is refused at either layer.
  *
  * Audit rows are written after the response finishes, so row assertions poll.
  */
@@ -110,12 +111,14 @@ describe('capability assignment (BS#3570)', () => {
   });
 
   const table = [];
-  for (const [caller, allowed] of [
-    ['stationManager', true],
-    ['musicDirector', false],
-    ['dj', false],
-  ]) {
+  const assignable = {
+    stationManager: CAPABILITIES,
+    musicDirector: ['reviews_beta'],
+    dj: [],
+  };
+  for (const [caller, capabilities] of Object.entries(assignable)) {
     for (const capability of CAPABILITIES) {
+      const allowed = capabilities.includes(capability);
       table.push([caller, '/admin/update-user', capability, allowed]);
       table.push([caller, '/admin/create-user', capability, allowed]);
     }
