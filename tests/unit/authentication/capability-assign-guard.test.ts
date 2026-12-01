@@ -29,8 +29,9 @@ const bodyFor = (path: string, capabilities: unknown) =>
     : { userId: 'dj-1', data: { capabilities } };
 
 describe('assertCanAssignCapabilities', () => {
-  // caller role x added capability x route -> allowed / refused. Only a station manager assigns
-  // editor, webmaster and reviews_beta; a webmaster-capability holder may also assign editor.
+  // caller role x added capability x route -> allowed / refused. A station manager assigns editor,
+  // webmaster and reviews_beta; a music director assigns reviews_beta only (@wxyc/shared 12.20.0,
+  // wxyc-shared#784); a webmaster-capability holder may also assign editor.
   const table: Array<[string, string, string[], string, boolean]> = [
     ['stationManager', 'editor', [], UPDATE, true],
     ['stationManager', 'webmaster', [], UPDATE, true],
@@ -40,10 +41,10 @@ describe('assertCanAssignCapabilities', () => {
     ['stationManager', 'reviews_beta', [], CREATE, true],
     ['musicDirector', 'editor', [], UPDATE, false],
     ['musicDirector', 'webmaster', [], UPDATE, false],
-    ['musicDirector', 'reviews_beta', [], UPDATE, false],
+    ['musicDirector', 'reviews_beta', [], UPDATE, true],
     ['musicDirector', 'editor', [], CREATE, false],
     ['musicDirector', 'webmaster', [], CREATE, false],
-    ['musicDirector', 'reviews_beta', [], CREATE, false],
+    ['musicDirector', 'reviews_beta', [], CREATE, true],
     ['dj', 'reviews_beta', [], UPDATE, false],
     ['dj', 'reviews_beta', [], CREATE, false],
     ['musicDirector', 'editor', ['webmaster'], UPDATE, true],

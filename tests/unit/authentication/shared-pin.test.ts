@@ -11,8 +11,8 @@ const installedVersion = (): string => {
 };
 
 describe('@wxyc/shared pin', () => {
-  it('resolves the 12.11.0 release', () => {
-    expect(installedVersion()).toBe('12.11.0');
+  it('resolves the 12.22.0 release', () => {
+    expect(installedVersion()).toBe('12.22.0');
   });
 
   it('exposes the specialty-show DTO values', () => {
