@@ -232,11 +232,29 @@ export class LmlLookupCoordinator {
         return result;
       })
       .finally(() => {
-        this.inflight.delete(key);
+        // Only this lookup's own entry: after a `clear()` a newer lookup may own the key (BS#3793).
+        if (this.inflight.get(key)?.promise === settle) {
+          this.inflight.delete(key);
+        }
       });
     this.inflight.set(key, { promise: settle });
 
     return this.applyTrustGate(await settle, options);
+  }
+
+  /**
+   * Drop every cached response and every in-flight entry, so the next lookup
+   * for any key goes back to LML. For the Discogs release picker (BS#3793):
+   * after an MD changes a record's release, nothing may keep serving the old one.
+   *
+   * A lookup already in flight still settles for its own waiters and, until
+   * B2's generation counter lands (BS#3794), can still write its old answer
+   * into the cache after the clear. It can no longer remove a newer lookup's
+   * in-flight entry.
+   */
+  clear(): void {
+    this.inflight.clear();
+    this.cache.clear();
   }
 
   /**
@@ -305,8 +323,5 @@ export const lmlLookupCoordinator = new LmlLookupCoordinator();
  * `@wxyc/lml-client`.
  */
 export function _resetLmlLookupCoordinatorForTest(): void {
-  // eslint-disable-next-line @typescript-eslint/dot-notation
-  (lmlLookupCoordinator['inflight'] as Map<string, InFlightEntry>).clear();
-  // eslint-disable-next-line @typescript-eslint/dot-notation
-  (lmlLookupCoordinator['cache'] as LRUCache<string, LookupResponse>).clear();
+  lmlLookupCoordinator.clear();
 }

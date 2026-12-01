@@ -15,6 +15,8 @@ import type {
   EntityResolveResponse,
   LibrarySearchResponse,
   LookupResponse,
+  ReleasePinWriteRequest,
+  ReleasePinWriteResponse,
   StreamingCheckResponse,
 } from '@wxyc/shared/dtos';
 
@@ -34,6 +36,9 @@ export type {
   LookupRequest,
   LookupResponse,
   LookupResultItem,
+  ReleasePin,
+  ReleasePinWriteRequest,
+  ReleasePinWriteResponse,
   StreamingCheckResponse,
   StreamingSourceMatch,
   StreamingCheckSources,
@@ -168,6 +173,22 @@ export class LmlAuthError extends LmlClientError {
   constructor(message: string, statusCode: 401 | 403) {
     super(message, statusCode);
     this.name = 'LmlAuthError';
+  }
+}
+
+/**
+ * LML refused a release pin write (`setReleasePin`, BS#3793): 409 when the pin
+ * would not bind, so nothing was written, or 422 when the request fails
+ * validation (the release does not resolve, an out-of-range id). `reason` is
+ * LML's own message, which the release picker shows the music director.
+ */
+export class LmlReleasePinRefusedError extends LmlClientError {
+  constructor(
+    public readonly reason: string,
+    statusCode: 409 | 422
+  ) {
+    super(`LML refused the release pin: ${reason}`, statusCode);
+    this.name = 'LmlReleasePinRefusedError';
   }
 }
 
@@ -719,7 +740,26 @@ function resolveCallBudgetMs(
   return callBudgetMs ?? policyBudgetMs;
 }
 
-async function lmlFetch(path: string, init?: RequestInit, timeoutMs?: number): Promise<Response> {
+/**
+ * Per-request overrides for `lmlFetch`, used only by `setReleasePin` (BS#3793).
+ *
+ * - `apiKey`: sent as the bearer instead of `LML_API_KEY`, for this request
+ *   only. The caller must resolve it itself and refuse when it is missing;
+ *   `lmlFetch` never falls back to the shared key once an override is given.
+ * - `acceptStatuses`: non-2xx statuses returned to the caller instead of
+ *   thrown, so it can read LML's error body (the 409 reason).
+ */
+interface LmlFetchOverrides {
+  apiKey?: string;
+  acceptStatuses?: readonly number[];
+}
+
+async function lmlFetch(
+  path: string,
+  init?: RequestInit,
+  timeoutMs?: number,
+  overrides?: LmlFetchOverrides
+): Promise<Response> {
   const url = `${getBaseUrl()}${path}`;
   const controller = new AbortController();
   // Per-call override lets user-visible read paths (e.g. the rotation tracks
@@ -733,7 +773,7 @@ async function lmlFetch(path: string, init?: RequestInit, timeoutMs?: number): P
   // Merge LML_API_KEY bearer header at the single chokepoint. LML rolls auth
   // out gradually (LML_REQUIRE_AUTH defaults false on the server), so sending
   // the header before the flag flips is harmless.
-  const apiKey = process.env.LML_API_KEY;
+  const apiKey = overrides?.apiKey ?? process.env.LML_API_KEY;
   const headers: Record<string, string> = { ...((init?.headers as Record<string, string>) ?? {}) };
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
@@ -746,7 +786,7 @@ async function lmlFetch(path: string, init?: RequestInit, timeoutMs?: number): P
       signal: controller.signal,
     });
 
-    if (!response.ok) {
+    if (!response.ok && !overrides?.acceptStatuses?.includes(response.status)) {
       // BS#1094 Layer 3: classify 401/403 distinctly from every other
       // status. Everything else keeps the pre-existing mapping (5xx -> 502,
       // other 4xx verbatim).
@@ -2069,6 +2109,53 @@ export async function getPinnedTracklists(
     );
   }
   return results as PinnedTracklistsResult[];
+}
+
+/**
+ * Pin a library record to a Discogs release: LML's
+ * `PUT /api/v1/library-release-override/{legacy_release_id}` (LML#1522,
+ * wxyc-shared#787), the Discogs release picker's write (BS#3790).
+ *
+ * Sent with `LML_PIN_WRITER_API_KEY`, the dedicated pin-writer key, never the
+ * shared `LML_API_KEY`, which LML answers with 403 here. An unset or empty
+ * pin-writer key is refused before any request is made.
+ *
+ * The answer's `binds` says whether the record's next lookup uses the pin; a
+ * caller reports success only when it is `true`. A 409 (the pin would not
+ * bind, nothing written) or 422 (validation) throws
+ * `LmlReleasePinRefusedError` carrying LML's reason; 401/403 throw
+ * `LmlAuthError`; other failures map as in every LML call.
+ *
+ * @param legacyReleaseId - The record's `library.legacy_release_id`, NOT `library.id`
+ * @param request - The release, the `md-<user id>` source and an optional note
+ * @param options - The caller label, required
+ */
+export async function setReleasePin(
+  legacyReleaseId: number,
+  request: ReleasePinWriteRequest,
+  options: { caller: LmlCaller }
+): Promise<ReleasePinWriteResponse> {
+  const apiKey = process.env.LML_PIN_WRITER_API_KEY;
+  if (!apiKey) {
+    throw new LmlClientError('LML_PIN_WRITER_API_KEY is not set, so the release pin cannot be written', 500);
+  }
+  const response = await lmlFetch(
+    `/api/v1/library-release-override/${legacyReleaseId}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    },
+    policyForCaller(options.caller)?.timeoutMs,
+    { apiKey, acceptStatuses: [409, 422] }
+  );
+  if (response.status === 409 || response.status === 422) {
+    const body = (await response.json().catch(() => null)) as { message?: unknown } | null;
+    const reason =
+      typeof body?.message === 'string' && body.message ? body.message : `LML refused the pin (${response.status})`;
+    throw new LmlReleasePinRefusedError(reason, response.status);
+  }
+  return (await response.json()) as ReleasePinWriteResponse;
 }
 
 /**

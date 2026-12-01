@@ -49,6 +49,7 @@ const ALLOWLISTED_KEYS = [
   'POSTHOG_SECRET_KEY',
   'POSTHOG_FLAGS_API_KEY',
   'DB_HOST_OVERRIDE',
+  'LML_PIN_WRITER_API_KEY',
 ] as const;
 
 describe('set-ec2-env-var.yml allowlist', () => {
