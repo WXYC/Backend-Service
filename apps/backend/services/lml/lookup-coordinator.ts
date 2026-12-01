@@ -226,7 +226,9 @@ export class LmlLookupCoordinator {
         // `degraded_reason: 'upstream_unavailable'` describes LML's own
         // load — equally true for every caller — and keeps caching as
         // before.
-        if (!isCallerRelativeDegradation(result)) {
+        // BS#3793: only while this lookup still owns the key. After a `clear()` it does not, so an answer
+        // fetched before the clear can neither land in the emptied cache nor overwrite a newer lookup's.
+        if (!isCallerRelativeDegradation(result) && this.inflight.get(key)?.promise === settle) {
           this.cache.set(key, result);
         }
         return result;
@@ -247,10 +249,15 @@ export class LmlLookupCoordinator {
    * for any key goes back to LML. For the Discogs release picker (BS#3793):
    * after an MD changes a record's release, nothing may keep serving the old one.
    *
-   * A lookup already in flight still settles for its own waiters and, until
-   * B2's generation counter lands (BS#3794), can still write its old answer
-   * into the cache after the clear. It can no longer remove a newer lookup's
-   * in-flight entry.
+   * A lookup already in flight when `clear()` runs still answers the callers
+   * that joined it before the clear, with what LML said then. It writes
+   * nothing to the cache and cannot remove a newer lookup's in-flight entry:
+   * both are done only while the lookup still owns its key. So once `clear()`
+   * returns, no lookup started before it reaches a later caller.
+   *
+   * It empties the whole cache. Keys are normalized client text (artist,
+   * album, song), not record ids, so one record's entries cannot be picked
+   * out here.
    */
   clear(): void {
     this.inflight.clear();

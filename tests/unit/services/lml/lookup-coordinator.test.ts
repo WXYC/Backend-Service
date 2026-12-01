@@ -651,8 +651,6 @@ describe('LmlLookupCoordinator', () => {
       const newer = coord.lookup('Juana Molina', 'DOGA', undefined, { caller: 'proxy-album-metadata' });
 
       // A failed lookup writes nothing to the cache, so only the in-flight map decides what happens next.
-      // (A successful old lookup can still write its answer back after a clear; B2's generation counter
-      // closes that, BS#3794.)
       settlers[0].reject(new Error('old lookup failed'));
       await expect(old).rejects.toThrow('old lookup failed');
       // Still coalesces into the newer lookup rather than starting a third.
@@ -661,6 +659,37 @@ describe('LmlLookupCoordinator', () => {
 
       settlers[1].resolve(fakeResponse('https://i.discogs.com/new.jpg'));
       expect(await joined).toBe(await newer);
+    });
+
+    it('an old lookup that settles after the newer one does not overwrite the fresh cache entry', async () => {
+      const coord = new LmlLookupCoordinator();
+      const resolvers = pending();
+      const old = coord.lookup('Juana Molina', 'DOGA', undefined, { caller: 'proxy-album-metadata' });
+      coord.clear();
+      const newer = coord.lookup('Juana Molina', 'DOGA', undefined, { caller: 'proxy-album-metadata' });
+
+      const fresh = fakeResponse('https://i.discogs.com/new.jpg');
+      resolvers[1](fresh);
+      await newer;
+      resolvers[0](fakeResponse('https://i.discogs.com/old.jpg'));
+      await old;
+
+      expect(await coord.lookup('Juana Molina', 'DOGA', undefined, { caller: 'library-track-search' })).toBe(fresh);
+      expect(mockLookupMetadata).toHaveBeenCalledTimes(2);
+    });
+
+    it('an old lookup that settles after a clear, with no newer lookup, caches nothing', async () => {
+      const coord = new LmlLookupCoordinator();
+      const resolvers = pending();
+      const old = coord.lookup('Juana Molina', 'DOGA', undefined, { caller: 'proxy-album-metadata' });
+      coord.clear();
+      resolvers[0](fakeResponse('https://i.discogs.com/old.jpg'));
+      await old;
+
+      const next = coord.lookup('Juana Molina', 'DOGA', undefined, { caller: 'library-track-search' });
+      expect(mockLookupMetadata).toHaveBeenCalledTimes(2);
+      resolvers[1](fakeResponse('https://i.discogs.com/new.jpg'));
+      await next;
     });
   });
 });

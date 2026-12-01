@@ -8,7 +8,7 @@
  * LML's reason so the music director can be told why.
  */
 
-import { describe, it, expect, jest, beforeEach, afterAll } from '@jest/globals';
+import { describe, it, expect, jest, beforeEach, afterEach, afterAll } from '@jest/globals';
 
 const mockFetch = jest.fn<typeof global.fetch>();
 global.fetch = mockFetch;
@@ -16,7 +16,9 @@ global.fetch = mockFetch;
 import {
   LmlAuthError,
   LmlClientError,
+  LmlReleasePinOutcomeUnknownError,
   LmlReleasePinRefusedError,
+  RELEASE_PIN_WRITE_TIMEOUT_MS,
   getRelease,
   setReleasePin,
   type ReleasePinWriteResponse,
@@ -138,5 +140,73 @@ describe('setReleasePin', () => {
     await expect(outcome).rejects.toBeInstanceOf(errorClass);
     await expect(outcome).rejects.toMatchObject({ statusCode });
     await expect(outcome).rejects.not.toBeInstanceOf(LmlReleasePinRefusedError);
+  });
+  it('keeps the validation errors from a 422 body in the reason', async () => {
+    respond(422, {
+      message: 'Request validation failed',
+      details: {
+        errors: [
+          { loc: ['body', 'source'], msg: "String should match pattern '^md-'" },
+          { loc: ['body', 'discogs_release_id'], msg: 'Input should be greater than 0' },
+        ],
+      },
+    });
+
+    await expect(setReleasePin(39541, REQUEST, { caller: 'release-picker-set-pin' })).rejects.toMatchObject({
+      statusCode: 422,
+      reason:
+        "Request validation failed: body.source: String should match pattern '^md-'; body.discogs_release_id: Input should be greater than 0",
+    });
+  });
+
+  it.each([0, -1, 1.5, 2147483648, Number.NaN])(
+    'refuses legacy release id %p without a request (LML takes a positive int4)',
+    async (legacyReleaseId) => {
+      const outcome = setReleasePin(legacyReleaseId, REQUEST, { caller: 'release-picker-set-pin' });
+
+      await expect(outcome).rejects.toBeInstanceOf(LmlClientError);
+      await expect(outcome).rejects.toMatchObject({ statusCode: 400 });
+      expect(mockFetch).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([401, 403])('a %i says the pin-writer key was the one refused', async (status) => {
+    respond(status, { message: 'This key may not write release pins' });
+
+    await expect(setReleasePin(39541, REQUEST, { caller: 'release-picker-set-pin' })).rejects.toThrow(
+      /LML_PIN_WRITER_API_KEY/
+    );
+  });
+
+  describe('timeout', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+      // A request that never answers, and fails only when its signal aborts.
+      mockFetch.mockImplementation(
+        (_url, init) =>
+          new Promise<globalThis.Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            );
+          })
+      );
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('waits past the caller class timeout, then reports the outcome as unknown', async () => {
+      const outcome = setReleasePin(39541, REQUEST, { caller: 'release-picker-set-pin' });
+      const settled = jest.fn();
+      outcome.then(settled, settled);
+
+      await jest.advanceTimersByTimeAsync(8_001);
+      expect(settled).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(RELEASE_PIN_WRITE_TIMEOUT_MS);
+      await expect(outcome).rejects.toBeInstanceOf(LmlReleasePinOutcomeUnknownError);
+      await expect(outcome).rejects.toMatchObject({ statusCode: 504 });
+    });
   });
 });
