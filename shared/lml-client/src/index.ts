@@ -177,6 +177,19 @@ export class LmlAuthError extends LmlClientError {
 }
 
 /**
+ * A release pin write (`setReleasePin`, BS#3793) timed out on the client, so
+ * whether LML wrote the pin is unknown: LML may still commit it after the
+ * client gave up. Re-read the record's pin before reporting success or
+ * failure. 504, like any other LML timeout.
+ */
+export class LmlReleasePinOutcomeUnknownError extends LmlClientError {
+  constructor(message: string) {
+    super(message, 504);
+    this.name = 'LmlReleasePinOutcomeUnknownError';
+  }
+}
+
+/**
  * LML refused a release pin write (`setReleasePin`, BS#3793): 409 when the pin
  * would not bind, so nothing was written, or 422 when the request fails
  * validation (the release does not resolve, an out-of-range id). `reason` is
@@ -744,8 +757,10 @@ function resolveCallBudgetMs(
  * Per-request overrides for `lmlFetch`, used only by `setReleasePin` (BS#3793).
  *
  * - `apiKey`: sent as the bearer instead of `LML_API_KEY`, for this request
- *   only. The caller must resolve it itself and refuse when it is missing;
- *   `lmlFetch` never falls back to the shared key once an override is given.
+ *   only. Once the key is present in the overrides, `lmlFetch` never falls
+ *   back to `LML_API_KEY`, even when its value is undefined or empty: it then
+ *   sends no `Authorization` header. The caller still refuses a missing key
+ *   itself (as `setReleasePin` does), so the request is never sent.
  * - `acceptStatuses`: non-2xx statuses returned to the caller instead of
  *   thrown, so it can read LML's error body (the 409 reason).
  */
@@ -773,7 +788,7 @@ async function lmlFetch(
   // Merge LML_API_KEY bearer header at the single chokepoint. LML rolls auth
   // out gradually (LML_REQUIRE_AUTH defaults false on the server), so sending
   // the header before the flag flips is harmless.
-  const apiKey = overrides?.apiKey ?? process.env.LML_API_KEY;
+  const apiKey = overrides && 'apiKey' in overrides ? overrides.apiKey : process.env.LML_API_KEY;
   const headers: Record<string, string> = { ...((init?.headers as Record<string, string>) ?? {}) };
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
@@ -2112,48 +2127,99 @@ export async function getPinnedTracklists(
 }
 
 /**
+ * Client timeout for `setReleasePin`, longer than class 3's 8 s.
+ *
+ * LML's PUT checks the release through `get_release`, and on a discogs-cache
+ * miss that is a live Discogs call with a 10 s client timeout
+ * (`httpx.AsyncClient(..., timeout=10.0)`, library-metadata-lookup
+ * `discogs/service.py` `_make_client`), retried on 429
+ * (`discogs_max_retries`, default 5, sleeps capped at 60 s). 25 s covers two
+ * full Discogs attempts and the database upsert, and stays inside the
+ * backend's 35 s request timeout. A write still running at that point ends as
+ * `LmlReleasePinOutcomeUnknownError`, not as a failure.
+ */
+export const RELEASE_PIN_WRITE_TIMEOUT_MS = 25_000;
+
+/** LML's `legacy_release_id` path parameter is a Postgres `integer`. */
+const MAX_INT4 = 2_147_483_647;
+
+/** LML's error body: `{message, details?}`; a 422 lists `details.errors` as `{loc, msg}`. */
+function releasePinRefusalReason(body: unknown, status: number): string {
+  const { message, details } = (body ?? {}) as { message?: unknown; details?: { errors?: unknown } };
+  const base = typeof message === 'string' && message ? message : `LML refused the pin (${status})`;
+  const errors = Array.isArray(details?.errors) ? (details.errors as { loc?: unknown; msg?: unknown }[]) : [];
+  const listed = errors
+    .filter((e) => typeof e?.msg === 'string')
+    .map((e) => (Array.isArray(e.loc) ? `${e.loc.join('.')}: ${String(e.msg)}` : String(e.msg)));
+  return listed.length > 0 ? `${base}: ${listed.join('; ')}` : base;
+}
+
+/**
  * Pin a library record to a Discogs release: LML's
  * `PUT /api/v1/library-release-override/{legacy_release_id}` (LML#1522,
  * wxyc-shared#787), the Discogs release picker's write (BS#3790).
  *
  * Sent with `LML_PIN_WRITER_API_KEY`, the dedicated pin-writer key, never the
  * shared `LML_API_KEY`, which LML answers with 403 here. An unset or empty
- * pin-writer key is refused before any request is made.
+ * pin-writer key, or a legacy id that is not a positive int4, is refused
+ * before any request is made.
  *
- * The answer's `binds` says whether the record's next lookup uses the pin; a
- * caller reports success only when it is `true`. A 409 (the pin would not
- * bind, nothing written) or 422 (validation) throws
- * `LmlReleasePinRefusedError` carrying LML's reason; 401/403 throw
- * `LmlAuthError`; other failures map as in every LML call.
+ * Outcomes:
+ * - The answer's `binds` says whether the record's next lookup uses the pin;
+ *   a caller reports success only when it is `true`.
+ * - 409 (the pin would not bind, nothing written) or 422 (validation):
+ *   `LmlReleasePinRefusedError`, carrying LML's reason and any validation
+ *   errors.
+ * - 401/403: `LmlAuthError` naming `LML_PIN_WRITER_API_KEY`.
+ * - No answer within `RELEASE_PIN_WRITE_TIMEOUT_MS`:
+ *   `LmlReleasePinOutcomeUnknownError`; the pin may have been written.
+ * - Anything else maps as in every LML call.
  *
  * @param legacyReleaseId - The record's `library.legacy_release_id`, NOT `library.id`
  * @param request - The release, the `md-<user id>` source and an optional note
- * @param options - The caller label, required
+ * @param _options - The caller label, required so the write is attributable
+ *   (`release-picker-set-pin`); the timeout is this function's own, not the
+ *   class default
  */
 export async function setReleasePin(
   legacyReleaseId: number,
   request: ReleasePinWriteRequest,
-  options: { caller: LmlCaller }
+  _options: { caller: LmlCaller }
 ): Promise<ReleasePinWriteResponse> {
   const apiKey = process.env.LML_PIN_WRITER_API_KEY;
   if (!apiKey) {
     throw new LmlClientError('LML_PIN_WRITER_API_KEY is not set, so the release pin cannot be written', 500);
   }
-  const response = await lmlFetch(
-    `/api/v1/library-release-override/${legacyReleaseId}`,
-    {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    },
-    policyForCaller(options.caller)?.timeoutMs,
-    { apiKey, acceptStatuses: [409, 422] }
-  );
+  if (!Number.isInteger(legacyReleaseId) || legacyReleaseId < 1 || legacyReleaseId > MAX_INT4) {
+    throw new LmlClientError(`legacy release id ${legacyReleaseId} is not a positive int4`, 400);
+  }
+  let response: Response;
+  try {
+    response = await lmlFetch(
+      `/api/v1/library-release-override/${legacyReleaseId}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+      },
+      RELEASE_PIN_WRITE_TIMEOUT_MS,
+      { apiKey, acceptStatuses: [409, 422] }
+    );
+  } catch (err) {
+    if (err instanceof LmlAuthError) {
+      throw new LmlAuthError(`LML refused LML_PIN_WRITER_API_KEY: ${err.message}`, err.statusCode as 401 | 403);
+    }
+    // lmlFetch maps only its own AbortController firing to a 504.
+    if (err instanceof LmlClientError && err.statusCode === 504) {
+      throw new LmlReleasePinOutcomeUnknownError(
+        `No answer from LML within ${RELEASE_PIN_WRITE_TIMEOUT_MS} ms; the pin for legacy release ${legacyReleaseId} may have been written`
+      );
+    }
+    throw err;
+  }
   if (response.status === 409 || response.status === 422) {
-    const body = (await response.json().catch(() => null)) as { message?: unknown } | null;
-    const reason =
-      typeof body?.message === 'string' && body.message ? body.message : `LML refused the pin (${response.status})`;
-    throw new LmlReleasePinRefusedError(reason, response.status);
+    const body: unknown = await response.json().catch(() => null);
+    throw new LmlReleasePinRefusedError(releasePinRefusalReason(body, response.status), response.status);
   }
   return (await response.json()) as ReleasePinWriteResponse;
 }
