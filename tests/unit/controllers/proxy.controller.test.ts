@@ -1910,6 +1910,229 @@ describe('proxy.controller', () => {
         expect(result.discogsReleaseId).toBe(777);
       });
 
+      it('incomplete artwork-only stub (artwork_url set, discogs_url and tracklist null): falls through to LML and preserves persisted fields', async () => {
+        // July 2026 backfill rows (6,151 in prod, e.g. Man or Astroman? / 1000X)
+        // carry a Discogs artwork_url + apple_music_url but NULL discogs_url and
+        // NULL tracklist. Treating them as a terminal local hit hides tracklists
+        // and release metadata that LML already has.
+        mockLookupAlbumMetadataById.mockResolvedValue({
+          artwork_url: 'https://i.discogs.com/persisted-cover.jpg',
+          discogs_url: null,
+          release_year: null,
+          spotify_url: null,
+          apple_music_url: 'https://music.apple.com/us/album/1000x/1121360676',
+          youtube_music_url: null,
+          bandcamp_url: null,
+          soundcloud_url: null,
+          artist_bio: null,
+          artist_wikipedia_url: null,
+          discogs_artist_id: null,
+          label: null,
+          full_release_date: null,
+          genres: null,
+          styles: null,
+          tracklist: null,
+          artist_image_url: null,
+          bio_tokens: null,
+        });
+        mockLookupMetadata.mockResolvedValue({
+          results: [
+            {
+              library_item: { id: 29934, title: '1000X', artist: 'Man or Astroman?', call_number: '', library_url: '' },
+              artwork: {
+                release_id: 2174214,
+                release_url: 'https://www.discogs.com/release/2174214',
+                artwork_url: 'https://i.discogs.com/lml-cover.jpg',
+                album: '1000X',
+                artist: 'Man or Astroman?',
+                confidence: 1.0,
+                release_year: 1997,
+                label: 'Touch and Go',
+                genres: ['Rock'],
+                styles: ['Surf'],
+                discogs_artist_id: 324420,
+                tracklist: [
+                  { position: '1', title: 'The Miracle Of Genuine Pyrex', duration: '1:55', artists: [] },
+                  { position: '2', title: 'Specify Gravity', duration: '2:10', artists: [] },
+                ],
+              },
+            },
+          ],
+          search_type: 'direct',
+          song_not_found: false,
+          found_on_compilation: false,
+        });
+
+        const req = {
+          query: { artistName: 'Man or Astroman?', releaseTitle: '1000X' },
+        } as unknown as Request;
+        const res = createMockRes();
+
+        await getAlbumMetadata(req, res as Response, mockNext);
+
+        expect(mockLookupMetadata).toHaveBeenCalledTimes(1);
+        expect(res.status).toHaveBeenCalledWith(200);
+        const result = (res.json as jest.Mock).mock.calls[0][0];
+        expect(result.discogsUrl).toBe('https://www.discogs.com/release/2174214');
+        expect(result.discogsReleaseId).toBe(2174214);
+        expect(result.releaseYear).toBe(1997);
+        expect(result.label).toBe('Touch and Go');
+        expect(result.tracklist).toEqual([
+          { position: '1', title: 'The Miracle Of Genuine Pyrex', duration: '1:55' },
+          { position: '2', title: 'Specify Gravity', duration: '2:10' },
+        ]);
+        // Persisted apple_music_url survives when LML omits it.
+        expect(result.appleMusicUrl).toBe('https://music.apple.com/us/album/1000x/1121360676');
+      });
+
+      it('incomplete artwork-only stub: preserves persisted artworkUrl if LML returns no artwork or throws', async () => {
+        mockLookupAlbumMetadataById.mockResolvedValue({
+          artwork_url: 'https://i.discogs.com/persisted-cover.jpg',
+          discogs_url: null,
+          release_year: null,
+          spotify_url: null,
+          apple_music_url: 'https://music.apple.com/us/album/1000x/1121360676',
+          youtube_music_url: null,
+          bandcamp_url: null,
+          soundcloud_url: null,
+          artist_bio: null,
+          artist_wikipedia_url: null,
+          discogs_artist_id: null,
+          label: null,
+          full_release_date: null,
+          genres: null,
+          styles: null,
+          tracklist: null,
+          artist_image_url: null,
+          bio_tokens: null,
+        });
+        mockLookupMetadata.mockResolvedValueOnce({
+          results: [
+            {
+              library_item: { id: 29934, title: '1000X', artist: 'Man or Astroman?', call_number: '', library_url: '' },
+              artwork: {
+                release_id: 2174214,
+                release_url: 'https://www.discogs.com/release/2174214',
+                artwork_url: null,
+                album: '1000X',
+                artist: 'Man or Astroman?',
+                confidence: 1.0,
+                tracklist: [{ position: '1', title: 'The Miracle Of Genuine Pyrex', duration: null, artists: [] }],
+              },
+            },
+          ],
+          search_type: 'direct',
+          song_not_found: false,
+          found_on_compilation: false,
+        });
+
+        const req = {
+          query: { artistName: 'Man or Astroman?', releaseTitle: '1000X Coverless' },
+        } as unknown as Request;
+        const res = createMockRes();
+        await getAlbumMetadata(req, res as Response, mockNext);
+
+        const result = (res.json as jest.Mock).mock.calls[0][0];
+        expect(result.artworkUrl).toBe('https://i.discogs.com/persisted-cover.jpg');
+        expect(result.tracklist).toEqual([{ position: '1', title: 'The Miracle Of Genuine Pyrex' }]);
+
+        // When LML throws on a stub, still respond 200 with persisted artwork + Apple URL.
+        mockLookupMetadata.mockRejectedValueOnce(new Error('LML timeout'));
+        const reqErr = {
+          query: { artistName: 'Man or Astroman?', releaseTitle: '1000X Timeout' },
+        } as unknown as Request;
+        const resErr = createMockRes();
+        await getAlbumMetadata(reqErr, resErr as Response, mockNext);
+
+        expect(resErr.status).toHaveBeenCalledWith(200);
+        const errResult = (resErr.json as jest.Mock).mock.calls[0][0];
+        expect(errResult.artworkUrl).toBe('https://i.discogs.com/persisted-cover.jpg');
+        expect(errResult.appleMusicUrl).toBe('https://music.apple.com/us/album/1000x/1121360676');
+      });
+
+      it('incomplete artwork-only stub: does not clobber persisted releaseYear or non-Discogs mzstatic rows', async () => {
+        // Stub with persisted release_year: LML returning release_year=0 must NOT erase it.
+        mockLookupAlbumMetadataById.mockResolvedValueOnce({
+          artwork_url: 'https://i.discogs.com/persisted-cover.jpg',
+          discogs_url: null,
+          release_year: 1997,
+          spotify_url: null,
+          apple_music_url: 'https://music.apple.com/us/album/1000x/1121360676',
+          youtube_music_url: null,
+          bandcamp_url: null,
+          soundcloud_url: null,
+          artist_bio: null,
+          artist_wikipedia_url: null,
+          discogs_artist_id: null,
+          label: null,
+          full_release_date: null,
+          genres: null,
+          styles: null,
+          tracklist: null,
+          artist_image_url: null,
+          bio_tokens: null,
+        });
+        mockLookupMetadata.mockResolvedValueOnce({
+          results: [
+            {
+              library_item: { id: 29934, title: '1000X', artist: 'Man or Astroman?', call_number: '', library_url: '' },
+              artwork: {
+                release_id: 2174214,
+                release_url: 'https://www.discogs.com/release/2174214',
+                artwork_url: null,
+                release_year: 0,
+                album: '1000X',
+                artist: 'Man or Astroman?',
+                confidence: 1.0,
+                tracklist: [{ position: '1', title: 'The Miracle Of Genuine Pyrex', duration: null, artists: [] }],
+              },
+            },
+          ],
+          search_type: 'direct',
+          song_not_found: false,
+          found_on_compilation: false,
+        });
+
+        const reqYear = { query: { artistName: 'Man or Astroman?', releaseTitle: '1000X Year' } } as unknown as Request;
+        const resYear = createMockRes();
+        await getAlbumMetadata(reqYear, resYear as Response, mockNext);
+        const yearResult = (resYear.json as jest.Mock).mock.calls[0][0];
+        expect(yearResult.releaseYear).toBe(1997);
+        expect(yearResult.tracklist).toEqual([{ position: '1', title: 'The Miracle Of Genuine Pyrex' }]);
+
+        // Non-Discogs synthetic Apple Music row (mzstatic cover, discogs_url null):
+        // must stay a local cache hit without calling LML.
+        mockLookupMetadata.mockClear();
+        mockLookupAlbumMetadataById.mockResolvedValueOnce({
+          artwork_url: 'https://is1-ssl.mzstatic.com/image/thumb/Music/cover.jpg',
+          discogs_url: null,
+          release_year: 2024,
+          spotify_url: null,
+          apple_music_url: 'https://music.apple.com/us/album/non-discogs/999',
+          youtube_music_url: null,
+          bandcamp_url: null,
+          soundcloud_url: null,
+          artist_bio: null,
+          artist_wikipedia_url: null,
+          discogs_artist_id: null,
+          label: null,
+          full_release_date: null,
+          genres: null,
+          styles: null,
+          tracklist: null,
+          artist_image_url: null,
+          bio_tokens: null,
+        });
+
+        const reqApple = { query: { artistName: 'Apple Only', releaseTitle: 'Non Discogs' } } as unknown as Request;
+        const resApple = createMockRes();
+        await getAlbumMetadata(reqApple, resApple as Response, mockNext);
+        expect(mockLookupMetadata).not.toHaveBeenCalled();
+        const appleResult = (resApple.json as jest.Mock).mock.calls[0][0];
+        expect(appleResult.artworkUrl).toBe('https://is1-ssl.mzstatic.com/image/thumb/Music/cover.jpg');
+        expect(appleResult.releaseYear).toBe(2024);
+      });
+
       it('falls through to LML when the local lookup throws (DB blip should not 500 the request)', async () => {
         // Without this guard a transient pool-exhaust / statement_timeout
         // / RDS failover would propagate to the global error handler and
