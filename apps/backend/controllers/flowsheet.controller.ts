@@ -1,7 +1,12 @@
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { Request, RequestHandler, Response } from 'express';
 import { Mutex } from 'async-mutex';
 import { getErrorReporter } from '@wxyc/observability';
 import { NewFSEntry as FullNewFSEntry, FSEntry, Show, ShowDJ } from '@wxyc/database';
+import * as flowsheetExportService from '../services/flowsheet-export.service.js';
+
+const gzipAsync = promisify(gzip);
 
 // play_order is computed by the service layer, not provided by controllers
 type NewFSEntry = Omit<FullNewFSEntry, 'play_order'>;
@@ -1978,4 +1983,82 @@ export const getShowInfo: RequestHandler<object, unknown, object, { show_id: str
     ...adjacentShows,
     entries: projectEntriesV2(entries),
   });
+};
+
+// ---------------------------------------------------------------------------
+// GET /flowsheet/export — allowlisted keyset-paginated NDJSON export
+// ---------------------------------------------------------------------------
+
+/**
+ * Stream one keyset-paginated NDJSON page of `flowsheet`, `shows`,
+ * `specialty_shows`, or `rotation` for the read-only catalog-explorer service.
+ * Gated to `catalog: ['read']` (same least-privilege service account as
+ * `/library/catalog`). Returns `X-Export-Row-Count` and (when more pages exist)
+ * `X-Next-Cursor`.
+ */
+export const exportFlowsheet: RequestHandler = async (req, res) => {
+  const tableParam = req.query.table;
+  if (!flowsheetExportService.isExportableTable(tableParam)) {
+    throw new WxycError(
+      `Invalid table parameter; expected one of: ${flowsheetExportService.EXPORTABLE_TABLES.join(', ')}`,
+      400
+    );
+  }
+
+  const rawAfterId = req.query.after_id;
+  let afterId = 0;
+  if (rawAfterId !== undefined && rawAfterId !== '') {
+    if (typeof rawAfterId !== 'string' || !/^\d+$/.test(rawAfterId)) {
+      throw new WxycError('Bad Request: after_id must be a non-negative integer', 400);
+    }
+    afterId = Number.parseInt(rawAfterId, 10);
+    if (afterId > INT4_MAX) {
+      throw new WxycError(`Bad Request: after_id must be between 0 and ${INT4_MAX}`, 400);
+    }
+  }
+
+  let rawLimit: string | undefined;
+  if (req.query.limit !== undefined && req.query.limit !== '') {
+    if (typeof req.query.limit !== 'string') {
+      throw new WxycError('Bad Request: limit must be a positive integer', 400);
+    }
+    rawLimit = req.query.limit;
+  }
+  const limit = parseBoundedInt(
+    rawLimit,
+    'limit',
+    flowsheetExportService.DEFAULT_EXPORT_LIMIT,
+    flowsheetExportService.MAX_EXPORT_LIMIT
+  );
+
+  let maxId: number | undefined;
+  if (req.query.max_id !== undefined && req.query.max_id !== '') {
+    if (typeof req.query.max_id !== 'string') {
+      throw new WxycError('Bad Request: max_id must be a positive integer', 400);
+    }
+    maxId = parseBoundedInt(req.query.max_id, 'max_id', 1, INT4_MAX);
+  }
+
+  const page = await flowsheetExportService.getExportPage(tableParam, afterId, limit, maxId);
+  const acceptsGzip = req.acceptsEncodings('gzip') === 'gzip';
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Accept-Encoding');
+  res.setHeader('X-Export-Row-Count', String(page.rowCount));
+  if (page.nextCursor !== null) {
+    res.setHeader('X-Next-Cursor', String(page.nextCursor));
+  }
+
+  if (acceptsGzip) {
+    const compressed = await gzipAsync(Buffer.from(page.ndjson, 'utf-8'));
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', compressed.length);
+    res.status(200).end(compressed);
+    return;
+  }
+
+  const body = Buffer.from(page.ndjson, 'utf-8');
+  res.setHeader('Content-Length', body.length);
+  res.status(200).end(body);
 };

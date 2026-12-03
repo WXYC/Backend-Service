@@ -88,6 +88,10 @@ export const ALLOWLIST = new Map([
   ],
   ['shared/database/src/schema.ts', 'column declaration.'],
   ['apps/backend/services/flowsheet.service.ts', 'READS only: selection + result mapping. No writes.'],
+  [
+    'apps/backend/services/flowsheet-export.service.ts',
+    'READS only: explicit column-exclusion policy (never selected or written).',
+  ],
 ]);
 
 const PATTERN = /\blegacy_entry_id:/;
