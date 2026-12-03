@@ -1972,7 +1972,7 @@ describe('proxy.controller', () => {
 
         expect(mockLookupMetadata).toHaveBeenCalledTimes(1);
         expect(res.status).toHaveBeenCalledWith(200);
-        const result = (res.json as jest.Mock).mock.calls[0][0];
+        const result = (res.json as jest.Mock).mock.calls[0][0] as Record<string, unknown>;
         expect(result.discogsUrl).toBe('https://www.discogs.com/release/2174214');
         expect(result.discogsReleaseId).toBe(2174214);
         expect(result.releaseYear).toBe(1997);
@@ -2032,7 +2032,7 @@ describe('proxy.controller', () => {
         const res = createMockRes();
         await getAlbumMetadata(req, res as Response, mockNext);
 
-        const result = (res.json as jest.Mock).mock.calls[0][0];
+        const result = (res.json as jest.Mock).mock.calls[0][0] as Record<string, unknown>;
         expect(result.artworkUrl).toBe('https://i.discogs.com/persisted-cover.jpg');
         expect(result.tracklist).toEqual([{ position: '1', title: 'The Miracle Of Genuine Pyrex' }]);
 
@@ -2045,7 +2045,7 @@ describe('proxy.controller', () => {
         await getAlbumMetadata(reqErr, resErr as Response, mockNext);
 
         expect(resErr.status).toHaveBeenCalledWith(200);
-        const errResult = (resErr.json as jest.Mock).mock.calls[0][0];
+        const errResult = (resErr.json as jest.Mock).mock.calls[0][0] as Record<string, unknown>;
         expect(errResult.artworkUrl).toBe('https://i.discogs.com/persisted-cover.jpg');
         expect(errResult.appleMusicUrl).toBe('https://music.apple.com/us/album/1000x/1121360676');
       });
@@ -2096,7 +2096,7 @@ describe('proxy.controller', () => {
         const reqYear = { query: { artistName: 'Man or Astroman?', releaseTitle: '1000X Year' } } as unknown as Request;
         const resYear = createMockRes();
         await getAlbumMetadata(reqYear, resYear as Response, mockNext);
-        const yearResult = (resYear.json as jest.Mock).mock.calls[0][0];
+        const yearResult = (resYear.json as jest.Mock).mock.calls[0][0] as Record<string, unknown>;
         expect(yearResult.releaseYear).toBe(1997);
         expect(yearResult.tracklist).toEqual([{ position: '1', title: 'The Miracle Of Genuine Pyrex' }]);
 
@@ -2128,7 +2128,7 @@ describe('proxy.controller', () => {
         const resApple = createMockRes();
         await getAlbumMetadata(reqApple, resApple as Response, mockNext);
         expect(mockLookupMetadata).not.toHaveBeenCalled();
-        const appleResult = (resApple.json as jest.Mock).mock.calls[0][0];
+        const appleResult = (resApple.json as jest.Mock).mock.calls[0][0] as Record<string, unknown>;
         expect(appleResult.artworkUrl).toBe('https://is1-ssl.mzstatic.com/image/thumb/Music/cover.jpg');
         expect(appleResult.releaseYear).toBe(2024);
       });
