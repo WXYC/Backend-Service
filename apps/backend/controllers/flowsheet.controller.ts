@@ -2017,7 +2017,13 @@ export const exportFlowsheet: RequestHandler = async (req, res) => {
     }
   }
 
-  const rawLimit = typeof req.query.limit === 'string' && req.query.limit !== '' ? req.query.limit : undefined;
+  let rawLimit: string | undefined;
+  if (req.query.limit !== undefined && req.query.limit !== '') {
+    if (typeof req.query.limit !== 'string') {
+      throw new WxycError('Bad Request: limit must be a positive integer', 400);
+    }
+    rawLimit = req.query.limit;
+  }
   const limit = parseBoundedInt(
     rawLimit,
     'limit',
