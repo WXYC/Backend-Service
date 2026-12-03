@@ -471,6 +471,32 @@ function buildLocalMetadataResponse(persisted: PersistedAlbumMetadata): Record<s
 }
 
 /**
+ * True when a persisted `album_metadata` row is an incomplete Discogs
+ * artwork-only stub (e.g., from the July 2026 Apple Music backfill): it
+ * carries a Discogs cover (`artwork_url` on `discogs.com`, not spacer.gif)
+ * proving a Discogs match exists, yet has neither `discogs_url` nor
+ * `tracklist`. Treating such a stub as a terminal local hit hides tracklists,
+ * release year, label, genres, and styles from clients even when LML already
+ * has them.
+ *
+ * Non-Discogs synthetic rows (e.g., Apple `mzstatic` artwork with no Discogs
+ * release) and genuine no-match / catch-arm rows (`artwork_url` null) return
+ * false and stay local cache hits (BS#1331).
+ */
+function isIncompleteArtworkStub(persisted: PersistedAlbumMetadata): boolean {
+  const artworkUrl = filterSpacerGif(persisted.artwork_url);
+  if (!artworkUrl || persisted.discogs_url || (persisted.tracklist && persisted.tracklist.length > 0)) {
+    return false;
+  }
+  try {
+    const host = new URL(artworkUrl).hostname.toLowerCase();
+    return host === 'discogs.com' || host.endsWith('.discogs.com');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Extract the Discogs release id from a canonical release URL
  * (`https://www.discogs.com/release/{id}` or
  * `https://www.discogs.com/release/{id}-{slug}`). Returns `undefined`
@@ -693,9 +719,10 @@ export const getAlbumMetadata: RequestHandler<object, unknown, unknown, AlbumMet
       cacheable = false;
     }
 
+    const needsLmlFallback = !persisted || isIncompleteArtworkStub(persisted);
     if (persisted) Object.assign(metadata, buildLocalMetadataResponse(persisted));
 
-    if (!persisted) {
+    if (needsLmlFallback) {
       let artwork: DiscogsMatchResult | undefined;
       try {
         const lookupResponse: LookupResponse = await lmlLookupCoordinator.lookup(artistName, releaseTitle, trackTitle, {
@@ -708,17 +735,40 @@ export const getAlbumMetadata: RequestHandler<object, unknown, unknown, AlbumMet
       }
 
       if (artwork) {
-        populateCommonMetadataFields(metadata, artwork);
-        populateReleaseMetadata(metadata, {
-          year: artwork.release_year,
-          genres: artwork.genres,
-          styles: artwork.styles,
-          label: artwork.label,
-          artist_id: artwork.discogs_artist_id,
-          released: artwork.full_release_date,
-          tracklist: artwork.tracklist,
-          artwork_url: artwork.artwork_url,
-        });
+        if (persisted) {
+          // Overlay LML fields without clobbering any non-empty persisted
+          // fields (e.g. persisted appleMusicUrl, artworkUrl, releaseYear, or
+          // direct streaming URLs) when LML returns partial/synthetic/degraded data.
+          const lmlOverlay: Record<string, unknown> = {};
+          populateCommonMetadataFields(lmlOverlay, artwork);
+          populateReleaseMetadata(lmlOverlay, {
+            year: artwork.release_year,
+            genres: artwork.genres,
+            styles: artwork.styles,
+            label: artwork.label,
+            artist_id: artwork.discogs_artist_id,
+            released: artwork.full_release_date,
+            tracklist: artwork.tracklist,
+            artwork_url: artwork.artwork_url,
+          });
+          for (const [key, value] of Object.entries(lmlOverlay)) {
+            if (value !== undefined && metadata[key] === undefined) {
+              metadata[key] = value;
+            }
+          }
+        } else {
+          populateCommonMetadataFields(metadata, artwork);
+          populateReleaseMetadata(metadata, {
+            year: artwork.release_year,
+            genres: artwork.genres,
+            styles: artwork.styles,
+            label: artwork.label,
+            artist_id: artwork.discogs_artist_id,
+            released: artwork.full_release_date,
+            tracklist: artwork.tracklist,
+            artwork_url: artwork.artwork_url,
+          });
+        }
       }
     }
 
