@@ -284,6 +284,12 @@ export const ALL_LML_CALLERS = [
   // `getPinnedTracklists`). Class 5, not 3: a discogs-cache miss retries the
   // live Discogs API past class 3's 8 s. Its own label so its reads are attributable.
   'album-metadata-extended-fill',
+  // BS#3793: the Discogs release picker's pin write (`setReleasePin`). Class 3
+  // for attribution: an MD is waiting on Save. Neither class 3's 8 s nor its
+  // null-on-timeout fallback applies: the write uses its own
+  // `RELEASE_PIN_WRITE_TIMEOUT_MS`, and a timeout is
+  // `LmlReleasePinOutcomeUnknownError`, since LML may still commit the pin.
+  'release-picker-set-pin',
 ] as const;
 
 export type LmlCaller = (typeof ALL_LML_CALLERS)[number];
@@ -327,6 +333,7 @@ const CALLER_CLASS: Record<LmlCaller, LmlCallerClass> = {
   'album-metadata-bio-fill': 5,
   'album-metadata-reask': 5,
   'album-metadata-extended-fill': 5,
+  'release-picker-set-pin': 3,
   'concerts-genre-enrichment': 5,
   'concerts-artist-lml-resolver': 5,
   'rotation-release-id-backfill': 5,

@@ -121,6 +121,7 @@ describe('getDiscogsReleasePrefill', () => {
     genres: ['Rock'],
     styles: [],
     artwork_url: null,
+    track_count: 12,
   };
 
   it('returns 200 with the prefill for a valid release URL', async () => {

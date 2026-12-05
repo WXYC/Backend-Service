@@ -2605,7 +2605,33 @@ export type DiscogsReleasePrefill = {
   genres: string[];
   styles: string[];
   artwork_url: string | null;
+  /** Tracks on the release's tracklist; the release picker's preview shows it (BS#3793). */
+  track_count: number;
 };
+
+/**
+ * Count a Discogs tracklist's playable tracks, as LML sends the tracklist.
+ *
+ * - A heading row ('Side A') has an empty `position` on both of LML's paths
+ *   (`discogs/service.py` builds `position=t.get("position", "")` from the
+ *   API; `discogs/cache_service.py` reads `row["position"] or ""`), so it is
+ *   not counted.
+ * - An index track ('Suite' over its movements): on the cache path it is a
+ *   row of its own followed by its sub-tracks as sibling rows
+ *   (discogs-xml-converter#58), so a row whose next row extends its position
+ *   with a separator or a lowercase letter ('2' then '2a', 'A1' then 'A1.1')
+ *   is the index and not counted. On the API path LML drops `sub_tracks`, so
+ *   the index counts once if it has a position.
+ */
+function countPlayableTracks(tracklist: { position: string }[]): number {
+  return tracklist.filter(({ position }, i) => {
+    if (position.trim() === '') {
+      return false;
+    }
+    const next = tracklist[i + 1]?.position ?? '';
+    return !(next.startsWith(position) && /^([.-]\w+|[a-z]+)$/.test(next.slice(position.length)));
+  }).length;
+}
 
 /**
  * Resolve a Discogs release id to prefill fields via LML
@@ -2641,6 +2667,7 @@ export async function resolveDiscogsReleasePrefill(releaseId: number): Promise<D
     genres: release.genres ?? [],
     styles: release.styles ?? [],
     artwork_url: filterSpacerGif(release.artwork_url),
+    track_count: countPlayableTracks(release.tracklist),
   };
 }
 

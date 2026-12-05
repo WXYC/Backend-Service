@@ -226,17 +226,42 @@ export class LmlLookupCoordinator {
         // `degraded_reason: 'upstream_unavailable'` describes LML's own
         // load — equally true for every caller — and keeps caching as
         // before.
-        if (!isCallerRelativeDegradation(result)) {
+        // BS#3793: only while this lookup still owns the key. After a `clear()` it does not, so an answer
+        // fetched before the clear can neither land in the emptied cache nor overwrite a newer lookup's.
+        if (!isCallerRelativeDegradation(result) && this.inflight.get(key)?.promise === settle) {
           this.cache.set(key, result);
         }
         return result;
       })
       .finally(() => {
-        this.inflight.delete(key);
+        // Only this lookup's own entry: after a `clear()` a newer lookup may own the key (BS#3793).
+        if (this.inflight.get(key)?.promise === settle) {
+          this.inflight.delete(key);
+        }
       });
     this.inflight.set(key, { promise: settle });
 
     return this.applyTrustGate(await settle, options);
+  }
+
+  /**
+   * Drop every cached response and every in-flight entry, so the next lookup
+   * for any key goes back to LML. For the Discogs release picker (BS#3793):
+   * after an MD changes a record's release, nothing may keep serving the old one.
+   *
+   * A lookup already in flight when `clear()` runs still answers the callers
+   * that joined it before the clear, with what LML said then. It writes
+   * nothing to the cache and cannot remove a newer lookup's in-flight entry:
+   * both are done only while the lookup still owns its key. So once `clear()`
+   * returns, no lookup started before it reaches a later caller.
+   *
+   * It empties the whole cache. Keys are normalized client text (artist,
+   * album, song), not record ids, so one record's entries cannot be picked
+   * out here.
+   */
+  clear(): void {
+    this.inflight.clear();
+    this.cache.clear();
   }
 
   /**
@@ -305,8 +330,5 @@ export const lmlLookupCoordinator = new LmlLookupCoordinator();
  * `@wxyc/lml-client`.
  */
 export function _resetLmlLookupCoordinatorForTest(): void {
-  // eslint-disable-next-line @typescript-eslint/dot-notation
-  (lmlLookupCoordinator['inflight'] as Map<string, InFlightEntry>).clear();
-  // eslint-disable-next-line @typescript-eslint/dot-notation
-  (lmlLookupCoordinator['cache'] as LRUCache<string, LookupResponse>).clear();
+  lmlLookupCoordinator.clear();
 }

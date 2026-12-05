@@ -39,6 +39,11 @@ flowsheet_route.get('/search', searchController.searchFlowsheetEndpoint);
 // misleading validator rather than a useful one.
 flowsheet_route.get('/range', flowsheetController.getEntriesInRange);
 
+// Allowlisted, keyset-paginated NDJSON export for catalog-explorer (PII-free
+// columns only, enforced by flowsheet-export.service.test.ts). Gated to
+// `catalog: ['read']` (same least-privilege service account as `/library/catalog`).
+flowsheet_route.get('/export', requirePermissions({ catalog: ['read'] }), flowsheetController.exportFlowsheet);
+
 flowsheet_route.get('/', flowsheetConditionalGet, flowsheetController.getEntries);
 
 flowsheet_route.post(

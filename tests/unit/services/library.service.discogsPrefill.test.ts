@@ -94,7 +94,28 @@ describe('resolveDiscogsReleasePrefill', () => {
       genres: ['Rock'],
       styles: ['Folk, World, & Country'],
       artwork_url: 'https://img.discogs.com/doga.jpg',
+      track_count: 0,
     });
+  });
+
+  // BS#3793: the release picker's preview shows how many tracks the release has.
+  // LML sends Discogs heading rows ('Side A') with an empty position on both its paths, and on its cache
+  // path an index track arrives as its own row followed by its sub-tracks (discogs-xml-converter#58).
+  const track = (position: string, title = `Track ${position}`) => ({ position, title, artists: [] });
+  it.each([
+    ['an empty tracklist', 0, []],
+    ['one track', 1, [track('A1')]],
+    ['three tracks', 3, [track('A1'), track('A2'), track('B1')]],
+    ['headings', 3, [track('', 'Side A'), track('A1'), track('A2'), track('', 'Side B'), track('B1')]],
+    ['an index track with lettered sub-tracks', 3, [track('1'), track('2', 'Suite'), track('2a'), track('2b')]],
+    ['an index track with dotted sub-tracks', 3, [track('A1', 'Suite'), track('A1.1'), track('A1.2'), track('A2')]],
+    ['numbers that share a prefix', 11, Array.from({ length: 11 }, (_, i) => track(String(i + 1)))],
+  ])('reports track_count for %s', async (_label, count, tracklist) => {
+    mockGetRelease.mockResolvedValue({ ...fullRelease, tracklist });
+
+    const prefill = await resolveDiscogsReleasePrefill(249504);
+
+    expect(prefill?.track_count).toBe(count);
   });
 
   it('coerces the Discogs "year unknown" sentinel (0) to null', async () => {
@@ -134,6 +155,7 @@ describe('resolveDiscogsReleasePrefill', () => {
       genres: [],
       styles: [],
       artwork_url: null,
+      track_count: 0,
     });
   });
 
