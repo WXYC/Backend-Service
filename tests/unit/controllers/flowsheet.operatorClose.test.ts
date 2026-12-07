@@ -541,6 +541,16 @@ describe('POST /flowsheet/shows/:id/force-end — operator-supplied ended_at', (
     ).rejects.toThrow("the show's start_time");
   });
 
+  // The other side of the 1 ms allowance: a floor 2 ms above start_time is an entry.
+  it('says the floor is the last logged entry when it is 2 ms above start_time', async () => {
+    mockResolveShowEndInstant.mockResolvedValue(new Date(openShow.start_time.getTime() + 2));
+    const { res } = createMockRes();
+
+    await expect(
+      forceEndShow(makeReq({}, { id: '1951164' }, { ended_at: '2026-08-20T17:59:59.000Z' }), res, next)
+    ).rejects.toThrow("the show's last logged entry");
+  });
+
   /**
    * A show with nothing logged has no last-entry instant, so
    * `resolveShowEndInstant` returns `start_time` and the floor degrades to the
@@ -553,6 +563,22 @@ describe('POST /flowsheet/shows/:id/force-end — operator-supplied ended_at', (
     await forceEndShow(makeReq({}, { id: '1951164' }, { ended_at: openShow.start_time.toISOString() }), res, next);
 
     expect(mockEndShow).toHaveBeenCalledWith(openShow, openShow.start_time);
+  });
+
+  /**
+   * BS#3807: the floor is the stored microsecond `start_time` rounded UP, but
+   * every API response lists `start_time` truncated to the millisecond. An
+   * operator who sends the listed `start_time` is 1 ms under the floor; that is
+   * the truncation, not a mistyped date, so the show closes at the floor.
+   */
+  it('accepts the listed (truncated) start_time when the floor is start_time rounded up, and stamps the floor', async () => {
+    const roundedUp = new Date(openShow.start_time.getTime() + 1);
+    mockResolveShowEndInstant.mockResolvedValue(roundedUp);
+    const { res } = createMockRes();
+
+    await forceEndShow(makeReq({}, { id: '1951164' }, { ended_at: openShow.start_time.toISOString() }), res, next);
+
+    expect(mockEndShow).toHaveBeenCalledWith(openShow, roundedUp);
   });
 
   it('400s an instant before start_time on a show with no logged entries', async () => {
