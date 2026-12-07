@@ -32,8 +32,8 @@
   },
   "dependencies": {
     "drizzle-orm": "^0.45.4",
-    "node-ssh": "^13.2.1",
-    "postgres": "^3.4.9"
+    "node-ssh": "^14.0.0",
+    "postgres": "^4.2.0"
   },
   "devDependencies": {
     "tsup": "^9.0.0",
