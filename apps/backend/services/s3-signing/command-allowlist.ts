@@ -103,16 +103,25 @@ const CLIENT_CLASSES = ['S3Client', 'CloudFrontClient'];
  * `import()` of `pkg` as the call itself, since each exposes every command.
  * A `require()` or `import()` whose specifier is not a plain string literal is
  * reported as `require(<computed>)` / `import(<computed>)`: it may name `pkg`.
- * Type-only imports and side-effect imports bind no command and are skipped.
+ * A subpath of `pkg` (`pkg/dist-cjs/...`) counts as `pkg`, `module.require()`
+ * counts as `require()`, and any `createRequire` is reported as such, since the
+ * loader it returns can name `pkg` under another name. Comments are stripped
+ * first, so a commented-out name or a comment mentioning `import()` is not
+ * read as code. Type-only imports, `typeof import(...)` and side-effect imports
+ * bind no command and are skipped. Still out of reach: a `require` aliased to
+ * another name (`const r = require; r(pkg)`).
  */
 export function undeclaredImports(source: string, pkg: string, declared: readonly string[]): string[] {
   const escaped = pkg.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-  const staticForm = `\\b(?:import|export)\\s+((?:[\\w$]+\\s*,\\s*)?(?:\\*(?:\\s+as\\s+[\\w$]+)?|\\{[^}]*\\})|[\\w$]+)\\s*from\\s*(['"])${escaped}\\2`;
-  const callForm = `(?<![.\\w$])(require|import)\\s*\\(\\s*(?:(['"])([^'"\\n]*)\\2\\s*\\))?`;
+  const code = source.replace(/\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, '');
+  const target = `${escaped}(?:/[^'"\\n]*)?`;
+  const clauseForm = `(?:[\\w$]+\\s*,\\s*)?(?:\\*(?:\\s*as\\s+[\\w$]+)?|\\{[^}]*\\})|[\\w$]+`;
+  const staticForm = `\\b(?:import|export)(?:\\s+|(?=[{*]))(${clauseForm})\\s*from\\s*(['"])${target}\\2`;
+  const callForm = `(?:(?<![.\\w$])(?<!\\btypeof\\s+)|(?<=\\bmodule\\s*\\.\\s*))(require|import)\\s*\\(\\s*(?:(['"])([^'"\\n]*)\\2\\s*\\))?`;
   const found: string[] = [];
-  for (const [, clause] of source.matchAll(new RegExp(staticForm, 'g'))) {
+  for (const [, clause] of code.matchAll(new RegExp(staticForm, 'g'))) {
     const bare = clause.replace(/\{[^}]*\}/, '');
-    const namespace = /\*(\s+as\s+[\w$]+)?/.exec(bare);
+    const namespace = /\*(\s*as\s+[\w$]+)?/.exec(bare);
     if (/[\w$]/.test(bare.replace(namespace?.[0] ?? '', ''))) {
       found.push('default');
     }
@@ -129,12 +138,15 @@ export function undeclaredImports(source: string, pkg: string, declared: readonl
       );
     }
   }
-  for (const [, fn, , specifier] of source.matchAll(new RegExp(callForm, 'g'))) {
+  for (const [, fn, , specifier] of code.matchAll(new RegExp(callForm, 'g'))) {
     if (specifier === undefined) {
       found.push(`${fn}(<computed>)`);
-    } else if (specifier === pkg) {
-      found.push(`${fn}('${pkg}')`);
+    } else if (specifier === pkg || specifier.startsWith(`${pkg}/`)) {
+      found.push(`${fn}('${specifier}')`);
     }
+  }
+  if (/\bcreateRequire\b/.test(code)) {
+    found.push('createRequire');
   }
   return found.filter(Boolean).filter((name) => !CLIENT_CLASSES.includes(name) && !declared.includes(name));
 }

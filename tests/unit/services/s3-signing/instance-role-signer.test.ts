@@ -544,6 +544,42 @@ describe('undeclaredImports', () => {
       ['require(<computed>)'],
     ],
     ['a computed dynamic import specifier', 'const cf = await import(`@aws-sdk/${name}`);', ['import(<computed>)']],
+    [
+      'a named import with no spaces',
+      "import{DeleteDistributionCommand}from'@aws-sdk/client-cloudfront';",
+      ['DeleteDistributionCommand'],
+    ],
+    ['a namespace import with no spaces', "import*as cf from'@aws-sdk/client-cloudfront';", ['*']],
+    [
+      'a named re-export with no spaces',
+      "export{DeleteDistributionCommand}from'@aws-sdk/client-cloudfront';",
+      ['DeleteDistributionCommand'],
+    ],
+    [
+      'a named import from a subpath',
+      "import { DeleteDistributionCommand } from '@aws-sdk/client-cloudfront/dist-cjs/index.js';",
+      ['DeleteDistributionCommand'],
+    ],
+    [
+      'a require of a subpath',
+      "const cf = require('@aws-sdk/client-cloudfront/dist-cjs');",
+      ["require('@aws-sdk/client-cloudfront/dist-cjs')"],
+    ],
+    [
+      'a module.require call',
+      "const cf = module.require('@aws-sdk/client-cloudfront');",
+      ["require('@aws-sdk/client-cloudfront')"],
+    ],
+    [
+      'a createRequire loader',
+      "const r = createRequire(import.meta.url);\nconst cf = r('@aws-sdk/client-cloudfront');",
+      ['createRequire'],
+    ],
+    [
+      'a commented-out declared name beside an undeclared one',
+      "import {\n  // CreateInvalidationCommand\n  /* x */ DeleteDistributionCommand,\n} from '@aws-sdk/client-cloudfront';",
+      ['DeleteDistributionCommand'],
+    ],
   ])('reports %s as undeclared', (_name, source, expected) => {
     expect(undeclaredImports(source, cloudfront, ['CreateInvalidationCommand'])).toEqual(expected);
   });
@@ -559,6 +595,13 @@ describe('undeclaredImports', () => {
     ['a require of another package', "const s3 = require('@aws-sdk/client-s3');"],
     ['a dynamic import of another package', "const s3 = await import('@aws-sdk/client-s3');"],
     ['a method that happens to be named require', 'loader.require(name);'],
+    ['a line comment that mentions import()', '// loaded with a dynamic `import()` elsewhere'],
+    ['a block comment that mentions require()', '/** never `require()` this module */'],
+    ['a type-position typeof import', "type T = typeof import('@aws-sdk/client-cloudfront');"],
+    [
+      'a URL string followed by a declared import on the same line',
+      "const u = 'https://example.org'; import { CreateInvalidationCommand } from '@aws-sdk/client-cloudfront';",
+    ],
   ])('passes %s', (_name, source) => {
     expect(undeclaredImports(source, cloudfront, ['CreateInvalidationCommand'])).toEqual([]);
   });
