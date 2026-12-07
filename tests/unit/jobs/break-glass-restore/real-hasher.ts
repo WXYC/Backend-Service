@@ -5,7 +5,10 @@ const ROOT = resolve(__dirname, '../../../..');
 const HELPER = resolve(ROOT, 'shared/authentication/src/password.ts');
 
 const run = (script: string, args: string[]): string =>
-  execFileSync(resolve(ROOT, 'node_modules/.bin/tsx'), ['-e', script, ...args], { encoding: 'utf8', timeout: 30_000 });
+  execFileSync(resolve(ROOT, 'node_modules/.bin/tsx'), ['-e', script, '--', ...args], {
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
 
 /** Hash with the production helper. */
 export const realHash = (password: string): string =>

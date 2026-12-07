@@ -19,6 +19,11 @@ describe('hashAccountPassword', () => {
     expect(valid).toBe(expected);
   });
 
+  // The job's random base64url password can begin with `-`, which the `tsx` child must not read as an option.
+  it('hashes and verifies a password that begins with a dash', () => {
+    expect(hashAndVerify('-correct-horse-battery', '-correct-horse-battery').valid).toBe(true);
+  });
+
   it('is exported from the @wxyc/authentication barrel', () => {
     expect(readFileSync(resolve(AUTH_SRC, 'index.ts'), 'utf8')).toMatch(
       /export \{ hashAccountPassword \} from '\.\/password';/
