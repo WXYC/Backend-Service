@@ -105,7 +105,7 @@ jest.mock('@wxyc/database', () => {
     member: table('member', ['role', 'userId', 'organizationId']),
     organization: table('organization', ['id', 'slug']),
     account: table('account', ['id', 'userId', 'providerId']),
-    session: table('session', ['userId']),
+    session: table('session', ['userId', 'impersonatedBy']),
     oauthAccessToken: table('oauthAccessToken', ['userId']),
     oauthConsent: table('oauthConsent', ['userId']),
     verification: table('verification', ['identifier', 'value']),
@@ -142,10 +142,16 @@ import { realVerificationRows } from './real-verification-rows';
 
 const EMAIL = 'manager@example.org';
 const OTHER_EMAIL = 'other@example.org';
+// Accounts whose id and email overlap the target's by prefix, in both directions, so a prefix match would take them.
+const LONGER_EMAIL = `${EMAIL}.uk`;
+const SHORTER_EMAIL = 'manager@example';
 
-/** One account's revocable rows, plus a consent and a non-emailed verification row that the job must leave. */
+/**
+ * One account's revocable rows, plus a consent and a non-emailed verification row that the job must leave. Its
+ * sessions are two of its own and one impersonation session it opened (the row carries the impersonated user's id).
+ */
 const rowsOf = (userId: string, email: string) => ({
-  session: [{ userId }, { userId }],
+  session: [{ userId }, { userId }, { userId: `impersonated-by-${userId}`, impersonatedBy: userId }],
   oauthAccessToken: [{ userId }],
   oauthConsent: [{ userId }],
   verification: [
@@ -157,7 +163,14 @@ const rowsOf = (userId: string, email: string) => ({
   ],
 });
 const mine = rowsOf('user-1', EMAIL);
-const theirs = rowsOf('user-2', OTHER_EMAIL);
+// Other accounts: unrelated, one whose id and email extend the target's, one whose id and email are prefixes of it.
+const others = [rowsOf('user-2', OTHER_EMAIL), rowsOf('user-10', LONGER_EMAIL), rowsOf('user-', SHORTER_EMAIL)];
+const theirs = {
+  session: others.flatMap((rows) => rows.session),
+  oauthAccessToken: others.flatMap((rows) => rows.oauthAccessToken),
+  oauthConsent: others.flatMap((rows) => rows.oauthConsent),
+  verification: others.flatMap((rows) => rows.verification),
+};
 const both = () => ({
   session: [...mine.session, ...theirs.session],
   oauthAccessToken: [...mine.oauthAccessToken, ...theirs.oauthAccessToken],
@@ -481,7 +494,7 @@ describe('execute', () => {
 
 describe('revocation', () => {
   it.each([
-    ['every session', 'session', theirs.session],
+    ['every session, including the impersonation sessions the account opened', 'session', theirs.session],
     ['every OIDC access-token row', 'oauthAccessToken', theirs.oauthAccessToken],
     [
       'the link token by user id and the emailed codes by email',
@@ -501,7 +514,19 @@ describe('revocation', () => {
   ])('reports how many of each it would delete (%s)', async (_label, execute) => {
     await restore({ email: EMAIL, execute });
 
-    expect(printed()).toContain('sessions=2 oidc_tokens=1 emailed_tokens=4');
+    expect(printed()).toContain('sessions=3 oidc_tokens=1 emailed_tokens=4');
+  });
+
+  it("deletes an impersonation session the account opened, by another user's id, and counts it", async () => {
+    const opened = { userId: 'a-dj', impersonatedBy: 'user-1' };
+    state.stored.session = [opened, { userId: 'a-dj' }, { userId: 'a-dj', impersonatedBy: 'user-2' }];
+
+    await restore({ email: EMAIL, execute: false });
+    expect(printed()).toContain('sessions=1 ');
+    expect(state.stored.session).toHaveLength(3);
+
+    await restore({ email: EMAIL, execute: true });
+    expect(state.stored.session).toEqual([{ userId: 'a-dj' }, { userId: 'a-dj', impersonatedBy: 'user-2' }]);
   });
 
   it('deletes nothing on a dry run', async () => {
@@ -517,6 +542,18 @@ describe('revocation', () => {
 
     expect(printed()).toContain('sessions=0 oidc_tokens=0 emailed_tokens=0');
     expect(printed()).toMatch(PASSWORD_LINE);
+  });
+
+  // better-auth stores the identifiers plain unless `verification.storeIdentifier` says otherwise. The import of
+  // better-auth is ESM only, so the service's own config cannot load here: this reads its source, like the hasher check.
+  it('matches the auth config, which does not hash verification identifiers', () => {
+    const definition = readFileSync(
+      resolve(__dirname, '../../../../shared/authentication/src/auth.definition.ts'),
+      'utf8'
+    );
+
+    expect(definition).toContain('betterAuth(');
+    expect(definition).not.toMatch(/storeIdentifier/);
   });
 
   it('does not use the helper that swallows errors and writes outside the transaction', async () => {
@@ -587,6 +624,10 @@ describe('packaging', () => {
 
   it.each(['jobs/break-glass-restore/README.md', 'docs/jobs.md'])('states the JWT gap in %s', (path) => {
     expect(read(path)).toContain('JWTs already issued stay valid until they expire');
+  });
+
+  it.each(['jobs/break-glass-restore/README.md', 'docs/jobs.md'])('names the impersonation sessions in %s', (path) => {
+    expect(read(path)).toContain('impersonat');
   });
 
   it('documents the rebuild step and an attached, self-removing command only', () => {

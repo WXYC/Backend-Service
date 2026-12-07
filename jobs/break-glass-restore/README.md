@@ -12,7 +12,7 @@ In one transaction, for the account with the given email:
 - marks the email verified
 - sets `has_completed_onboarding`, so the DJ site does not send the account to onboarding
 - sets a new random password, creating the `credential` row in `auth_account` if the account has none
-- deletes every session of the account (`auth_session`)
+- deletes every session of the account (`auth_session`), including the impersonation sessions the account opened: those rows carry the impersonated user's id, and the account's id in `impersonated_by`
 - deletes every OIDC access and refresh token of the account (`auth_oauth_access_token`)
 - deletes the account's outstanding emailed tokens in `auth_verification`: password-reset and account-setup links (matched by user id), and sign-in, email-verification and password-reset codes (matched by email)
 
