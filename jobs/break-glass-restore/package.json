@@ -2,7 +2,7 @@
   "name": "@wxyc/break-glass-restore",
   "job-type": "one-shot",
   "version": "1.0.0",
-  "description": "One-shot break-glass restore (BS#3827): make an existing account, named by email, a working station manager again (clear the account ban, station-manager membership and admin flag, verified email, completed onboarding, new random password printed once). Dry run by default; --execute needs a terminal. Never creates accounts.",
+  "description": "One-shot break-glass restore (BS#3827): make an existing account, named by email, a working station manager again (clear the account ban, station-manager membership and admin flag, verified email, completed onboarding, new random password printed once) and delete its sessions, OIDC tokens and emailed tokens. Dry run by default; --execute needs a terminal. Never creates accounts.",
   "type": "module",
   "main": "./dist/job.js",
   "scripts": {
