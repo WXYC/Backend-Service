@@ -14,6 +14,9 @@ const NOT_YET_GUARDED = [
   '/organization/remove-member', // BS#3823
   '/organization/leave', // BS#3823
   '/organization/delete', // BS#3823
+  // Renaming the default organization's slug orphans the configured default slug, the same effect as
+  // `/organization/delete`: no membership is left in "the default organization". BS#3823 decides it.
+  '/organization/update',
   '/delete-user', // BS#3823
 ];
 
@@ -62,7 +65,6 @@ const NOT_RELEVANT = [
 
   // organization writes that add or describe, and organization reads
   '/organization/create',
-  '/organization/update',
   '/organization/invite-member',
   '/organization/cancel-invitation',
   '/organization/accept-invitation',

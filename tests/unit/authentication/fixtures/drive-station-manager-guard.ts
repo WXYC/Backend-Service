@@ -44,7 +44,7 @@ const auth = betterAuth({
   plugins: [
     admin(),
     bearer(),
-    protectedAccountGuardPlugin({
+    protectedAccountGuardPlugin(() => auth, {
       selectOrgAccounts: async () => {
         const found = await Promise.all(
           [...memberRoles].map(async ([id, memberRole]) => {
@@ -115,11 +115,13 @@ async function signUp(name: string, memberRole: string, userRole: string | null)
 const operator = await signUp('operator', 'dj', 'admin');
 const solo = await signUp('solo', 'stationManager', 'admin');
 const bystander = await signUp('bystander', 'dj', null);
+// A signed-in account without the admin flag: the admin plugin refuses it every guarded route.
+const plain = await signUp('plain', 'dj', null);
 
-const send = async (path: string, body: unknown) => {
+const send = async (path: string, body: unknown, token = operator.token) => {
   const res = await fetch(`http://127.0.0.1:${port}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin: BASE, authorization: `Bearer ${operator.token}` },
+    headers: { 'content-type': 'application/json', origin: BASE, authorization: `Bearer ${token}` },
     body: JSON.stringify(body),
   });
   const parsed = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
@@ -148,12 +150,20 @@ const writes: Record<string, (userId: string) => unknown> = {
 const out: Record<string, unknown> = {};
 const lastManager: Record<string, unknown> = {};
 const withoutTurn: Record<string, unknown> = {};
+const nonAdmin: Record<string, unknown> = {};
 const secondManager: Record<string, unknown> = {};
 
 for (const [op, body] of Object.entries(writes)) {
   lastManager[op] = { ...(await sendAudited(op, body(solo.id))), after: await state(solo.id) };
   withoutTurn[op] = { ...(await send(`/without-turn/${op}`, body(bystander.id))), after: await state(bystander.id) };
+  // The same caller aims at the last station manager and at an ordinary account; the answers must not differ.
+  nonAdmin[op] = {
+    onLastManager: await send(`/auth/admin/${op}`, body(solo.id), plain.token),
+    onOrdinary: await send(`/auth/admin/${op}`, body(bystander.id), plain.token),
+    after: [await state(solo.id), await state(bystander.id)],
+  };
 }
+out['nonAdmin'] = nonAdmin;
 out['lastManager'] = lastManager;
 out['withoutTurn'] = withoutTurn;
 out['arrayUserId'] = await sendAudited('remove-user', { userId: [solo.id] });

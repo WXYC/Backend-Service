@@ -55,6 +55,20 @@ describe('last-station-manager guard against the real better-auth router (BS#382
     });
   });
 
+  it.each(GUARDED)(
+    'leaves %s to the admin plugin when the caller lacks the permission, whoever the target is',
+    (op) => {
+      const { onLastManager, onOrdinary, after } = result.nonAdmin[op];
+      expect(onLastManager.status).toBe(403);
+      expect(onLastManager.code).not.toBe('LAST_STATION_MANAGER');
+      expect(onLastManager).toEqual(onOrdinary);
+      expect(after).toEqual([
+        { name: 'solo', role: 'admin', banned: false },
+        { name: 'bystander', role: null, banned: false },
+      ]);
+    }
+  );
+
   it.each(GUARDED)('allows %s on one of two station managers', (op) => {
     expect(result.secondManager[op]).toBe(200);
   });
@@ -93,7 +107,17 @@ describe('protected-account-guard plugin hook', () => {
     { userId: 'sm-1', memberRole: 'stationManager', userRole: 'admin', banned: false, banExpires: null },
   ];
   const select = jest.fn<(orgSlug: string) => Promise<OrgMemberAccount[]>>();
-  const plugin = protectedAccountGuardPlugin({ selectOrgAccounts: select }) as unknown as { hooks: { before: Hook[] } };
+  type Session = { user?: { id: string; role?: string | null } | null } | null;
+  const getSession = jest.fn<(input: { headers: Headers }) => Promise<Session>>();
+  const userHasPermission =
+    jest.fn<
+      (input: {
+        body: { userId: string; role?: string; permissions: Record<string, string[]> };
+      }) => Promise<{ success: boolean }>
+    >();
+  const plugin = protectedAccountGuardPlugin(() => ({ api: { getSession, userHasPermission } }), {
+    selectOrgAccounts: select,
+  }) as unknown as { hooks: { before: Hook[] } };
   const hook = plugin.hooks.before[0];
   const configuredSlug = process.env.DEFAULT_ORG_SLUG;
   const inTurn = (path: string, body: unknown) =>
@@ -104,6 +128,8 @@ describe('protected-account-guard plugin hook', () => {
     jest.useFakeTimers();
     process.env.DEFAULT_ORG_SLUG = 'test-org';
     select.mockReset().mockResolvedValue(accounts);
+    getSession.mockReset().mockResolvedValue({ user: { id: 'operator-1', role: 'admin' } });
+    userHasPermission.mockReset().mockResolvedValue({ success: true });
   });
   afterEach(() => {
     jest.useRealTimers();
@@ -117,13 +143,68 @@ describe('protected-account-guard plugin hook', () => {
     expect(select).toHaveBeenCalledWith('test-org');
   });
 
-  it('checks nothing, and says so, when no default organization is configured', async () => {
+  it('refuses, and says so, when no default organization is configured', async () => {
     delete process.env.DEFAULT_ORG_SLUG;
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await inTurn('/admin/remove-user', { userId: 'sm-1' });
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(inTurn('/admin/remove-user', { userId: 'sm-1' })).rejects.toThrow('DEFAULT_ORG_SLUG');
     expect(select).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('DEFAULT_ORG_SLUG'));
-    warn.mockRestore();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('DEFAULT_ORG_SLUG'));
+    error.mockRestore();
+  });
+
+  describe('a caller the admin plugin would refuse', () => {
+    it.each([
+      ['/admin/set-role', { userId: 'sm-1', role: 'user' }, { user: ['set-role'] }],
+      ['/admin/update-user', { userId: 'sm-1', data: { role: 'user' } }, { user: ['update', 'set-role'] }],
+      ['/admin/update-user', { userId: 'sm-1', data: { banned: true } }, { user: ['update', 'ban'] }],
+      ['/admin/update-user', { userId: 'sm-1', data: { banned: true, banReason: 'x' } }, { user: ['update', 'ban'] }],
+      ['/admin/ban-user', { userId: 'sm-1' }, { user: ['ban'] }],
+      ['/admin/remove-user', { userId: 'sm-1' }, { user: ['delete'] }],
+    ])("asks the plugin's own permission check about %s %j", async (path, body, permissions) => {
+      await expect(inTurn(path, body)).rejects.toMatchObject({ body: { code: 'LAST_STATION_MANAGER' } });
+      expect(userHasPermission).toHaveBeenCalledWith({
+        body: { userId: 'operator-1', role: 'admin', permissions },
+      });
+    });
+
+    it("gets no verdict and no read, and is left to the plugin's refusal", async () => {
+      userHasPermission.mockResolvedValue({ success: false });
+      await expect(inTurn('/admin/remove-user', { userId: 'sm-1' })).resolves.toBeUndefined();
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it('is looked up by id alone when its session carries no role', async () => {
+      getSession.mockResolvedValue({ user: { id: 'operator-1', role: null } });
+      await inTurn('/admin/remove-user', { userId: 'dj-1' });
+      expect(userHasPermission).toHaveBeenCalledWith({
+        body: { userId: 'operator-1', permissions: { user: ['delete'] } },
+      });
+    });
+  });
+
+  describe('fails closed when the caller or the permission cannot be determined', () => {
+    it.each([
+      ['no session resolves', () => getSession.mockResolvedValue(null)],
+      ['the session read fails', () => getSession.mockRejectedValue(new Error('session store down'))],
+      ['the permission check fails', () => userHasPermission.mockRejectedValue(new Error('lookup failed'))],
+      ['the permission check answers nothing usable', () => userHasPermission.mockResolvedValue(undefined as never)],
+    ])('asserts when %s', async (_label, arrange) => {
+      arrange();
+      await expect(inTurn('/admin/remove-user', { userId: 'sm-1' })).rejects.toMatchObject({
+        body: { code: 'LAST_STATION_MANAGER' },
+      });
+    });
+
+    it('asserts when the permission check never answers, within the bound', async () => {
+      userHasPermission.mockReturnValue(new Promise(() => undefined));
+      const outcome = jest.fn();
+      void inTurn('/admin/remove-user', { userId: 'sm-1' }).then(
+        () => outcome('allowed'),
+        (error: { body?: { code?: string } }) => outcome(error.body?.code)
+      );
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toHaveBeenCalledWith('LAST_STATION_MANAGER');
+    });
   });
 
   it('matches the four guarded routes and no other', () => {
@@ -145,6 +226,7 @@ describe('protected-account-guard plugin hook', () => {
   it('reads nothing for an update that cannot change who is usable', async () => {
     await inTurn('/admin/update-user', { userId: 'sm-1', data: { name: 'New Name' } });
     expect(select).not.toHaveBeenCalled();
+    expect(getSession).not.toHaveBeenCalled();
   });
 
   it('leaves no timer behind after a read that answers', async () => {
@@ -174,5 +256,7 @@ describe('protected-account-guard plugin hook', () => {
 // auth.definition.ts cannot be imported here (better-auth is ESM-only), so the registration is pinned by source text.
 it('is registered in the auth definition with the default-organization read', () => {
   const source = readFileSync(resolve(__dirname, '../../../shared/authentication/src/auth.definition.ts'), 'utf8');
-  expect(source).toMatch(/^\s*protectedAccountGuardPlugin\(\{ selectOrgAccounts \}\),$/m);
+  expect(source).toMatch(
+    /^\s*protectedAccountGuardPlugin\(\(\) => auth as unknown as GuardAuth, \{ selectOrgAccounts \}\),$/m
+  );
 });
