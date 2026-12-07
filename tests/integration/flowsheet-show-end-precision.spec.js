@@ -121,6 +121,7 @@ describe('derived show end at microsecond precision (BS#3807)', () => {
     // before start_time (the legacy shape BS#2143 describes).
     await insertShow('emptyFloor', { startOffsetUs: LAST_ENTRY_US });
     await insertShow('predatesFloor', { startOffsetUs: LAST_ENTRY_US, entryOffsetsUs: [-3_600_000_000] });
+    await insertShow('listedStart', { startOffsetUs: LAST_ENTRY_US });
 
     // An active co-host on an ownerless show: `endShow` writes a `dj_leave`
     // for every remaining member except the primary, and this show has none.
@@ -225,6 +226,20 @@ describe('derived show end at microsecond precision (BS#3807)', () => {
       expect((await entryTypesInFeedOrder(id))[0]).toBe('show_end');
       const facts = await closeFacts(id);
       expect(facts.end_at_or_after_last_entry).toBe(true);
+    });
+
+    // Every API response lists start_time truncated to the millisecond, so an
+    // operator who sends the listed start_time of an empty show is under the
+    // rounded-up floor by the truncation alone. It closes at the floor.
+    it('accepts the listed (truncated) start_time of an empty show and closes at the rounded floor', async () => {
+      const id = showIds.listedStart;
+
+      const res = await forceEnd(id, { ended_at: LAST_ENTRY_TRUNCATED.toISOString() });
+
+      expect(res.status).toBe(200);
+      const facts = await closeFacts(id);
+      expect(facts.end_at_or_after_start).toBe(true);
+      expect(new Date(facts.end_time).getTime()).toBe(LAST_ENTRY_ROUNDED_UP.getTime());
     });
   });
 });

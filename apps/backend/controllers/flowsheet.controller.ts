@@ -1764,10 +1764,16 @@ const resolveForceEndInstant = async (raw: unknown, show: Show): Promise<Date> =
     // floors are told apart here by comparison rather than by a second query.
     // It rounds `start_time` UP to the millisecond (BS#3807) while this `Show`
     // holds it truncated, so a floor within 1 ms of it is still start_time.
-    const because =
-      floor.getTime() > new Date(show.start_time).getTime() + 1
-        ? "the show's last logged entry"
-        : "the show's start_time";
+    const listedStartMs = new Date(show.start_time).getTime();
+    const floorIsStartTime = floor.getTime() <= listedStartMs + 1;
+    // Every API response lists `start_time` truncated to the millisecond, so
+    // an operator who sends that listed value lands up to 1 ms under the
+    // rounded-up floor. That gap is the truncation, not a mistyped date: close
+    // at the floor, which still sorts above everything the show owns.
+    if (floorIsStartTime && endedAt.getTime() >= listedStartMs) {
+      return floor;
+    }
+    const because = floorIsStartTime ? "the show's start_time" : "the show's last logged entry";
     throw new WxycError(`Bad Request: ended_at must be at or after ${floor.toISOString()}, ${because}`, 400);
   }
   return endedAt;
