@@ -281,9 +281,16 @@ interface FlatMountFields {
   resolveActor: boolean;
   /** Same MEDIUM 1 flag as `AdminAction.serializeSessionRead` (see that doc comment) — set only on `delete-user`, the one FlatMount whose action destroys the caller's own session mid-request. */
   serializeSessionRead?: true;
-  /** Same flag as `AdminAction.stationManagerTurn`: the mount holds the station-wide turn, with no subject turn (a flat mount has no `diffCapabilities`). */
-  stationManagerTurn?: true;
 }
+
+/** `stationManagerTurn` is only allowed where an actor resolves: with no actor the middleware refuses every request 401. */
+type FlatMountTurn =
+  | {
+      resolveActor: true;
+      /** Same flag as `AdminAction.stationManagerTurn`: the mount holds the station-wide turn, with no subject turn (a flat mount has no `diffCapabilities`). */
+      stationManagerTurn?: true;
+    }
+  | { resolveActor: false; stationManagerTurn?: undefined };
 
 /**
  * A `FlatMount` carries EITHER a static `action` (decision 14's plain
@@ -298,6 +305,7 @@ interface FlatMountFields {
  * See `SubjectStrategy`'s doc comment for what each `subject` value does.
  */
 export type FlatMount = FlatMountFields &
+  FlatMountTurn &
   FlatMountResponseSubjectSpec &
   ({ action: string; discriminator?: undefined } | { action?: undefined; discriminator: BodyDiscriminator });
 
