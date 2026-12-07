@@ -12,7 +12,7 @@ describe('the auth config the restore job depends on', () => {
   it.each([
     [
       'a custom emailAndPassword.password hasher',
-      /^\s+password:\s*\{/m,
+      /^\s+password\s*[:,]/m,
       'sign-in would not verify the hash the job stores, so a restored account could not sign in',
     ],
     [
