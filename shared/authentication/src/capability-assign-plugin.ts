@@ -35,7 +35,8 @@ export interface SessionApi {
  * whole array, so a write that lands between the two would make the guard's diff stale. The auth app mounts
  * `holdTurnAcross(toNodeHandler(auth))` (apps/auth/app.ts); for a request that holds the subject's turn in the
  * per-subject queue (apps/auth/account-audit-middleware.ts), the handler runs inside `capabilityTurn`
- * (./capability-turn.ts) naming that subject. The guard refuses an `/admin/update-user` capabilities write unless
+ * (./capability-turn.ts) naming that subject (and, BS#3821, whether it also holds the station-wide turn, read with
+ * `heldStationManagerTurn()`; this guard does not need it). The guard refuses an `/admin/update-user` capabilities write unless
  * that context names exactly the request's `userId` (400 `CAPABILITY_TURN_REQUIRED`), so the read and the write
  * run as one step per subject. This hook only reads the context: it must NOT take the turn itself, because the
  * queue is not re-entrant and a second take would wait behind its own request. The guarantee holds only while the

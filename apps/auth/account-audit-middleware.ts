@@ -39,7 +39,7 @@
  */
 import { eq } from 'drizzle-orm';
 import type { Express, NextFunction, Request, Response } from 'express';
-import { auth, capabilityTurn, deriveStationSignupIpHash } from '@wxyc/authentication';
+import { auth, capabilityTurn, deriveStationSignupIpHash, type CapabilityTurnContext } from '@wxyc/authentication';
 import { db, recordAccountAuditEvent, user } from '@wxyc/database';
 import { fromNodeHeaders } from 'better-auth/node';
 import { onAccountAuditError } from './account-audit-error.js';
@@ -221,13 +221,22 @@ const capabilityChangeActions = (before: readonly string[], after: readonly stri
  * request that cannot get its turn within CAPABILITY_TURN_WAIT_MS is refused
  * with 409 and never writes. A holder that outlives CAPABILITY_TURN_HOLD_MAX_MS
  * is reported to error tracking and keeps the turn, so later requests on that
- * subject get 409 until it ends. Only `diffCapabilities: true` actions queue.
- * The queue is in-process and not re-entrant: production runs one auth
- * container (`node dist/app.js`, no clustering), and code that runs inside the
- * update-user handler must not take the same subject's turn.
+ * subject get 409 until it ends. Only `diffCapabilities: true` actions queue
+ * per subject.
+ * BS#3821: an action flagged `stationManagerTurn` also (or instead) holds one
+ * fixed station-wide turn, `STATION_TURN_KEY`, taken after the actor resolves
+ * and always BEFORE the subject turn, so two requests wanting both queue on the
+ * fixed key first and cannot deadlock. A subject-wait timeout gives the fixed
+ * key back. A station-wide wait past CAPABILITY_TURN_WAIT_MS is refused 409
+ * `STATION_TURN_CONFLICT`; the worst case for a request wanting both is two
+ * waits, about 10s. The queue is in-process and not re-entrant: production runs
+ * one auth container (`node dist/app.js`, no clustering), and code that runs
+ * inside the handler must not take either turn (it reads `heldStationManagerTurn`).
  */
 const CAPABILITY_TURN_WAIT_MS = 5_000; // the 5s statement_timeout: a healthy holder is done well inside it
 const CAPABILITY_TURN_HOLD_MAX_MS = 15_000; // report-only: a turn held this long is stuck, but it is not released
+/** '@' is rejected by `isPlausibleUserId`, so no subject id can collide with this key. */
+const STATION_TURN_KEY = '@station-managers';
 const capabilityTurns = new Map<string, Promise<void>>();
 
 const takeCapabilityTurn = (subjectId: string): { granted: Promise<boolean>; giveBack: () => void } => {
@@ -266,10 +275,10 @@ const takeCapabilityTurn = (subjectId: string): { granted: Promise<boolean>; giv
   return { granted, giveBack };
 };
 
-/** What the audit middleware keeps for a request that holds a subject's turn, for `holdTurnAcross` to call. */
+/** What the audit middleware keeps for a request that holds a turn, for `holdTurnAcross` to call. */
 interface TurnHolder {
-  /** The subject whose turn this request holds: the handler runs inside `capabilityTurn` naming it. */
-  subjectId: string;
+  /** The turns this request holds: the handler runs inside `capabilityTurn` naming them. */
+  context: CapabilityTurnContext;
   /** False when the turn was already given back (the socket closed first): the handler must not run. */
   enter: () => boolean;
   /** The handler returned or threw: write the audit rows, then give the turn back. Never rejects. */
@@ -279,12 +288,12 @@ const turnHolders = new WeakMap<Response, TurnHolder>();
 
 /**
  * BS#3717: wraps the better-auth node handler at its mount. For a request that holds a
- * subject's capability turn, the turn spans exactly this awaited call: the handler's
- * promise settles when better-call has finished with the request, whether or not the
+ * capability turn (BS#3821: a subject's, the station-wide one, or both), the turns span exactly
+ * this awaited call: the handler's promise settles when better-call has finished with the request, whether or not the
  * socket is still open. Then the audit rows are written with the final status and the
- * turn is given back, on every path (resolve, reject, throw). A request whose turn was
+ * turns are given back, on every path (resolve, reject, throw). A request whose turn was
  * already given back (its socket closed before the handler was reached) is not run.
- * The handler runs inside `capabilityTurn` naming the held subject, which the capability-assign guard
+ * The handler runs inside `capabilityTurn` naming the held turns, which the capability-assign guard
  * reads to refuse a capabilities write that does not hold its subject's turn. Any other request goes
  * straight to the handler, outside any turn context.
  */
@@ -303,7 +312,7 @@ export function holdTurnAcross<Args extends unknown[]>(
     }
     let failed = true;
     try {
-      await capabilityTurn.run({ subjectId: holder.subjectId }, () => handler(req, res, ...rest));
+      await capabilityTurn.run(holder.context, () => handler(req, res, ...rest));
       failed = false;
     } finally {
       await holder.ended(failed);
@@ -356,6 +365,8 @@ interface ClassifiedRequest {
   gateSubjectTo2xx: boolean;
   /** BS#3473: read the body-supplied subject's `capabilities` before the handler runs and diff after a 2xx. */
   diffCapabilities?: true | 'created';
+  /** BS#3821: hold the station-wide turn, taken after the actor resolves and before any subject turn. */
+  stationManagerTurn?: true;
 }
 
 interface ResolvedMount {
@@ -500,6 +511,7 @@ function auditMiddleware(resolve: ResolvedMount) {
     let turnReleased = false;
     const refusalMessages: Record<string, string> = {
       CONFLICT: 'Another update for this user is in progress',
+      STATION_TURN_CONFLICT: 'Another change to the station managers is in progress',
       UNAUTHORIZED: 'Unauthorized',
       INTERNAL_SERVER_ERROR: 'Internal server error',
     };
@@ -507,38 +519,53 @@ function auditMiddleware(resolve: ResolvedMount) {
       admitted = false;
       res.status(status).json({ code, message: refusalMessages[code] });
     };
-    const readBefore = async (): Promise<string[] | null> => {
-      const subjectId = extractBodyUserId(req);
-      await sessionPromise;
-      if (sessionReadFailed) {
-        refuse(500, 'INTERNAL_SERVER_ERROR');
-        return null;
-      }
-      if (actorId === null) {
-        refuse(401, 'UNAUTHORIZED');
-        return null;
-      }
-      if (subjectId === null) {
-        return null;
-      }
-      const turn = takeCapabilityTurn(subjectId);
+    const subjectId = classified.diffCapabilities === true ? extractBodyUserId(req) : null;
+    // One wait on one key; the give-back accumulates so a later refusal returns every turn already held.
+    const takeTurn = async (key: string, conflictCode: string): Promise<boolean> => {
+      const turn = takeCapabilityTurn(key);
+      const previousGiveBack = giveBackTurn;
       giveBackTurn = () => {
         turnReleased = true;
         turn.giveBack();
+        previousGiveBack();
       };
-      if (!(await turn.granted)) {
-        giveBackTurn = () => undefined;
-        refuse(409, 'CONFLICT');
-        return null;
+      if (await turn.granted) {
+        return true;
+      }
+      giveBackTurn = previousGiveBack; // the timed-out turn passes itself on
+      refuse(409, conflictCode);
+      return false;
+    };
+    // Resolves true when the request may go on holding whatever turns it needs (maybe none); false when refused or aborted.
+    // The station-wide turn is taken first, then the subject's: every request orders the pair the same way.
+    const takeTurns = async (): Promise<boolean> => {
+      await sessionPromise;
+      if (sessionReadFailed) {
+        refuse(500, 'INTERNAL_SERVER_ERROR');
+        return false;
+      }
+      if (actorId === null) {
+        refuse(401, 'UNAUTHORIZED');
+        return false;
+      }
+      const stationWide = classified.stationManagerTurn === true;
+      if (!stationWide && subjectId === null) {
+        return true;
+      }
+      if (stationWide && !(await takeTurn(STATION_TURN_KEY, 'STATION_TURN_CONFLICT'))) {
+        return false;
+      }
+      if (subjectId !== null && !(await takeTurn(subjectId, 'CONFLICT'))) {
+        return false;
       }
       if (closed) {
-        // Aborted while queued: give the turn back without running the handler.
+        // Aborted while queued: give the turns back without running the handler.
         admitted = false;
-        turn.giveBack();
-        return null;
+        giveBackTurn();
+        return false;
       }
       turnHolders.set(res, {
-        subjectId,
+        context: { ...(subjectId !== null && { subjectId }), ...(stationWide && { stationWide }) },
         enter: () => {
           if (turnReleased) {
             return false;
@@ -554,13 +581,16 @@ function auditMiddleware(resolve: ResolvedMount) {
           await finishOnce();
         },
       });
-      return readCapabilities(subjectId);
+      return true;
     };
+    // 'created' never queued before and still does not: only `true` or the station-wide flag takes turns.
+    const turnsTaken = classified.diffCapabilities === true || classified.stationManagerTurn ? takeTurns() : null;
     const capabilitiesBefore = !classified.diffCapabilities
       ? null
       : classified.diffCapabilities === 'created'
         ? Promise.resolve<string[] | null>([])
-        : readBefore();
+        : // A station-wide request whose body names no subject has no row to read: readCapabilities(null) is null.
+          (turnsTaken as Promise<boolean>).then((taken) => (taken ? readCapabilities(subjectId) : null));
 
     const finishOnce = async (): Promise<void> => {
       if (logged) return;
@@ -657,7 +687,7 @@ function auditMiddleware(resolve: ResolvedMount) {
     });
 
     // Both gates apply when an action sets both flags (BS#3570); neither rejects.
-    const gates = [capabilitiesBefore, classified.serializeSessionRead ? sessionPromise : null].filter(
+    const gates = [capabilitiesBefore, turnsTaken, classified.serializeSessionRead ? sessionPromise : null].filter(
       (gate) => gate !== null
     );
     if (gates.length > 0) {
@@ -705,6 +735,7 @@ export function adminPrefixAuditMiddleware() {
         includeGet: known.includeGet === true,
         serializeSessionRead: known.serializeSessionRead === true,
         diffCapabilities: known.diffCapabilities,
+        stationManagerTurn: known.stationManagerTurn,
         subjectFrom: subjectStrategyFor(subject, known.responsePath),
         ...subjectPolicyFor(subject),
       };
@@ -738,6 +769,7 @@ function flatMountAuditMiddleware(mount: FlatMount) {
         action,
         includeGet: false, // every FlatMount is a POST-only mutation; a stray GET 404s unlogged.
         serializeSessionRead: mount.serializeSessionRead === true,
+        stationManagerTurn: mount.stationManagerTurn,
         subjectFrom,
         ...subjectPolicy,
       };

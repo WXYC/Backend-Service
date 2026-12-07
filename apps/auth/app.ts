@@ -1299,7 +1299,7 @@ if (isStationSignupEnabled()) {
 // above to bound the JWT-verify + DB lookup cost.
 app.post('/auth/check-request-ban', checkRequestBanHandler);
 
-// BS#3717: a capability-writing update-user holds its subject's turn across this awaited handler.
+// BS#3717: a capability-writing update-user holds its subject's turn across this awaited handler (BS#3821: and a request flagged stationManagerTurn holds the station-wide turn, taken first).
 app.use('/auth', holdTurnAcross(toNodeHandler(auth)));
 
 // Liveness/readiness endpoint. Body conforms to HealthCheckResponse from

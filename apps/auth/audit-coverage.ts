@@ -96,6 +96,8 @@ export interface AdminActionBase {
   serializeSessionRead?: true;
   /** BS#3473: set for a route that writes `capabilities` — the middleware diffs the subject's `capabilities` around the write and writes one `capability.grant|revoke.<name>` row per change. `'created'` (`admin/create-user`, BS#3570) means the subject does not exist yet, so the before-state is empty. `true` (`admin/update-user`, BS#3717) queues concurrent calls on the same subject (in-process, after the actor resolves, bounded wait then 409, turn held across the awaited auth handler) so each diff sees only its own write. */
   diffCapabilities?: true | 'created';
+  /** BS#3821: the request takes the one station-wide turn after the actor resolves, before any per-subject turn, whether or not a subject is known and whether or not `diffCapabilities` is set. See the turn-queue comment in `account-audit-middleware.ts`. */
+  stationManagerTurn?: true;
   /**
    * M4 (code review BS#2547): true for an `ADMIN_ACTIONS` entry that
    * classifies a HAND-WRITTEN Express route reusing this map for the
@@ -279,6 +281,8 @@ interface FlatMountFields {
   resolveActor: boolean;
   /** Same MEDIUM 1 flag as `AdminAction.serializeSessionRead` (see that doc comment) — set only on `delete-user`, the one FlatMount whose action destroys the caller's own session mid-request. */
   serializeSessionRead?: true;
+  /** Same flag as `AdminAction.stationManagerTurn`: the mount holds the station-wide turn, with no subject turn (a flat mount has no `diffCapabilities`). */
+  stationManagerTurn?: true;
 }
 
 /**
