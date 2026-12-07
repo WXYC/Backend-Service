@@ -131,7 +131,7 @@ function mockReq(overrides: Partial<Request> = {}): Request {
  * requests in that real shape.
  */
 function mockAdminReq(overrides: Partial<Request> = {}): Request {
-  return mockReq({ baseUrl: '/auth/admin', path: '/set-role', ...overrides });
+  return mockReq({ baseUrl: '/auth/admin', path: '/unban-user', ...overrides });
 }
 
 type MockRes = Response & { triggerFinish: () => void; triggerClose: () => void };
@@ -186,9 +186,9 @@ beforeEach(() => {
 
 describe('coverage-rule matrix', () => {
   it('logs a non-GET request under the admin prefix', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ method: 'POST', path: '/set-role' }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ method: 'POST', path: '/unban-user' }));
     await settle(res);
-    expectAudited({ action: 'admin.set-role' });
+    expectAudited({ action: 'admin.unban-user' });
   });
 
   it('skips a GET request under the admin prefix that is not in the include list', async () => {
@@ -209,7 +209,7 @@ describe('coverage-rule matrix', () => {
   });
 
   it.each(['OPTIONS', 'HEAD'])('never logs %s regardless of path', async (method) => {
-    const { res, next } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ method, path: '/set-role' }));
+    const { res, next } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ method, path: '/unban-user' }));
     expect(next).toHaveBeenCalled();
     await settle(res);
     expect(recordAccountAuditEvent).not.toHaveBeenCalled();
@@ -252,7 +252,7 @@ describe('actor + impersonator resolution', () => {
   it('attributes an impersonated action to the real manager via impersonatorUserId', async () => {
     auth.api.getSession = () =>
       Promise.resolve({ user: { id: 'dj-being-impersonated' }, session: { impersonatedBy: 'manager-1' } } as never);
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     await settle(res);
     expectAudited({ actorUserId: 'dj-being-impersonated', impersonatorUserId: 'manager-1' });
   });
@@ -679,7 +679,7 @@ describe('body-discriminated mount /email-otp/send-verification-otp (BS#2551, Op
 
 describe('error_code capture (≥400 JSON bodies only) — manual driving (interleaved statusCode/body writes)', () => {
   it('captures a better-auth-shaped { message, code } string body', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.statusCode = 403;
     res.end(JSON.stringify({ message: 'Forbidden', code: 'FORBIDDEN' }));
     await settle(res);
@@ -693,7 +693,7 @@ describe('error_code capture (≥400 JSON bodies only) — manual driving (inter
   // ≥400 response actually arrives in; the original suite only ever wrote
   // strings via res.end(...), which is why the drop went unnoticed.
   it('captures a Uint8Array chunk in the real better-call shape (not a Buffer, not a string)', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.statusCode = 403;
     const chunk = new TextEncoder().encode(JSON.stringify({ code: 'FORBIDDEN' }));
     expect(Buffer.isBuffer(chunk)).toBe(false);
@@ -705,7 +705,7 @@ describe('error_code capture (≥400 JSON bodies only) — manual driving (inter
   });
 
   it('captures an Express typed-error { error, code } body', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.statusCode = 409;
     res.end(JSON.stringify({ error: 'Two codes are already live', code: 'passcode_cap_exceeded' }));
     await settle(res);
@@ -713,7 +713,7 @@ describe('error_code capture (≥400 JSON bodies only) — manual driving (inter
   });
 
   it('never captures a body on a 2xx response (PII control)', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.statusCode = 200;
     res.end(JSON.stringify({ email: 'someone@wxyc.org', realName: 'A Real Name' }));
     await settle(res);
@@ -723,7 +723,7 @@ describe('error_code capture (≥400 JSON bodies only) — manual driving (inter
 
 describe('finish/close write-once guard — manual driving (both events)', () => {
   it('logs exactly once when both finish and close fire', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.triggerFinish();
     res.triggerClose();
     await flush();
@@ -733,7 +733,7 @@ describe('finish/close write-once guard — manual driving (both events)', () =>
 
 describe('M1 close-without-finish guard (code review BS#2537 PR #2545) — manual driving (close only)', () => {
   it('does not record a row when close fires without a prior finish (aborted request)', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     // Node's default statusCode is 200 before headers are ever sent — the
     // request aborted before writeHead, so res.statusCode is still 200,
     // and writableFinished stays false because triggerFinish() was never
@@ -755,7 +755,7 @@ describe('M1 close-without-finish guard (code review BS#2537 PR #2545) — manua
   });
 
   it('still logs when finish fires before close (the normal case)', async () => {
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.triggerFinish();
     res.triggerClose();
     await flush();
@@ -836,7 +836,7 @@ describe('await sessionPromise inside finishOnce (L3, code review BS#2537 PR #25
     });
     auth.api.getSession = () => pending as never;
 
-    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/set-role', body: {} }));
+    const { res } = await start(adminPrefixAuditMiddleware(), mockAdminReq({ path: '/unban-user', body: {} }));
     res.triggerFinish();
     await flush();
     // finishOnce is suspended inside `await sessionPromise` — the write
@@ -1266,7 +1266,7 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
       expect(rowsFor('manager-1')).toEqual(['admin.update-user', 'capability.grant.x']);
     });
 
-    it('does not queue update-user requests for different subjects behind each other', async () => {
+    it('queues update-user requests for different subjects behind each other, on the station-wide turn (BS#3822)', async () => {
       const a = request('bearer-1', ['x'], { defer: true });
       const res = mockRes();
       const next = jest.fn();
@@ -1281,7 +1281,13 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
       );
       await settleRequests();
       expect(a.handler).toHaveBeenCalledTimes(1);
+      expect(next).not.toHaveBeenCalled();
+
+      a.finishHandler();
+      await settleRequests();
       expect(next).toHaveBeenCalledTimes(1);
+      res.triggerFinish(); // gives the second request's turns back
+      await settleRequests();
     });
   });
 
