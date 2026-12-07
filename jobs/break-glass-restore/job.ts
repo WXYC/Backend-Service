@@ -45,7 +45,12 @@ const EMAILED_CODE_TYPES = ['sign-in', 'email-verification', 'forget-password'];
 /** What the account can still be reached with: `--execute` deletes these rows, and both modes count them. */
 const revocations = (userId: string, email: string) =>
   [
-    ['sessions', session, eq(session.userId, userId)],
+    [
+      'sessions',
+      session,
+      // Impersonation sessions the account opened carry the impersonated user's id and this account as impersonator.
+      or(eq(session.userId, userId), eq(session.impersonatedBy, userId)),
+    ],
     ['oidc_tokens', oauthAccessToken, eq(oauthAccessToken.userId, userId)],
     [
       'emailed_tokens',
