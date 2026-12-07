@@ -232,6 +232,9 @@ const capabilityChangeActions = (before: readonly string[], after: readonly stri
  * waits, about 10s. The queue is in-process and not re-entrant: production runs
  * one auth container (`node dist/app.js`, no clustering), and code that runs
  * inside the handler must not take either turn (it reads `heldStationManagerTurn`).
+ * A holder of the fixed key that never finishes is reported once at the hold limit (with its own
+ * "station-wide" text) and never released, so every flagged request is refused 409 until the
+ * process restarts: the blast radius is the whole station, not one subject.
  */
 const CAPABILITY_TURN_WAIT_MS = 5_000; // the 5s statement_timeout: a healthy holder is done well inside it
 const CAPABILITY_TURN_HOLD_MAX_MS = 15_000; // report-only: a turn held this long is stuck, but it is not released
@@ -265,7 +268,11 @@ const takeCapabilityTurn = (subjectId: string): { granted: Promise<boolean>; giv
       clearTimeout(waitTimer);
       holdTimer = setTimeout(
         () =>
-          onAccountAuditError(new Error(`capability turn for a subject held over ${CAPABILITY_TURN_HOLD_MAX_MS}ms`)),
+          onAccountAuditError(
+            new Error(
+              `${subjectId === STATION_TURN_KEY ? 'station-wide capability turn' : 'capability turn for a subject'} held over ${CAPABILITY_TURN_HOLD_MAX_MS}ms`
+            )
+          ),
         CAPABILITY_TURN_HOLD_MAX_MS
       );
       holdTimer.unref();
@@ -552,16 +559,24 @@ function auditMiddleware(resolve: ResolvedMount) {
       if (!stationWide && subjectId === null) {
         return true;
       }
+      // Aborted while queued: give the turns back without running the handler (and without queueing for more).
+      const abortedWhileQueued = (): boolean => {
+        if (closed) {
+          admitted = false;
+          giveBackTurn();
+        }
+        return closed;
+      };
       if (stationWide && !(await takeTurn(STATION_TURN_KEY, 'STATION_TURN_CONFLICT'))) {
+        return false;
+      }
+      if (stationWide && abortedWhileQueued()) {
         return false;
       }
       if (subjectId !== null && !(await takeTurn(subjectId, 'CONFLICT'))) {
         return false;
       }
-      if (closed) {
-        // Aborted while queued: give the turns back without running the handler.
-        admitted = false;
-        giveBackTurn();
+      if (abortedWhileQueued()) {
         return false;
       }
       turnHolders.set(res, {

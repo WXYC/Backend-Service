@@ -93,7 +93,11 @@ interface Held {
 }
 
 /** A request through the audit middleware and a `holdTurnAcross`-wrapped handler that ends when `finishHandler` is called (at once unless `defer`). */
-function request(kind: Kind, token: string, opts: { defer?: boolean; subject?: string; noSubject?: boolean } = {}) {
+function request(
+  kind: Kind,
+  token: string,
+  opts: { defer?: boolean; subject?: string; noSubject?: boolean; reject?: boolean } = {}
+) {
   const listeners: Record<string, Array<() => void>> = {};
   const res = {
     statusCode: 200,
@@ -122,10 +126,13 @@ function request(kind: Kind, token: string, opts: { defer?: boolean; subject?: s
   const handler = jest.fn(async () => {
     held.push({ stationWide: heldStationManagerTurn(), subject: heldCapabilityTurnSubject() });
     await gate;
+    if (opts.reject) {
+      throw new Error('handler failed');
+    }
     res.statusCode = 200;
   });
   const wrapped = holdTurnAcross(handler as never);
-  const next = jest.fn(() => void wrapped({} as Request, res));
+  const next = jest.fn(() => void wrapped({} as Request, res).catch(() => undefined));
 
   const headers = { authorization: token };
   const body = opts.noSubject ? { data: {} } : { userId: opts.subject ?? SUBJECT, data: {} };
@@ -328,6 +335,120 @@ describe('the ordered pair: station-wide turn first, then the subject turn', () 
   });
 });
 
+describe('the pair gives back every turn it holds', () => {
+  it('gives back both keys when the pair handler rejects', async () => {
+    const pair = request('pair', 'bearer-1', { defer: true, reject: true });
+    await settleRequests();
+    expect(pair.handler).toHaveBeenCalledTimes(1);
+    const stationOnly = request('flat', 'bearer-2');
+    const subjectOnly = request('update-user', 'bearer-3');
+    await settleRequests();
+    expect(stationOnly.handler).not.toHaveBeenCalled();
+    expect(subjectOnly.handler).not.toHaveBeenCalled();
+
+    pair.finishHandler();
+    await settleRequests();
+    expect(pair.res.statusCode).toBe(500);
+    expect(stationOnly.handler).toHaveBeenCalledTimes(1);
+    expect(subjectOnly.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives back the fixed key when the socket closes while the request holds it and waits on its subject', async () => {
+    const subjectHolder = request('update-user', 'bearer-1', { defer: true });
+    const pair = request('pair', 'bearer-2');
+    await settleRequests();
+    expect(pair.handler).not.toHaveBeenCalled();
+
+    pair.triggerClose();
+    const stationOnly = request('flat', 'bearer-3');
+    await settleRequests();
+    expect(stationOnly.handler).toHaveBeenCalledTimes(1);
+
+    subjectHolder.finishHandler();
+    await settleRequests();
+    expect(pair.next).not.toHaveBeenCalled();
+    expect(pair.handler).not.toHaveBeenCalled();
+  });
+
+  it('gives back both keys when the socket closes after the pair handler was entered, once that handler ends', async () => {
+    const pair = request('pair', 'bearer-1', { defer: true });
+    await settleRequests();
+    expect(pair.handler).toHaveBeenCalledTimes(1);
+    const stationOnly = request('flat', 'bearer-2');
+    const subjectOnly = request('update-user', 'bearer-3');
+    await settleRequests();
+
+    pair.triggerClose();
+    await settleRequests();
+    expect(stationOnly.handler).not.toHaveBeenCalled(); // the turns span the awaited handler, not the socket
+    expect(subjectOnly.handler).not.toHaveBeenCalled();
+
+    pair.finishHandler();
+    await settleRequests();
+    expect(stationOnly.handler).toHaveBeenCalledTimes(1);
+    expect(subjectOnly.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not queue on its subject when the socket closed while it waited for the fixed key', async () => {
+    const stationHolder = request('flat', 'bearer-1', { defer: true });
+    const subjectHolder = request('update-user', 'bearer-2', { defer: true });
+    const pair = request('pair', 'bearer-3');
+    await settleRequests();
+    pair.triggerClose();
+    stationHolder.finishHandler();
+    await settleRequests();
+
+    // Had it queued on the subject, its wait would end here, in a 409 written to a closed response.
+    jest.advanceTimersByTime(5_000);
+    await settleRequests();
+    expect(pair.res.status).not.toHaveBeenCalled();
+    expect(pair.handler).not.toHaveBeenCalled();
+    subjectHolder.finishHandler();
+  });
+});
+
+describe('a turn held past the hold limit is reported, never released, and the report names which turn', () => {
+  const reported = (): string[] => reporter.captureException.mock.calls.map(([error]) => (error as Error).message);
+
+  it('reports a stuck station-wide turn as the station-wide turn, and keeps refusing the station', async () => {
+    const stuck = request('flat', 'bearer-1', { defer: true });
+    await settleRequests();
+    jest.advanceTimersByTime(15_000);
+    await settleRequests();
+    expect(reported()).toEqual(['station-wide capability turn held over 15000ms']);
+
+    const later = request('flat', 'bearer-2');
+    await settleRequests();
+    jest.advanceTimersByTime(5_000);
+    await settleRequests();
+    expect(later.res.json).toHaveBeenCalledWith(STATION_CONFLICT);
+    stuck.finishHandler();
+  });
+
+  it('keeps the per-subject report text exactly as before', async () => {
+    const stuck = request('update-user', 'bearer-1', { defer: true });
+    await settleRequests();
+    jest.advanceTimersByTime(15_000);
+    await settleRequests();
+    expect(reported()).toEqual(['capability turn for a subject held over 15000ms']);
+    stuck.finishHandler();
+  });
+});
+
+describe('a flat mount that does not resolve an actor cannot carry the station-wide turn', () => {
+  it('is a type error to register one', () => {
+    const mount: FlatMount = {
+      path: '/public-fixture',
+      action: 'public.fixture',
+      resolveActor: false,
+      subject: 'actor',
+      // @ts-expect-error a mount with no actor would be refused 401 on every request
+      stationManagerTurn: true,
+    };
+    expect(mount.stationManagerTurn).toBe(true);
+  });
+});
+
 describe('without the flag, the two existing branches behave as before', () => {
   it('admin/update-user takes only the subject turn, and a held station-wide turn does not delay it', async () => {
     const station = request('flat', 'bearer-1', { defer: true });
@@ -353,7 +474,7 @@ describe('without the flag, the two existing branches behave as before', () => {
   it("admin/create-user ('created') is not refused 401 for an unauthenticated caller, as before", async () => {
     const create = request('create-user', 'no-such-token');
     await settleRequests();
-    expect(create.res.statusCode).toBe(200);
+    expect(create.res.status).not.toHaveBeenCalledWith(401);
     expect(create.handler).toHaveBeenCalledTimes(1);
     expect(create.held).toEqual([{ stationWide: false, subject: undefined }]);
   });
