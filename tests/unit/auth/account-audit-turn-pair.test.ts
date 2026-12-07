@@ -1,9 +1,9 @@
 /**
  * The ordered pair of turns an audited request can hold (BS#3821, step of BS#3820): an optional
  * station-wide turn on one fixed key, always taken first, then the per-subject turn BS#3717 added.
- * The one flagged case is a test fixture: no production entry sets `stationManagerTurn` yet, so a
- * subject-less flat mount and an update-user-shaped admin action are registered here, before the
- * middleware module builds its dispatch maps.
+ * The cases are test fixtures, registered here before the middleware module builds its dispatch maps: a
+ * subject-less flat mount, an admin action with both turns, and one with only the subject turn (since
+ * BS#3822 every production action that diffs capabilities also takes the station-wide turn).
  *
  * Requests are driven like the BS#3717 suite drives them: the audit middleware runs, and when it
  * calls `next()` the handler is entered through `holdTurnAcross`, as at the production mount. A
@@ -26,6 +26,7 @@ import { db, recordAccountAuditEvent } from '../../mocks/database.mock';
 import { ADMIN_ACTIONS, FLAT_MOUNTS, type AdminAction, type FlatMount } from '../../../apps/auth/audit-coverage';
 
 const PAIR_PATH = '/admin/turn-pair-fixture';
+const SUBJECT_ONLY_PATH = '/admin/turn-subject-only-fixture';
 const FLAT_PATH = '/turn-pair-flat-fixture';
 const SUBJECT = 'dj-pair-subject';
 
@@ -46,6 +47,10 @@ beforeAll(async () => {
     diffCapabilities: true,
     stationManagerTurn: true,
   });
+  (ADMIN_ACTIONS as Map<string, AdminAction>).set(SUBJECT_ONLY_PATH, {
+    action: 'admin.turn-subject-only',
+    diffCapabilities: true,
+  });
   (FLAT_MOUNTS as FlatMount[]).push({
     path: FLAT_PATH,
     action: 'turn-pair.flat',
@@ -63,6 +68,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   (ADMIN_ACTIONS as Map<string, AdminAction>).delete(PAIR_PATH);
+  (ADMIN_ACTIONS as Map<string, AdminAction>).delete(SUBJECT_ONLY_PATH);
   (FLAT_MOUNTS as FlatMount[]).splice(
     FLAT_MOUNTS.findIndex((m) => m.path === FLAT_PATH),
     1
@@ -85,7 +91,7 @@ const settleRequests = async (): Promise<void> => {
 /** Every request's `finishHandler`, so a test that leaves a handler running does not leak its turn into the next test. */
 const openHandlers: Array<() => void> = [];
 
-type Kind = 'flat' | 'pair' | 'update-user' | 'create-user';
+type Kind = 'flat' | 'pair' | 'subject-only' | 'create-user';
 
 interface Held {
   stationWide: boolean;
@@ -140,7 +146,11 @@ function request(
   if (kind === 'flat') {
     dispatchAuthenticated({ ...base, path: FLAT_PATH } as Request, res, next as NextFunction);
   } else {
-    const path = { pair: '/turn-pair-fixture', 'update-user': '/update-user', 'create-user': '/create-user' }[kind];
+    const path = {
+      pair: '/turn-pair-fixture',
+      'subject-only': '/turn-subject-only-fixture',
+      'create-user': '/create-user',
+    }[kind];
     adminAudit()({ ...base, baseUrl: '/auth/admin', path } as Request, res, next as NextFunction);
   }
   return { res, next, handler, held, finishHandler, triggerClose };
@@ -245,10 +255,10 @@ describe('the ordered pair: station-wide turn first, then the subject turn', () 
   it('takes the station-wide turn before the subject turn: a request waiting for the station has not queued on its subject', async () => {
     const holder = request('flat', 'bearer-1', { defer: true });
     const pair = request('pair', 'bearer-2');
-    const sameSubject = request('update-user', 'bearer-3');
+    const sameSubject = request('subject-only', 'bearer-3');
     await settleRequests();
     expect(pair.handler).not.toHaveBeenCalled();
-    // The pair has not taken its subject turn, so a plain update of that subject is not queued behind it.
+    // The pair has not taken its subject turn, so a subject-only request for it is not queued behind it.
     expect(sameSubject.handler).toHaveBeenCalledTimes(1);
 
     holder.finishHandler();
@@ -289,7 +299,7 @@ describe('the ordered pair: station-wide turn first, then the subject turn', () 
   });
 
   it('does not deadlock a pair request against a subject-only holder and a station-only request queued around it', async () => {
-    const subjectOnly = request('update-user', 'bearer-1', { defer: true });
+    const subjectOnly = request('subject-only', 'bearer-1', { defer: true });
     const pair = request('pair', 'bearer-2');
     const stationOnly = request('flat', 'bearer-3');
     await settleRequests();
@@ -303,7 +313,7 @@ describe('the ordered pair: station-wide turn first, then the subject turn', () 
   });
 
   it('gives the station-wide turn back when the subject wait times out, and refuses with the subject message', async () => {
-    const subjectHolder = request('update-user', 'bearer-1', { defer: true });
+    const subjectHolder = request('subject-only', 'bearer-1', { defer: true });
     const pair = request('pair', 'bearer-2');
     await settleRequests();
     expect(pair.handler).not.toHaveBeenCalled();
@@ -328,7 +338,7 @@ describe('the ordered pair: station-wide turn first, then the subject turn', () 
     await settleRequests();
     expect(pair.res.json).toHaveBeenCalledWith(STATION_CONFLICT);
 
-    const sameSubject = request('update-user', 'bearer-3');
+    const sameSubject = request('subject-only', 'bearer-3');
     await settleRequests();
     expect(sameSubject.handler).toHaveBeenCalledTimes(1);
     holder.finishHandler();
@@ -341,7 +351,7 @@ describe('the pair gives back every turn it holds', () => {
     await settleRequests();
     expect(pair.handler).toHaveBeenCalledTimes(1);
     const stationOnly = request('flat', 'bearer-2');
-    const subjectOnly = request('update-user', 'bearer-3');
+    const subjectOnly = request('subject-only', 'bearer-3');
     await settleRequests();
     expect(stationOnly.handler).not.toHaveBeenCalled();
     expect(subjectOnly.handler).not.toHaveBeenCalled();
@@ -354,7 +364,7 @@ describe('the pair gives back every turn it holds', () => {
   });
 
   it('gives back the fixed key when the socket closes while the request holds it and waits on its subject', async () => {
-    const subjectHolder = request('update-user', 'bearer-1', { defer: true });
+    const subjectHolder = request('subject-only', 'bearer-1', { defer: true });
     const pair = request('pair', 'bearer-2');
     await settleRequests();
     expect(pair.handler).not.toHaveBeenCalled();
@@ -375,7 +385,7 @@ describe('the pair gives back every turn it holds', () => {
     await settleRequests();
     expect(pair.handler).toHaveBeenCalledTimes(1);
     const stationOnly = request('flat', 'bearer-2');
-    const subjectOnly = request('update-user', 'bearer-3');
+    const subjectOnly = request('subject-only', 'bearer-3');
     await settleRequests();
 
     pair.triggerClose();
@@ -391,7 +401,7 @@ describe('the pair gives back every turn it holds', () => {
 
   it('does not queue on its subject when the socket closed while it waited for the fixed key', async () => {
     const stationHolder = request('flat', 'bearer-1', { defer: true });
-    const subjectHolder = request('update-user', 'bearer-2', { defer: true });
+    const subjectHolder = request('subject-only', 'bearer-2', { defer: true });
     const pair = request('pair', 'bearer-3');
     await settleRequests();
     pair.triggerClose();
@@ -426,7 +436,7 @@ describe('a turn held past the hold limit is reported, never released, and the r
   });
 
   it('keeps the per-subject report text exactly as before', async () => {
-    const stuck = request('update-user', 'bearer-1', { defer: true });
+    const stuck = request('subject-only', 'bearer-1', { defer: true });
     await settleRequests();
     jest.advanceTimersByTime(15_000);
     await settleRequests();
@@ -450,18 +460,18 @@ describe('a flat mount that does not resolve an actor cannot carry the station-w
 });
 
 describe('without the flag, the two existing branches behave as before', () => {
-  it('admin/update-user takes only the subject turn, and a held station-wide turn does not delay it', async () => {
+  it('a subject-only action takes only the subject turn, and a held station-wide turn does not delay it', async () => {
     const station = request('flat', 'bearer-1', { defer: true });
-    const update = request('update-user', 'bearer-2');
+    const update = request('subject-only', 'bearer-2');
     await settleRequests();
     expect(update.handler).toHaveBeenCalledTimes(1);
     expect(update.held).toEqual([{ stationWide: false, subject: SUBJECT }]);
     station.finishHandler();
   });
 
-  it('admin/update-user still serializes calls on one subject and refuses the late one with the subject message', async () => {
-    const a = request('update-user', 'bearer-1', { defer: true });
-    const b = request('update-user', 'bearer-2');
+  it('a subject-only action still serializes calls on one subject and refuses the late one with the subject message', async () => {
+    const a = request('subject-only', 'bearer-1', { defer: true });
+    const b = request('subject-only', 'bearer-2');
     await settleRequests();
     expect(b.handler).not.toHaveBeenCalled();
     jest.advanceTimersByTime(5_000);

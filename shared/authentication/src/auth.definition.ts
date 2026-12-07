@@ -33,6 +33,7 @@ import { generateId } from '@better-auth/core/utils/id';
 import { and, eq, sql } from 'drizzle-orm';
 import { authLogHandler } from './auth-log';
 import { capabilityAssignGuardPlugin } from './capability-assign-plugin';
+import { protectedAccountGuardPlugin } from './protected-account-guard';
 import { WXYCRoles } from './auth.roles';
 import {
   applyDeviceApproveRoleGate,
@@ -81,6 +82,21 @@ const readCapabilities = async (userId: string): Promise<string[]> => {
   const rows = await db.select({ capabilities: user.capabilities }).from(user).where(eq(user.id, userId)).limit(1);
   return rows[0]?.capabilities ?? [];
 };
+
+/** An organization's memberships for the last-station-manager guard (BS#3822), which applies the role predicate. */
+const selectOrgAccounts = async (orgSlug: string) =>
+  db
+    .select({
+      userId: user.id,
+      memberRole: member.role,
+      userRole: user.role,
+      banned: user.banned,
+      banExpires: user.banExpires,
+    })
+    .from(member)
+    .innerJoin(user, eq(member.userId, user.id))
+    .innerJoin(organization, eq(member.organizationId, organization.id))
+    .where(eq(organization.slug, orgSlug));
 
 /**
  * Does any *other* membership in the default organization still justify the
@@ -348,6 +364,8 @@ export const auth = betterAuth({
     bearer(),
     // BS#3570: resolves the session through auth.api.getSession so bearer callers are seen, see capability-assign-plugin.ts.
     capabilityAssignGuardPlugin(() => auth, { selectMemberRole, readCapabilities }),
+    // BS#3822: refuses an admin-route write that would leave no usable station manager, see protected-account-guard.ts.
+    protectedAccountGuardPlugin({ selectOrgAccounts }),
     jwt({
       // JWT plugin configuration
       // JWKS endpoint automatically exposed at /api/auth/jwks

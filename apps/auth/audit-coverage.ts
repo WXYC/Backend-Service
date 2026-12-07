@@ -96,7 +96,7 @@ export interface AdminActionBase {
   serializeSessionRead?: true;
   /** BS#3473: set for a route that writes `capabilities` — the middleware diffs the subject's `capabilities` around the write and writes one `capability.grant|revoke.<name>` row per change. `'created'` (`admin/create-user`, BS#3570) means the subject does not exist yet, so the before-state is empty. `true` (`admin/update-user`, BS#3717) queues concurrent calls on the same subject (in-process, after the actor resolves, bounded wait then 409, turn held across the awaited auth handler) so each diff sees only its own write. */
   diffCapabilities?: true | 'created';
-  /** BS#3821: the request takes the one station-wide turn after the actor resolves, before any per-subject turn, whether or not a subject is known and whether or not `diffCapabilities` is set. See the turn-queue comment in `account-audit-middleware.ts`. */
+  /** BS#3821: the request takes the one station-wide turn after the actor resolves, before any per-subject turn, whether or not a subject is known and whether or not `diffCapabilities` is set. See the turn-queue comment in `account-audit-middleware.ts`. BS#3822: the routes in `STATION_MANAGER_WRITE_PATHS` (shared/authentication/src/last-station-manager.ts) must set it. */
   stationManagerTurn?: true;
   /**
    * M4 (code review BS#2547): true for an `ADMIN_ACTIONS` entry that
@@ -160,7 +160,8 @@ export const STATION_SIGNUP_ADMIN_OPS = ['reveal', 'rotate', 'revoke', 'clear-co
  * derived from `STATION_SIGNUP_ADMIN_OPS` rather than hand-listed.
  */
 export const ADMIN_ACTIONS: ReadonlyMap<string, AdminAction> = new Map([
-  ['/admin/set-role', { action: 'admin.set-role' }],
+  // BS#3822: every route the last-station-manager guard covers sets `stationManagerTurn`; without it the guard refuses.
+  ['/admin/set-role', { action: 'admin.set-role', stationManagerTurn: true }],
   ['/admin/get-user', { action: 'admin.get-user', includeGet: true }],
   // BS#2553 (resolves the M4 follow-up, code review BS#2537 PR #2545): the
   // created user doesn't exist yet at request time, so there is no `userId`
@@ -180,19 +181,19 @@ export const ADMIN_ACTIONS: ReadonlyMap<string, AdminAction> = new Map([
       diffCapabilities: 'created',
     },
   ],
-  ['/admin/update-user', { action: 'admin.update-user', diffCapabilities: true }],
+  ['/admin/update-user', { action: 'admin.update-user', diffCapabilities: true, stationManagerTurn: true }],
   ['/admin/list-users', { action: 'admin.list-users', includeGet: true }],
   // `list-user-sessions` is POST in the installed better-auth version
   // (auto-covered by the non-GET rule either way); `includeGet` is set
   // here too, for a future version that reverts it to GET.
   ['/admin/list-user-sessions', { action: 'admin.list-user-sessions', includeGet: true }],
   ['/admin/unban-user', { action: 'admin.unban-user' }],
-  ['/admin/ban-user', { action: 'admin.ban-user' }],
+  ['/admin/ban-user', { action: 'admin.ban-user', stationManagerTurn: true }],
   ['/admin/impersonate-user', { action: 'admin.impersonate-user' }],
   ['/admin/stop-impersonating', { action: 'admin.stop-impersonating', serializeSessionRead: true }],
   ['/admin/revoke-user-session', { action: 'admin.revoke-user-session', serializeSessionRead: true }],
   ['/admin/revoke-user-sessions', { action: 'admin.revoke-user-sessions', serializeSessionRead: true }],
-  ['/admin/remove-user', { action: 'admin.remove-user', serializeSessionRead: true }],
+  ['/admin/remove-user', { action: 'admin.remove-user', serializeSessionRead: true, stationManagerTurn: true }],
   ['/admin/set-user-password', { action: 'admin.set-user-password' }],
   ['/admin/has-permission', { action: 'admin.has-permission' }],
   // handWritten: true — app.ts's own POST /auth/admin/provision-user
