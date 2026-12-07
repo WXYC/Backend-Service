@@ -154,17 +154,56 @@ describe('protected-account-guard plugin hook', () => {
 
   describe('a caller the admin plugin would refuse', () => {
     it.each([
-      ['/admin/set-role', { userId: 'sm-1', role: 'user' }, { user: ['set-role'] }],
-      ['/admin/update-user', { userId: 'sm-1', data: { role: 'user' } }, { user: ['update', 'set-role'] }],
-      ['/admin/update-user', { userId: 'sm-1', data: { banned: true } }, { user: ['update', 'ban'] }],
-      ['/admin/update-user', { userId: 'sm-1', data: { banned: true, banReason: 'x' } }, { user: ['update', 'ban'] }],
-      ['/admin/ban-user', { userId: 'sm-1' }, { user: ['ban'] }],
-      ['/admin/remove-user', { userId: 'sm-1' }, { user: ['delete'] }],
-    ])("asks the plugin's own permission check about %s %j", async (path, body, permissions) => {
+      ['/admin/set-role', { userId: 'sm-1', role: 'user' }, [['set-role']]],
+      ['/admin/update-user', { userId: 'sm-1', data: { role: 'user' } }, [['update'], ['set-role']]],
+      ['/admin/update-user', { userId: 'sm-1', data: { banned: true } }, [['update'], ['ban']]],
+      ['/admin/update-user', { userId: 'sm-1', data: { banned: true, banReason: 'x' } }, [['update'], ['ban']]],
+      ['/admin/ban-user', { userId: 'sm-1' }, [['ban']]],
+      ['/admin/remove-user', { userId: 'sm-1' }, [['delete']]],
+    ])("asks the plugin's own permission check one permission at a time about %s %j", async (path, body, actions) => {
       await expect(inTurn(path, body)).rejects.toMatchObject({ body: { code: 'LAST_STATION_MANAGER' } });
-      expect(userHasPermission).toHaveBeenCalledWith({
-        body: { userId: 'operator-1', role: 'admin', permissions },
+      expect(userHasPermission.mock.calls).toEqual(
+        actions.map((action) => [{ body: { userId: 'operator-1', role: 'admin', permissions: { user: action } } }])
+      );
+    });
+
+    const answers = (byAction: Record<string, boolean | 'throws' | 'hangs'>) =>
+      userHasPermission.mockImplementation(async ({ body }) => {
+        const answer = byAction[body.permissions.user[0]] ?? true;
+        if (answer === 'throws') {
+          throw new Error('lookup failed');
+        }
+        if (answer === 'hangs') {
+          return new Promise(() => undefined);
+        }
+        return { success: answer };
       });
+    const updateAndBan = () => inTurn('/admin/update-user', { userId: 'sm-1', data: { banned: true } });
+
+    it.each([
+      ['lacks ban but holds update', { ban: false }],
+      ['lacks update but holds ban', { update: false }],
+      ['lacks ban while the other question throws', { update: 'throws', ban: false }],
+      ['lacks ban while the other question never answers', { update: 'hangs', ban: false }],
+    ] as const)('is skipped when a caller %s, as the plugin refuses on any one', async (_label, byAction) => {
+      answers(byAction);
+      await expect(updateAndBan()).resolves.toBeUndefined();
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['one question throws and the other allows', { update: 'throws' }],
+      ['one question never answers and the other allows', { ban: 'hangs' }],
+      ['both allow', {}],
+    ] as const)('is asserted when %s', async (_label, byAction) => {
+      answers(byAction);
+      const outcome = jest.fn();
+      void updateAndBan().then(
+        () => outcome('allowed'),
+        (error: { body?: { code?: string } }) => outcome(error.body?.code)
+      );
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toHaveBeenCalledWith('LAST_STATION_MANAGER');
     });
 
     it("gets no verdict and no read, and is left to the plugin's refusal", async () => {
@@ -244,7 +283,48 @@ describe('protected-account-guard plugin hook', () => {
     await jest.advanceTimersByTimeAsync(4_999);
     expect(outcome).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
-    expect(outcome).toHaveBeenCalledWith('station manager read gave no answer in 5000ms');
+    expect(outcome).toHaveBeenCalledWith('station manager guard gave no answer in 5000ms');
+  });
+
+  describe('one deadline for the whole guard', () => {
+    const settle = (run: () => Promise<void>) => {
+      const outcome = jest.fn();
+      void run().then(
+        () => outcome('allowed'),
+        (error: { message?: string; body?: { code?: string } }) => outcome(error.body?.code ?? error.message)
+      );
+      return outcome;
+    };
+
+    it('refuses at 5 s in all when the caller lookup and the read both stall, not after 10 s', async () => {
+      getSession.mockReturnValue(new Promise(() => undefined));
+      select.mockReturnValue(new Promise(() => undefined));
+      const outcome = settle(removal);
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(outcome).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(outcome).toHaveBeenCalledWith('station manager guard gave no answer in 5000ms');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('asserts when the caller lookup stalls and time remains for the read', async () => {
+      getSession.mockReturnValue(new Promise(() => undefined));
+      const outcome = settle(() => inTurn('/admin/remove-user', { userId: 'sm-1' }));
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(outcome).toHaveBeenCalledWith('LAST_STATION_MANAGER');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('shares what the caller lookup left with the read', async () => {
+      getSession.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(null), 3_000)));
+      select.mockReturnValue(new Promise(() => undefined));
+      const outcome = settle(removal);
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(outcome).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(outcome).toHaveBeenCalledWith('station manager guard gave no answer in 5000ms');
+      expect(jest.getTimerCount()).toBe(0);
+    });
   });
 
   it('refuses the write when the read fails', async () => {
