@@ -29,43 +29,77 @@ export interface GuardAuth {
 }
 
 /**
- * The read runs while the request holds the station-wide turn, which is never released from a stuck holder, so it must
- * end. The 5s `statement_timeout` covers a slow query but not a wait for a pool connection or a dead socket.
+ * The whole guard runs while the request holds the station-wide turn, which is never released from a stuck holder, so it
+ * must end, and within what a waiter will itself put up with (5s). The 5s `statement_timeout` covers a slow query but
+ * not a wait for a pool connection or a dead socket. One deadline covers the caller lookup, the permission questions and
+ * the organization read together, so two slow steps cannot hold the turn for twice that.
  */
-const READ_TIMEOUT_MS = 5_000;
+const GUARD_DEADLINE_MS = 5_000;
+/** The caller lookup's own share of the deadline. A stall there is not a refusal, and the read still needs time. */
+const CALLER_LOOKUP_MS = 2_000;
 
-const withTimeout = async <T>(read: Promise<T>): Promise<T> => {
+/** A deadline that rejects once, and a `within` that races any step against it. Call `clear` when the guard ends. */
+const startDeadline = () => {
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
+  const expired = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(
-      () => reject(new Error(`station manager read gave no answer in ${READ_TIMEOUT_MS}ms`)),
-      READ_TIMEOUT_MS
+      () => reject(new Error(`station manager guard gave no answer in ${GUARD_DEADLINE_MS}ms`)),
+      GUARD_DEADLINE_MS
     );
   });
-  try {
-    return await Promise.race([read, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
+  expired.catch(() => undefined);
+  return {
+    within: <T>(step: Promise<T>): Promise<T> => Promise.race([step, expired]),
+    clear: () => clearTimeout(timer),
+  };
 };
 
-/** Whether the admin plugin will refuse this caller for the permissions the request needs; `false` when unknown. */
+const lookUpRefusal = async (auth: GuardAuth, headers: Headers, permissions: Permissions): Promise<boolean> => {
+  const caller = (await auth.api.getSession({ headers }))?.user;
+  if (!caller) {
+    return false;
+  }
+  const questions = Object.entries(permissions).flatMap(([resource, actions]) =>
+    actions.map((action) => ({ [resource]: [action] }))
+  );
+  return new Promise<boolean>((resolve) => {
+    let pending = questions.length;
+    const settle = (refused: boolean) => {
+      if (refused) {
+        resolve(true);
+      } else if (--pending === 0) {
+        resolve(false);
+      }
+    };
+    for (const question of questions) {
+      (async () =>
+        auth.api.userHasPermission({
+          body: { userId: caller.id, ...(caller.role && { role: caller.role }), permissions: question },
+        }))().then(
+        (answer) => settle(answer?.success === false),
+        () => settle(false)
+      );
+    }
+  });
+};
+
+/**
+ * Whether the admin plugin will refuse this caller for the permissions the request needs; `false` when unknown. The
+ * plugin checks each permission on its own and refuses when any one fails, so each is asked separately and one explicit
+ * `success: false` is enough. A question that throws, never answers or answers nothing usable is not a refusal, and a
+ * lookup that outlives its share of the deadline is not one either.
+ */
 const callerIsRefused = async (auth: GuardAuth, headers: Headers, permissions: Permissions): Promise<boolean> => {
+  let timer: NodeJS.Timeout | undefined;
+  const stalled = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), CALLER_LOOKUP_MS);
+  });
   try {
-    return await withTimeout(
-      (async () => {
-        const caller = (await auth.api.getSession({ headers }))?.user;
-        if (!caller) {
-          return false;
-        }
-        const answer = await auth.api.userHasPermission({
-          body: { userId: caller.id, ...(caller.role && { role: caller.role }), permissions },
-        });
-        return answer?.success === false;
-      })()
-    );
+    return await Promise.race([lookUpRefusal(auth, headers, permissions), stalled]);
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 };
 
@@ -107,19 +141,24 @@ export function protectedAccountGuardPlugin(
               });
             }
             const headers = ctx.request?.headers ?? ctx.headers ?? new Headers();
-            if (await callerIsRefused(getAuth(), headers, write.permissions)) {
-              return;
+            const deadline = startDeadline();
+            try {
+              if (await callerIsRefused(getAuth(), headers, write.permissions)) {
+                return;
+              }
+              const orgSlug = process.env.DEFAULT_ORG_SLUG;
+              if (!orgSlug) {
+                // Nothing requires the slug at boot (other features skip when it is unset), so this can happen in
+                // production: fail closed, as a failed read does, rather than let every roster write through.
+                console.error(
+                  'DEFAULT_ORG_SLUG is not set on the auth service: refusing a role, ban or removal write because the last-station-manager check cannot run without it'
+                );
+                throw new Error('DEFAULT_ORG_SLUG is not set, so the last-station-manager check cannot run');
+              }
+              assertStationManagerRemains(ctx.path, ctx.body, await deadline.within(deps.selectOrgAccounts(orgSlug)));
+            } finally {
+              deadline.clear();
             }
-            const orgSlug = process.env.DEFAULT_ORG_SLUG;
-            if (!orgSlug) {
-              // Nothing requires the slug at boot (other features skip when it is unset), so this can happen in
-              // production: fail closed, as a failed read does, rather than let every roster write through.
-              console.error(
-                'DEFAULT_ORG_SLUG is not set, refusing the write the last-station-manager check cannot make'
-              );
-              throw new Error('DEFAULT_ORG_SLUG is not set, so the last-station-manager check cannot run');
-            }
-            assertStationManagerRemains(ctx.path, ctx.body, await withTimeout(deps.selectOrgAccounts(orgSlug)));
           }),
         },
       ],
