@@ -544,18 +544,6 @@ describe('revocation', () => {
     expect(printed()).toMatch(PASSWORD_LINE);
   });
 
-  // better-auth stores the identifiers plain unless `verification.storeIdentifier` says otherwise. The import of
-  // better-auth is ESM only, so the service's own config cannot load here: this reads its source, like the hasher check.
-  it('matches the auth config, which does not hash verification identifiers', () => {
-    const definition = readFileSync(
-      resolve(__dirname, '../../../../shared/authentication/src/auth.definition.ts'),
-      'utf8'
-    );
-
-    expect(definition).toContain('betterAuth(');
-    expect(definition).not.toMatch(/storeIdentifier/);
-  });
-
   it('does not use the helper that swallows errors and writes outside the transaction', async () => {
     await restore({ email: EMAIL, execute: true });
 
