@@ -8,7 +8,7 @@
  * The admin plugin only admits users carrying the global `admin` flag, which
  * only station managers get, so a non-manager would be refused by the plugin
  * even without the check. `test_music_director` is therefore given the flag for
- * the duration of this spec: its refusals can only come from the assigner check.
+ * every block but the last: there its refusals can only come from the assigner check.
  * Since `@wxyc/shared` 12.20.0 (wxyc-shared#784) a `musicDirector` member role may
  * assign `reviews_beta` and nothing else, so with the flag that one write succeeds.
  * `test_dj1` keeps no flag and is refused at either layer. The last block clears the
