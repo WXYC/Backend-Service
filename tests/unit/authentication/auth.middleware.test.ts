@@ -102,6 +102,24 @@ describe('requirePermissions middleware', () => {
       expect(req.auth?.id).toBe('jwt-user-id');
     });
 
+    // No capability check runs under bypass, so a decoded token must not be
+    // able to claim one admitted it (BS#3249).
+    it('does not take admittedByCapability from a decoded token', async () => {
+      mockedDecodeJwt.mockReturnValue({
+        sub: 'jwt-user-id',
+        email: 'test@wxyc.org',
+        role: 'dj',
+        admittedByCapability: 'archive_admin',
+      });
+      const { req, res, next } = createMocks('Bearer some.jwt.token');
+      const middleware = requirePermissions({ bin: ['read'] }, { capability: 'archive_admin' });
+
+      await middleware(req, res, next);
+
+      expect(next).toHaveBeenCalled();
+      expect(req.auth?.admittedByCapability).toBeUndefined();
+    });
+
     it('should use raw token as user ID when token is not a valid JWT', async () => {
       mockedDecodeJwt.mockImplementation(() => {
         throw new Error('Invalid token');
