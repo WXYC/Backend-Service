@@ -33,7 +33,7 @@ import { generateId } from '@better-auth/core/utils/id';
 import { and, eq, sql } from 'drizzle-orm';
 import { authLogHandler } from './auth-log';
 import { capabilityAssignGuardPlugin } from './capability-assign-plugin';
-import { protectedAccountGuardPlugin } from './protected-account-guard';
+import { protectedAccountGuardPlugin, type GuardAuth } from './protected-account-guard';
 import { WXYCRoles } from './auth.roles';
 import {
   applyDeviceApproveRoleGate,
@@ -365,7 +365,8 @@ export const auth = betterAuth({
     // BS#3570: resolves the session through auth.api.getSession so bearer callers are seen, see capability-assign-plugin.ts.
     capabilityAssignGuardPlugin(() => auth, { selectMemberRole, readCapabilities }),
     // BS#3822: refuses an admin-route write that would leave no usable station manager, see protected-account-guard.ts.
-    protectedAccountGuardPlugin({ selectOrgAccounts }),
+    // The cast: while `auth` is being defined its type has no plugin endpoints, but `admin()` is registered above.
+    protectedAccountGuardPlugin(() => auth as unknown as GuardAuth, { selectOrgAccounts }),
     jwt({
       // JWT plugin configuration
       // JWKS endpoint automatically exposed at /api/auth/jwks

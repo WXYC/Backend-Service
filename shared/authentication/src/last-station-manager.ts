@@ -16,6 +16,10 @@ export interface OrgMemberAccount {
 /** The target account as the request would leave it; `null` means removed. */
 type Change = (account: OrgMemberAccount) => OrgMemberAccount | null;
 type Body = { userId?: unknown; role?: unknown; data?: unknown };
+/** An admin plugin permission statement, as `userHasPermission` takes it. */
+export type Permissions = Record<string, string[]>;
+
+const dataOf = (body: Body): Record<string, unknown> => (body.data ?? {}) as Record<string, unknown>;
 
 /** What the admin plugin persists for a `role` input: `parseRoles` joins an array with commas. */
 const persistedRole = (role: unknown): string | null => {
@@ -23,41 +27,72 @@ const persistedRole = (role: unknown): string | null => {
   return typeof joined === 'string' ? joined : null;
 };
 
-/** Each guarded route's own write, or `null` when this request writes nothing that decides usability. */
-const WRITES: Record<string, (body: Body) => Change | null> = {
-  '/admin/set-role': (body) => (account) => ({ ...account, userRole: persistedRole(body.role) }),
-  // `data` is written straight through, so each column that decides usability is read from it.
-  '/admin/update-user': (body) => {
-    const data = (body.data ?? {}) as Record<string, unknown>;
-    const writes = (key: string) => Object.hasOwn(data, key);
-    if (!['role', 'banned', 'banExpires'].some(writes)) return null;
-    return (account) => ({
-      ...account,
-      ...(writes('role') && { userRole: persistedRole(data.role) }),
-      // Anything but false/null is taken as a ban: fail closed on a value the column might still read as true.
-      ...(writes('banned') && { banned: data.banned !== false && data.banned !== null }),
-      ...(writes('banExpires') && {
-        banExpires: data.banExpires === null ? null : new Date(data.banExpires as string),
-      }),
-    });
+/**
+ * Each guarded route: the admin plugin permissions it checks for this body (the plugin refuses with 403 when the caller
+ * lacks any of them, see `callerIsRefused` in protected-account-guard.ts), and its own write, or `null` when this
+ * request writes nothing that decides usability.
+ */
+const WRITES: Record<string, { permissions: (body: Body) => Permissions; change: (body: Body) => Change | null }> = {
+  '/admin/set-role': {
+    permissions: () => ({ user: ['set-role'] }),
+    change: (body) => (account) => ({ ...account, userRole: persistedRole(body.role) }),
   },
-  '/admin/ban-user': () => (account) => ({ ...account, banned: true, banExpires: null }),
-  '/admin/remove-user': () => () => null,
+  '/admin/update-user': {
+    permissions: (body) => {
+      const data = dataOf(body);
+      return {
+        user: [
+          'update',
+          ...(Object.hasOwn(data, 'role') ? ['set-role'] : []),
+          ...(['banned', 'banReason', 'banExpires'].some((key) => Object.hasOwn(data, key)) ? ['ban'] : []),
+        ],
+      };
+    },
+    // `data` is written straight through, so each column that decides usability is read from it.
+    change: (body) => {
+      const data = dataOf(body);
+      const writes = (key: string) => Object.hasOwn(data, key);
+      if (!['role', 'banned', 'banExpires'].some(writes)) {
+        return null;
+      }
+      return (account) => ({
+        ...account,
+        ...(writes('role') && { userRole: persistedRole(data.role) }),
+        // Anything but false/null is taken as a ban: fail closed on a value the column might still read as true.
+        ...(writes('banned') && { banned: data.banned !== false && data.banned !== null }),
+        ...(writes('banExpires') && {
+          banExpires: data.banExpires === null ? null : new Date(data.banExpires as string),
+        }),
+      });
+    },
+  },
+  '/admin/ban-user': {
+    permissions: () => ({ user: ['ban'] }),
+    // Always a ban in force. better-auth can leave an already-lapsed expiry in place when no `banExpiresIn` is given, so
+    // this over-refuses in that corner on purpose: it fails closed.
+    change: () => (account) => ({ ...account, banned: true, banExpires: null }),
+  },
+  '/admin/remove-user': { permissions: () => ({ user: ['delete'] }), change: () => () => null },
 };
 
 /** The routes this rule covers (BS#3822). Membership and self-service routes are BS#3823. */
 export const STATION_MANAGER_WRITE_PATHS: readonly string[] = Object.keys(WRITES);
 
-/** The write a request would make to an account's usability, or `null` when the rule does not apply to it. */
+/**
+ * The write a request would make to an account's usability, and the admin plugin permissions the same request needs, or
+ * `null` when the rule does not apply to it.
+ */
 export function stationManagerWrite(
   path: string | undefined,
   body: unknown
-): { userId: string; change: Change } | null {
-  if (path === undefined || !Object.hasOwn(WRITES, path)) return null;
+): { userId: string; change: Change; permissions: Permissions } | null {
+  if (path === undefined || !Object.hasOwn(WRITES, path)) {
+    return null;
+  }
   const input = (body ?? {}) as Body;
-  const change = WRITES[path](input);
+  const change = WRITES[path].change(input);
   // `String()` is the plugin's own `z.coerce.string()`, which runs after the before-hook sees the raw body.
-  return change && { userId: String(input.userId), change };
+  return change && { userId: String(input.userId), change, permissions: WRITES[path].permissions(input) };
 }
 
 /**
@@ -79,11 +114,15 @@ export function assertStationManagerRemains(
   now = Date.now()
 ): void {
   const write = stationManagerWrite(path, body);
-  if (!write) return;
+  if (!write) {
+    return;
+  }
 
   const managers = accounts.filter((account) => isUsableStationManager(account, now));
   const survives = managers.some((account) => {
-    if (account.userId !== write.userId) return true;
+    if (account.userId !== write.userId) {
+      return true;
+    }
     const after = write.change(account);
     return after !== null && isUsableStationManager(after, now);
   });
