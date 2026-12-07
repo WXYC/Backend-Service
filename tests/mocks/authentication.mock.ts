@@ -52,4 +52,8 @@ export { isBanInForce } from '../../shared/authentication/src/ban-in-force';
 export { roleGrants } from '../../shared/authentication/src/auth.roles';
 
 // Real implementation: the turn context is a bare AsyncLocalStorage that `holdTurnAcross` runs the handler inside.
-export { capabilityTurn, heldCapabilityTurnSubject } from '../../shared/authentication/src/capability-turn';
+export {
+  capabilityTurn,
+  heldCapabilityTurnSubject,
+  heldStationManagerTurn,
+} from '../../shared/authentication/src/capability-turn';
