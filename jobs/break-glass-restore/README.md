@@ -20,6 +20,8 @@ After the commit it writes one `account_audit_event` row (`action: 'job.break-gl
 
 It never creates an account: an unknown email stops the run. It does not touch request-line bans (`banned_fingerprints`), which belong to listener devices, and it keeps the account's standing application consents (`auth_oauth_consent`).
 
+The job is correct only while `shared/authentication/src/auth.definition.ts` sets no custom `emailAndPassword.password` hasher, no `verification.storeIdentifier` and no `secondaryStorage`; `tests/unit/jobs/break-glass-restore/auth-options.test.ts` pins all three.
+
 ## What it cannot revoke
 
 JWTs already issued stay valid until they expire: they are checked without a database lookup. A JWT from the auth service lasts 15 minutes, and an OIDC ID token lasts an hour. If the account may be in someone else's hands, treat it as theirs for that long after the run.

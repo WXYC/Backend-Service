@@ -29,13 +29,4 @@ describe('hashAccountPassword', () => {
       /export \{ hashAccountPassword \} from '\.\/password';/
     );
   });
-
-  // The helper is the DEFAULT hasher. A custom `emailAndPassword.password` would make sign-in verify with something
-  // else, and a restored account could not sign in.
-  it('matches the auth config, which sets no custom password hasher', () => {
-    const definition = readFileSync(resolve(AUTH_SRC, 'auth.definition.ts'), 'utf8');
-
-    expect(definition).toContain('emailAndPassword: {');
-    expect(definition).not.toMatch(/^\s+password:\s*\{/m);
-  });
 });
