@@ -132,6 +132,8 @@ export function requirePermissions(required: RequiredPermissions, options: Requi
           // now refuses the implicit spread; the cast makes the existing
           // intent explicit without changing runtime behavior.
           req.auth = { ...payload, id: userId } as WXYCAuthJwtPayload;
+          // No capability check runs here, so nothing may claim one admitted it.
+          delete req.auth.admittedByCapability;
 
           // Check if user is banned (BS#1941): this branch skips JWKS
           // signature verification but a JWT-shaped bypass token still

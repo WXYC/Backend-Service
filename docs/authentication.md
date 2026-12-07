@@ -34,7 +34,7 @@ The `shared/authentication` workspace package wraps better-auth and provides JWT
 
 `reviews` gates the in-app review workflow (ADR 0006) and is deliberately a separate key from `album_reviews`, which gates the Google Form archive (ADR 0011). `dj` gets `read` and `write`, so first-semester DJs can review records as part of their assignments; `musicDirector` and `stationManager` add `manage`. `member` decides it as `[]`.
 
-**JWT payload**: `sub` (user ID), `email`, `role` (queried from the organization member table, not `user.role`).
+**JWT payload**: `sub` (user ID), `email`, `role` (queried from the organization member table, not `user.role`), `capabilities` (`auth_user.capabilities`, emitted verbatim).
 
 **`requirePermissions` middleware flow:**
 
@@ -43,8 +43,7 @@ The `shared/authentication` workspace package wraps better-auth and provides JWT
 3. Check issuer and audience claims
 4. Resolve the role string through `normalizeRole` → `@wxyc/shared`'s `canonicalizeRole` (403 on `undefined`). This **accepts** more than `WXYCRoles`' literal keys — `admin`/`owner` and case/underscore variants resolve — and **rejects** prototype keys, which the previous `role in WXYCRoles` check let through (`role: 'toString'` resolved and then crashed the middleware with a 500). Stored and emitted role values are always the four station keys; the alias set is read-side only.
 5. Check permissions using the role's authorize function
-6. If the permission check fails and the route passed `requirePermissions(required, { capability })`, admit the caller when the verified `capabilities` claim is an array of strings that contains that name, and record it as `req.auth.admittedByCapability`. Otherwise 403.
-7. 403 if role invalid or permissions insufficient (with no capability admission)
+6. If the permission check fails and the route passed `requirePermissions(required, { capability })`, admit the caller when the verified `capabilities` claim is an array of strings that contains that name, and record it as `req.auth.admittedByCapability`. Otherwise 403 (`Forbidden: insufficient permissions`); a missing or invalid role is refused with its own 403 before this step.
 
 **Auth bypass**: Set `AUTH_BYPASS=true` to skip JWT verification in tests. Rate limiting is disabled when `NODE_ENV=test`.
 
