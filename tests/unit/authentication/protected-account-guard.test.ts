@@ -16,35 +16,39 @@ const LAST_MANAGER = {
 };
 
 // better-auth is ESM-only, so the real router runs in a child process, as in capability-assign-plugin.test.ts.
-describe('last-station-manager guard against the real better-auth router (BS#3822)', () => {
+const runFixture = async (name: string): Promise<Record<string, any>> => {
   const outDir = resolve(__dirname, '../../../shared/authentication/node_modules/.cache/station-manager-guard-test');
-  const outFile = resolve(outDir, 'drive-station-manager-guard.mjs');
+  const outFile = resolve(outDir, `${name}.mjs`);
+  mkdirSync(outDir, { recursive: true });
+  const stub = resolve(__dirname, 'fixtures/stub-authentication.ts');
+  await build({
+    entryPoints: [resolve(__dirname, `fixtures/${name}.ts`)],
+    outfile: outFile,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    packages: 'external',
+    alias: {
+      '@wxyc/authentication': stub,
+      '@wxyc/database': stub,
+      '@wxyc/observability': stub,
+      'drizzle-orm': stub,
+    },
+    logLevel: 'silent',
+  });
+  const run = spawnSync(process.execPath, [outFile], { encoding: 'utf8', timeout: 60_000 });
+  const line = `${run.stdout}`.split('\n').find((l) => l.startsWith('RESULT '));
+  if (!line) {
+    throw new Error(`fixture produced no result: ${run.stdout}\n${run.stderr}`);
+  }
+  return JSON.parse(line.slice('RESULT '.length));
+};
+
+describe('last-station-manager guard against the real better-auth router (BS#3822)', () => {
   let result: Record<string, any>;
 
   beforeAll(async () => {
-    mkdirSync(outDir, { recursive: true });
-    const stub = resolve(__dirname, 'fixtures/stub-authentication.ts');
-    await build({
-      entryPoints: [resolve(__dirname, 'fixtures/drive-station-manager-guard.ts')],
-      outfile: outFile,
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      packages: 'external',
-      alias: {
-        '@wxyc/authentication': stub,
-        '@wxyc/database': stub,
-        '@wxyc/observability': stub,
-        'drizzle-orm': stub,
-      },
-      logLevel: 'silent',
-    });
-    const run = spawnSync(process.execPath, [outFile], { encoding: 'utf8', timeout: 60_000 });
-    const line = `${run.stdout}`.split('\n').find((l) => l.startsWith('RESULT '));
-    if (!line) {
-      throw new Error(`fixture produced no result: ${run.stdout}\n${run.stderr}`);
-    }
-    result = JSON.parse(line.slice('RESULT '.length));
+    result = await runFixture('drive-station-manager-guard');
   }, 120_000);
 
   it.each(GUARDED)('refuses %s on the last station manager, writes nothing and audits the code', (op) => {
@@ -98,16 +102,101 @@ describe('last-station-manager guard against the real better-auth router (BS#382
   });
 });
 
+describe('membership and self-service routes against the real organization plugin (BS#3823)', () => {
+  const OPS = [
+    'update-member-role',
+    'remove-member by id',
+    'remove-member by email',
+    'leave',
+    'delete',
+    'update slug',
+    'delete-user',
+  ];
+  let result: Record<string, any>;
+
+  beforeAll(async () => {
+    result = await runFixture('drive-station-manager-membership');
+  }, 120_000);
+
+  it.each(OPS)('refuses %s from a bearer caller on the last station manager, and writes nothing', (op) => {
+    expect(result.lastManager[op]).toEqual({
+      ...LAST_MANAGER,
+      after: { slug: 'test-org', memberRole: 'stationManager', account: true },
+    });
+  });
+
+  it.each(OPS)('refuses %s from a request that does not hold the station-wide turn', (op) => {
+    expect(result.withoutTurn[op]).toBe('STATION_TURN_REQUIRED');
+  });
+
+  it.each([
+    'plain remove-member by id',
+    'plain delete',
+    'plain update slug',
+    'outsider update-member-role',
+    'outsider remove-member by id',
+    'outsider delete',
+    'outsider update slug',
+  ])("leaves '%s' to the plugin's refusal, whoever the target is", (key) => {
+    const { onLastManager, onOrdinary } = result.refusedCaller[key];
+    expect(onLastManager.status).toBeGreaterThanOrEqual(400);
+    expect(onLastManager.code).not.toBe('LAST_STATION_MANAGER');
+    expect(onLastManager).toEqual(onOrdinary);
+  });
+
+  it("leaves a station manager's delete to the plugin, as no WXYC role may delete an organization", () => {
+    expect(result.stationManagerDelete).toMatchObject({
+      status: 403,
+      code: 'YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION',
+      after: { slug: 'test-org' },
+    });
+  });
+
+  it('refuses a member id or email that resolves to nobody', () => {
+    expect(result.unresolved).toEqual({
+      'remove-member': 'LAST_STATION_MANAGER',
+      'update-member-role': 'LAST_STATION_MANAGER',
+    });
+  });
+
+  it('lets an organization update that keeps the slug through without the turn', () => {
+    expect(result.rename).toBe(200);
+  });
+
+  it('passes writes on another organization', () => {
+    expect(result.otherOrg).toEqual([200, 200, 200, 200]);
+  });
+
+  it.each(['update-member-role', 'remove-member by id', 'remove-member by email', 'leave', 'delete-user'])(
+    'allows %s on one of two station managers',
+    (op) => {
+      expect(result.secondManager[op]).toBe(200);
+    }
+  );
+});
+
 describe('protected-account-guard plugin hook', () => {
   type Hook = {
     matcher: (ctx: { path?: string }) => boolean;
     handler: (ctx: { path: string; body: unknown }) => Promise<void>;
   };
   const accounts: OrgMemberAccount[] = [
-    { userId: 'sm-1', memberRole: 'stationManager', userRole: 'admin', banned: false, banExpires: null },
+    {
+      userId: 'sm-1',
+      memberId: 'member-sm-1',
+      organizationId: 'org-default',
+      email: 'sm-1@test.wxyc.org',
+      memberRole: 'stationManager',
+      userRole: 'admin',
+      banned: false,
+      banExpires: null,
+    },
   ];
   const select = jest.fn<(orgSlug: string) => Promise<OrgMemberAccount[]>>();
-  type Session = { user?: { id: string; role?: string | null } | null } | null;
+  type Session = {
+    user?: { id: string; role?: string | null } | null;
+    session?: { activeOrganizationId?: string | null };
+  } | null;
   const getSession = jest.fn<(input: { headers: Headers }) => Promise<Session>>();
   const userHasPermission =
     jest.fn<
@@ -115,7 +204,14 @@ describe('protected-account-guard plugin hook', () => {
         body: { userId: string; role?: string; permissions: Record<string, string[]> };
       }) => Promise<{ success: boolean }>
     >();
-  const plugin = protectedAccountGuardPlugin(() => ({ api: { getSession, userHasPermission } }), {
+  const hasPermission =
+    jest.fn<
+      (input: {
+        headers: Headers;
+        body: { organizationId?: string; permissions: Record<string, string[]> };
+      }) => Promise<{ success: boolean }>
+    >();
+  const plugin = protectedAccountGuardPlugin(() => ({ api: { getSession, userHasPermission, hasPermission } }), {
     selectOrgAccounts: select,
   }) as unknown as { hooks: { before: Hook[] } };
   const hook = plugin.hooks.before[0];
@@ -130,6 +226,7 @@ describe('protected-account-guard plugin hook', () => {
     select.mockReset().mockResolvedValue(accounts);
     getSession.mockReset().mockResolvedValue({ user: { id: 'operator-1', role: 'admin' } });
     userHasPermission.mockReset().mockResolvedValue({ success: true });
+    hasPermission.mockReset().mockResolvedValue({ success: true });
   });
   afterEach(() => {
     jest.useRealTimers();
@@ -246,10 +343,164 @@ describe('protected-account-guard plugin hook', () => {
     });
   });
 
-  it('matches the four guarded routes and no other', () => {
-    expect(GUARDED.filter((op) => hook.matcher({ path: `/admin/${op}` }))).toEqual([...GUARDED]);
+  describe('the membership and self-service routes (BS#3823)', () => {
+    const asSm1 = () =>
+      getSession.mockResolvedValue({
+        user: { id: 'sm-1', role: 'admin' },
+        session: { activeOrganizationId: 'org-default' },
+      });
+    const LAST = { body: { code: 'LAST_STATION_MANAGER', message: LAST_MANAGER.message } };
+
+    const ROUTES: [string, unknown, Record<string, string[]> | null][] = [
+      ['/organization/update-member-role', { memberId: 'member-sm-1', role: 'dj' }, { member: ['update'] }],
+      ['/organization/remove-member', { memberIdOrEmail: 'sm-1@test.wxyc.org' }, { member: ['delete'] }],
+      ['/organization/leave', { organizationId: 'org-default' }, null],
+      ['/organization/delete', { organizationId: 'org-default' }, { organization: ['delete'] }],
+      ['/organization/update', { data: { slug: 'renamed' } }, { organization: ['update'] }],
+      ['/delete-user', {}, null],
+    ];
+
+    it.each(ROUTES)('refuses %s under the station-wide turn', async (path, body, permissions) => {
+      asSm1();
+      await expect(inTurn(path, body)).rejects.toMatchObject(LAST);
+      expect(select).toHaveBeenCalledWith('test-org');
+      expect(userHasPermission).not.toHaveBeenCalled();
+      const organizationId = (body as { organizationId?: string }).organizationId;
+      expect(hasPermission.mock.calls.map(([input]) => input.body)).toEqual(
+        permissions ? [{ ...(organizationId && { organizationId }), permissions }] : []
+      );
+    });
+
+    it.each(ROUTES)('refuses %s without the station-wide turn, and reads nothing', async (path, body) => {
+      await expect(hook.handler({ path, body })).rejects.toMatchObject({ body: { code: 'STATION_TURN_REQUIRED' } });
+      expect(select).not.toHaveBeenCalled();
+      expect(getSession).not.toHaveBeenCalled();
+    });
+
+    const SCOPED = ROUTES.filter(([, , permissions]) => permissions);
+    const TRUSTED_NO = SCOPED.filter(([path]) => path !== '/organization/update-member-role');
+
+    it.each(TRUSTED_NO)("leaves %s to the plugin when the plugin's check says no", async (path, body) => {
+      asSm1();
+      hasPermission.mockResolvedValue({ success: false });
+      await expect(inTurn(path, body)).resolves.toBeUndefined();
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it('asserts update-member-role even on a no, as that route lets the creator role past it', async () => {
+      asSm1();
+      hasPermission.mockResolvedValue({ success: false });
+      await expect(inTurn('/organization/update-member-role', ROUTES[0][1])).rejects.toMatchObject(LAST);
+    });
+
+    const pluginRefusal = (code: string) => Object.assign(new Error(code), { body: { code } });
+
+    it.each(
+      SCOPED.flatMap(([path, body]) =>
+        ['USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION', 'NO_ACTIVE_ORGANIZATION'].map(
+          (code) => [path, code, body] as const
+        )
+      )
+    )('gives a caller %s would refuse with %s no verdict', async (path, code, body) => {
+      asSm1();
+      hasPermission.mockRejectedValue(pluginRefusal(code));
+      await expect(inTurn(path, body)).resolves.toBeUndefined();
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it.each(SCOPED)('asserts %s when the permission check fails for another reason', async (path, body) => {
+      asSm1();
+      hasPermission.mockRejectedValue(new Error('lookup failed'));
+      await expect(inTurn(path, body)).rejects.toMatchObject(LAST);
+    });
+
+    /** Runs the hook, lets the whole 5 s deadline pass and reports the refusal code, or `allowed`. */
+    const verdict = async (path: string, body: unknown) => {
+      const outcome = inTurn(path, body).then(
+        () => 'allowed',
+        (error: { body?: { code?: string } }) => error.body?.code
+      );
+      await jest.advanceTimersByTimeAsync(5_000);
+      return outcome;
+    };
+    const UNRESOLVED: [string, () => unknown][] = [
+      ['no session resolves', () => getSession.mockResolvedValue(null)],
+      ['the session read fails', () => getSession.mockRejectedValue(new Error('session store down'))],
+      ['the session read never answers', () => getSession.mockReturnValue(new Promise(() => undefined))],
+    ];
+
+    it.each(
+      ['/delete-user', '/organization/leave'].flatMap((path) =>
+        UNRESOLVED.map(([why, arrange]) => [path, why, arrange] as const)
+      )
+    )('refuses %s when %s, as the affected user is the caller', async (path, _why, arrange) => {
+      // A second manager stays, so only the unresolved caller can be what refuses.
+      select.mockResolvedValue([...accounts, { ...accounts[0], userId: 'sm-2', memberId: 'member-sm-2' }]);
+      arrange();
+      expect(await verdict(path, { organizationId: 'org-default' })).toBe('LAST_STATION_MANAGER');
+    });
+
+    it.each([
+      ['never answers', () => hasPermission.mockReturnValue(new Promise(() => undefined))],
+      ['answers nothing usable', () => hasPermission.mockResolvedValue(undefined as never)],
+    ])('asserts when the organization permission check %s', async (_label, arrange) => {
+      asSm1();
+      arrange();
+      expect(await verdict('/organization/remove-member', { memberIdOrEmail: 'member-sm-1' })).toBe(
+        'LAST_STATION_MANAGER'
+      );
+    });
+
+    it("passes the request's headers to the caller lookup and the permission check", async () => {
+      asSm1();
+      const headers = new Headers({ authorization: 'Bearer token-1' });
+      await expect(
+        capabilityTurn.run({ stationWide: true }, () =>
+          hook.handler({
+            path: '/organization/remove-member',
+            body: { memberIdOrEmail: 'member-sm-1' },
+            headers,
+          } as never)
+        )
+      ).rejects.toMatchObject(LAST);
+      expect(getSession).toHaveBeenCalledWith({ headers });
+      expect(hasPermission).toHaveBeenCalledWith(expect.objectContaining({ headers }));
+    });
+
+    it("passes a write on the caller's other active organization", async () => {
+      getSession.mockResolvedValue({ user: { id: 'sm-1' }, session: { activeOrganizationId: 'org-other' } });
+      await expect(inTurn('/organization/remove-member', { memberIdOrEmail: 'x' })).resolves.toBeUndefined();
+    });
+
+    it('reads nothing for an organization update that keeps the slug', async () => {
+      await inTurn('/organization/update', { data: { name: 'New Name' } });
+      await hook.handler({ path: '/organization/update', body: { data: { slug: 'test-org' } } });
+      expect(select).not.toHaveBeenCalled();
+      expect(getSession).not.toHaveBeenCalled();
+    });
+  });
+
+  it('matches the ten guarded routes and no other', () => {
+    const paths = [
+      ...GUARDED.map((op) => `/admin/${op}`),
+      '/organization/update-member-role',
+      '/organization/remove-member',
+      '/organization/leave',
+      '/organization/delete',
+      '/organization/update',
+      '/delete-user',
+    ];
+    expect(paths.filter((path) => hook.matcher({ path }))).toEqual(paths);
     expect(
-      ['/admin/unban-user', '/admin/create-user', '/device/approve', undefined].some((path) => hook.matcher({ path }))
+      [
+        '/admin/unban-user',
+        '/admin/create-user',
+        '/organization/create',
+        '/organization/has-permission',
+        '/delete-user/callback',
+        '/device/approve',
+        undefined,
+      ].some((path) => hook.matcher({ path }))
     ).toBe(false);
   });
 
@@ -349,4 +600,10 @@ it('is registered in the auth definition with the default-organization read', ()
   expect(source).toMatch(
     /^\s*protectedAccountGuardPlugin\(\(\) => auth as unknown as GuardAuth, \{ selectOrgAccounts \}\),$/m
   );
+  // The columns the membership routes are resolved by (BS#3823).
+  const read = source.slice(source.indexOf('const selectOrgAccounts'), source.indexOf('const hasOtherAdminMembership'));
+  for (const column of ['userId: user.id', 'memberId: member.id', 'organizationId: member.organizationId']) {
+    expect(read).toContain(`${column},`);
+  }
+  expect(read).toContain('email: user.email,');
 });
