@@ -10,6 +10,7 @@ export * from './device-authorization';
 export { grantsAdminFlag } from './admin-flag-sync';
 // The one ban-in-force predicate (BS#2993), shared by the request-ban handler and the music-director notices.
 export { isBanInForce } from './ban-in-force';
+export { hashAccountPassword } from './password';
 export { sendAccountSetupEmail, sendNotificationEmail } from './email';
 export type { NotificationEmail } from './email';
 // Station signup (BS#2361) sends this directly rather than going through

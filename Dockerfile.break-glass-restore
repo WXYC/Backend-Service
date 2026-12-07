@@ -1,0 +1,31 @@
+# Build stage: consumes the shared dist-export image (built once per deploy
+# by Dockerfile.deploy-builder) instead of running its own npm ci + build.
+# See docs/deploy.md "Shared builder image".
+ARG BUILDER_IMAGE=wxyc-deploy-builder:local
+FROM ${BUILDER_IMAGE} AS builder
+
+#Production stage
+FROM node:24-alpine AS prod
+
+ARG NPM_TOKEN
+WORKDIR /break-glass-restore
+
+COPY ./.npmrc ./
+COPY ./package* ./
+COPY ./jobs/break-glass-restore/package* ./jobs/break-glass-restore/
+COPY ./shared/database/package* ./shared/database/
+COPY ./shared/authentication/package* ./shared/authentication/
+COPY ./shared/observability/package* ./shared/observability/
+
+RUN npm install --omit=dev && rm -f .npmrc
+
+COPY --link --from=builder /jobs/break-glass-restore/dist ./jobs/break-glass-restore/dist
+COPY --link --from=builder /shared/database/dist ./shared/database/dist
+COPY --link --from=builder /shared/authentication/dist ./shared/authentication/dist
+COPY --link --from=builder /shared/observability/dist ./shared/observability/dist
+
+# Identifies the connection in pg_stat_activity during triage.
+ENV DB_APPLICATION_NAME=wxyc-break-glass-restore
+
+# ENTRYPOINT so `docker run <image> <email> --execute` passes its arguments to the job.
+ENTRYPOINT ["node", "/break-glass-restore/jobs/break-glass-restore/dist/job.js"]

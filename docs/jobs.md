@@ -286,6 +286,12 @@ Path: `jobs/comp-letter-backfill/`
 
 One-shot, dry-run by default (BS#2834): sets `genre_artist_crossreference.code_comp_letter` on the 52 Rock/Soundtracks compilation slots from the trailing ` - <letter>` of each slot's name, behind a gate requiring exactly A–Z per genre, the genre's own name form, every candidate NULL and no other row lettered. `--apply` reads, gates and writes in one locked transaction. Run by hand with tsx through an SSH tunnel; no Dockerfile. See its README.
 
+### `@wxyc/break-glass-restore`
+
+Path: `jobs/break-glass-restore/`
+
+One-shot, dry-run by default (`--execute`), run by hand (BS#3827): given an email, makes that EXISTING account a working station manager in one transaction (clears the account ban on `auth_user`, never `banned_fingerprints`; upserts the default-organization membership to `stationManager`; sets `auth_user.role='admin'`, `email_verified`, `has_completed_onboarding`; sets a new random password through `hashAccountPassword` from `@wxyc/authentication`, creating the `credential` row if missing). Then awaits one `account_audit_event` row (`job.break-glass-restore`, `source: 'job'`, NULL actor) and prints the password once. `--execute` refuses to run unless stdout is a terminal. Revokes no sessions or tokens. Rebuild the image (Manual Build & Deploy, `rebuild=true`) before running; the command is in its README.
+
 ## Optional `cron-memory` cap
 
 A cron job (`job-type` `cron`) may set `"cron-memory"` in its `package.json`, for example `"192m"` or `"1g"`: a positive whole number followed by `m` or `g`, and at least `6m` because Docker rejects memory limits below 6MB. The deploy resolves it with `scripts/resolve-cron-memory.sh` and adds `--memory=<value>` to the job's `docker run` on the crontab line; a job without the field gets the same line as before. Any other value (`0m`, `5m`, `192`, `192mb`, `1.5g`, a number) fails the `Get Deploy Vars` step. Only `--memory` is set, matching the API container; there is no `--memory-swap`. Choose the value from a measured peak, per [`ops-cron-scheduling.md`](ops-cron-scheduling.md#cron-memory-caps).

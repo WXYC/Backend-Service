@@ -16,7 +16,7 @@ import { lt } from 'drizzle-orm';
 import { db } from './client.js';
 import { account_audit_event } from './schema.js';
 
-/** 'http' — the Express audit-decorator mounts. 'job' — a cron-sourced event. */
+/** 'http' — the Express audit-decorator mounts. 'job' — a job-sourced event (cron or one-shot). */
 export type AccountAuditEventSource = 'http' | 'job';
 
 export interface AccountAuditEventInput {
