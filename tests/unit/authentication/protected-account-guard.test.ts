@@ -315,6 +315,16 @@ describe('protected-account-guard plugin hook', () => {
       expect(jest.getTimerCount()).toBe(0);
     });
 
+    it('gives the caller lookup 2 s, and starts the read once that share is spent', async () => {
+      getSession.mockReturnValue(new Promise(() => undefined));
+      const outcome = settle(() => inTurn('/admin/remove-user', { userId: 'sm-1' }));
+      await jest.advanceTimersByTimeAsync(1_999);
+      expect(select).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(outcome).toHaveBeenCalledWith('LAST_STATION_MANAGER');
+    });
+
     it('shares what the caller lookup left with the read', async () => {
       getSession.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(null), 3_000)));
       select.mockReturnValue(new Promise(() => undefined));
