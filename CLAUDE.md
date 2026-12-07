@@ -93,6 +93,7 @@ Jobs under `jobs/<name>/` (full text per job in [`docs/jobs.md`](docs/jobs.md)):
 | `@wxyc/station-signup-review` | Daily cron: pending-signup digest plus the only automatic downgrade (`STATION_SIGNUP_DOWNGRADE_ENABLED`, default OFF). |
 | `@wxyc/auth-log-prune` | Daily cron `27 15 * * *`: prune signup-attempt and account-audit tables. |
 | `@wxyc/comp-letter-backfill` | One-shot, dry-run default (`--apply`): set `code_comp_letter` on 52 compilation slots. |
+| `@wxyc/break-glass-restore` | One-shot, dry-run default (`--execute`, terminal only): make an existing account, by email, a working station manager. |
 
 ### API Server (`apps/backend`)
 
