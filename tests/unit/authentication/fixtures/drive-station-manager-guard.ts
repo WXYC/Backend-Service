@@ -8,7 +8,7 @@
 import { betterAuth } from 'better-auth';
 import { toNodeHandler } from 'better-auth/node';
 import express from 'express';
-import type { AddressInfo } from 'node:net';
+import { listenOnLoopback } from './listen-on-loopback';
 import { adminPrefixAuditMiddleware, holdTurnAcross } from '../../../../apps/auth/account-audit-middleware';
 import { createAuthJsonBodyParser } from '../../../../apps/auth/json-content-type';
 import { admin, bearer } from 'better-auth/plugins';
@@ -89,8 +89,7 @@ app.post('/without-turn/:op', (req, res) => {
   req.url = `/auth/admin/${String(req.params.op)}`;
   return nodeHandler(req, res);
 });
-const server = app.listen(0);
-const port = (server.address() as AddressInfo).port;
+const { server, port } = await listenOnLoopback(app);
 
 const until = async (done: () => boolean, ms = 2000) => {
   for (const start = Date.now(); !done() && Date.now() - start < ms;) {

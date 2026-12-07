@@ -11,7 +11,7 @@
 import { betterAuth } from 'better-auth';
 import { toNodeHandler } from 'better-auth/node';
 import express from 'express';
-import type { AddressInfo } from 'node:net';
+import { listenOnLoopback } from './listen-on-loopback';
 import { request as httpRequest } from 'node:http';
 import { adminPrefixAuditMiddleware, holdTurnAcross } from '../../../../apps/auth/account-audit-middleware';
 import { createAuthJsonBodyParser } from '../../../../apps/auth/json-content-type';
@@ -184,8 +184,7 @@ const sendHoldingOtherTurn = (req: express.Request, res: express.Response) => {
 };
 app.post('/without-turn/update-user', sendWithoutTurn);
 app.post('/other-subject-turn/update-user', sendHoldingOtherTurn);
-const server = app.listen(0);
-const port = (server.address() as AddressInfo).port;
+const { server, port } = await listenOnLoopback(app);
 
 /** POSTs over HTTP to the fixture's Express app. */
 const rawPost = (path: string, body: unknown, headers: Record<string, string>) =>

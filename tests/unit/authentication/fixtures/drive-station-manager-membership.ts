@@ -11,7 +11,7 @@ import { toNodeHandler } from 'better-auth/node';
 import { admin, bearer, organization } from 'better-auth/plugins';
 import { defaultRoles } from 'better-auth/plugins/organization/access';
 import express from 'express';
-import type { AddressInfo } from 'node:net';
+import { listenOnLoopback } from './listen-on-loopback';
 import { holdTurnAcross, mountAuthenticatedAccountAudit } from '../../../../apps/auth/account-audit-middleware';
 import { createAuthJsonBodyParser } from '../../../../apps/auth/json-content-type';
 import { WXYCRoles } from '../../../../shared/authentication/src/auth.roles';
@@ -89,8 +89,7 @@ app.post('/without-turn/*path', (req, res) => {
   req.url = req.url.replace('/without-turn', '/auth');
   return nodeHandler(req, res);
 });
-const server = app.listen(0);
-const port = (server.address() as AddressInfo).port;
+const { server, port } = await listenOnLoopback(app);
 
 const adapter = (await auth.$context).adapter;
 const createOrg = async (slug: string) =>
