@@ -5,10 +5,11 @@
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 
+type Row = Record<string, string>;
 type Write = {
-  op: 'update' | 'insert';
+  op: 'update' | 'insert' | 'delete';
   table: string;
-  values: Record<string, unknown>;
+  values?: Record<string, unknown>;
   where?: unknown;
   conflict?: unknown;
   inTx: boolean;
@@ -16,6 +17,8 @@ type Write = {
 
 const state = {
   rows: {} as Record<string, unknown[]>,
+  /** Rows of the tables the job deletes from; the fake applies each predicate to them. */
+  stored: {} as Record<string, Row[]>,
   reads: [] as { table: string; columns: string[]; where: unknown }[],
   writes: [] as Write[],
   events: [] as string[],
@@ -28,14 +31,39 @@ jest.mock('@wxyc/database', () => {
     ...Object.fromEntries(columns.map((column) => [column, `${name}.${column}`])),
   });
 
+  type Predicate = {
+    eq?: [string, string];
+    like?: [string, string];
+    inArray?: [string, string[]];
+    and?: Predicate[];
+    or?: Predicate[];
+  };
+  const field = (row: Row, column: string) => row[column.split('.')[1]];
+  /** Evaluates the predicate shapes of the shared drizzle mock; `like` only as a literal prefix plus `%`. */
+  const matches = (row: Row, { eq, like, inArray, and, or }: Predicate): boolean => {
+    if (eq) return field(row, eq[0]) === eq[1];
+    if (like && /^[^%_\\]*%$/.test(like[1])) return field(row, like[0]).startsWith(like[1].slice(0, -1));
+    if (inArray) return inArray[1].includes(field(row, inArray[0]));
+    if (and) return and.every((part) => matches(row, part));
+    if (or) return or.some((part) => matches(row, part));
+    throw new Error('predicate the fake cannot evaluate');
+  };
+
   const handle = (inTx: boolean) => {
-    const write = (op: Write['op'], target: { __name: string }, values: Record<string, unknown>) => {
+    const write = (op: Write['op'], target: { __name: string }, values?: Record<string, unknown>) => {
       if (state.failOn === target.__name) throw new Error(`write to ${target.__name} failed`);
       const entry: Write = { op, table: target.__name, values, inTx };
       state.writes.push(entry);
       return entry;
     };
     return {
+      delete: (target: { __name: string }) => ({
+        where: (where: Predicate) => {
+          write('delete', target).where = where;
+          state.stored[target.__name] = (state.stored[target.__name] ?? []).filter((row) => !matches(row, where));
+          return Promise.resolve();
+        },
+      }),
       select: (fields: Record<string, unknown>) => ({
         from: (target: { __name: string }) => ({
           where: (where: unknown) => ({
@@ -77,8 +105,14 @@ jest.mock('@wxyc/database', () => {
     member: table('member', ['role', 'userId', 'organizationId']),
     organization: table('organization', ['id', 'slug']),
     account: table('account', ['id', 'userId', 'providerId']),
+    session: table('session', ['userId']),
+    oauthAccessToken: table('oauthAccessToken', ['userId']),
+    oauthConsent: table('oauthConsent', ['userId']),
+    verification: table('verification', ['identifier', 'value']),
     db: {
       ...handle(false),
+      $count: (target: { __name: string }, where: Predicate) =>
+        Promise.resolve((state.stored[target.__name] ?? []).filter((row) => matches(row, where)).length),
       transaction: jest.fn(async (fn: (tx: unknown) => Promise<void>) => {
         await fn(handle(true));
         state.events.push('commit');
@@ -94,14 +128,42 @@ jest.mock('@wxyc/database', () => {
 
 jest.mock('@wxyc/authentication', () => ({
   hashAccountPassword: jest.fn((password: string) => Promise.resolve(`hashed:${password}`)),
+  ACCOUNT_SETUP_TOKEN_PREFIX: jest.requireActual<{ ACCOUNT_SETUP_TOKEN_PREFIX: string }>(
+    '../../../../shared/authentication/src/revoke-account-setup-tokens'
+  ).ACCOUNT_SETUP_TOKEN_PREFIX,
+  revokeOutstandingAccountSetupTokens: jest.fn(),
 }));
 
-import { hashAccountPassword } from '@wxyc/authentication';
+import { hashAccountPassword, revokeOutstandingAccountSetupTokens } from '@wxyc/authentication';
 import { closeDatabaseConnection, db, recordAccountAuditEvent } from '@wxyc/database';
 import { main, parseArgs, restore } from '../../../../jobs/break-glass-restore/job';
 import { realHash, realVerify } from './real-hasher';
+import { realVerificationRows } from './real-verification-rows';
 
 const EMAIL = 'manager@example.org';
+const OTHER_EMAIL = 'other@example.org';
+
+/** One account's revocable rows, plus a consent and a non-emailed verification row that the job must leave. */
+const rowsOf = (userId: string, email: string) => ({
+  session: [{ userId }, { userId }],
+  oauthAccessToken: [{ userId }],
+  oauthConsent: [{ userId }],
+  verification: [
+    { identifier: `reset-password:token-of-${userId}`, value: userId },
+    { identifier: `sign-in-otp-${email}`, value: '123456:0' },
+    { identifier: `email-verification-otp-${email}`, value: '123456:0' },
+    { identifier: `forget-password-otp-${email}`, value: '123456:0' },
+    { identifier: `authorization-code-of-${userId}`, value: userId },
+  ],
+});
+const mine = rowsOf('user-1', EMAIL);
+const theirs = rowsOf('user-2', OTHER_EMAIL);
+const both = () => ({
+  session: [...mine.session, ...theirs.session],
+  oauthAccessToken: [...mine.oauthAccessToken, ...theirs.oauthAccessToken],
+  oauthConsent: [...mine.oauthConsent, ...theirs.oauthConsent],
+  verification: [...mine.verification, ...theirs.verification],
+});
 const PASSWORD_LINE = /New password \(shown once\): (\S+)/;
 
 let output: string[];
@@ -121,6 +183,7 @@ beforeEach(() => {
     member: [{ role: 'dj' }],
     'account:updated': [{ id: 'account-1' }],
   };
+  state.stored = both();
   state.reads = [];
   state.writes = [];
   state.events = [];
@@ -265,11 +328,18 @@ describe('stops before writing', () => {
 describe('execute', () => {
   const run = () => restore({ email: EMAIL, execute: true });
 
-  it('makes every write through one transaction, touching only the user, member and credential rows', async () => {
+  it('makes every write through one transaction, restore and revocation alike', async () => {
     await run();
 
     expect(db.transaction).toHaveBeenCalledTimes(1);
-    expect(state.writes.map((write) => write.table)).toEqual(['user', 'member', 'account']);
+    expect(state.writes.map((write) => `${write.op} ${write.table}`)).toEqual([
+      'update user',
+      'insert member',
+      'update account',
+      'delete session',
+      'delete oauthAccessToken',
+      'delete verification',
+    ]);
     expect(state.writes.every((write) => write.inTx)).toBe(true);
   });
 
@@ -396,7 +466,7 @@ describe('execute', () => {
     expect(printed()).toMatch(PASSWORD_LINE);
   });
 
-  it.each(['user', 'member', 'account'])(
+  it.each(['user', 'member', 'account', 'session', 'oauthAccessToken', 'verification'])(
     'prints no password and records no audit row when the %s write fails',
     async (table) => {
       state.failOn = table;
@@ -407,6 +477,69 @@ describe('execute', () => {
       expect(printed()).not.toMatch(PASSWORD_LINE);
     }
   );
+});
+
+describe('revocation', () => {
+  it.each([
+    ['every session', 'session', theirs.session],
+    ['every OIDC access-token row', 'oauthAccessToken', theirs.oauthAccessToken],
+    [
+      'the link token by user id and the emailed codes by email',
+      'verification',
+      [mine.verification[4], ...theirs.verification],
+    ],
+    ['no consent', 'oauthConsent', both().oauthConsent],
+  ])("--execute deletes %s and leaves another user's rows", async (_label, table, left) => {
+    await restore({ email: EMAIL, execute: true });
+
+    expect(state.stored[table]).toEqual(left);
+  });
+
+  it.each([
+    ['dry run', false],
+    ['execute', true],
+  ])('reports how many of each it would delete (%s)', async (_label, execute) => {
+    await restore({ email: EMAIL, execute });
+
+    expect(printed()).toContain('sessions=2 oidc_tokens=1 emailed_tokens=4');
+  });
+
+  it('deletes nothing on a dry run', async () => {
+    await restore({ email: EMAIL, execute: false });
+
+    expect(state.stored).toEqual(both());
+  });
+
+  it('reports zeroes and still restores an account that has nothing to revoke', async () => {
+    state.stored = {};
+
+    await restore({ email: EMAIL, execute: true });
+
+    expect(printed()).toContain('sessions=0 oidc_tokens=0 emailed_tokens=0');
+    expect(printed()).toMatch(PASSWORD_LINE);
+  });
+
+  it('does not use the helper that swallows errors and writes outside the transaction', async () => {
+    await restore({ email: EMAIL, execute: true });
+
+    expect(revokeOutstandingAccountSetupTokens).not.toHaveBeenCalled();
+  });
+
+  it('deletes the reset link and every emailed code the installed better-auth writes', async () => {
+    const written = realVerificationRows([
+      { id: 'user-1', email: EMAIL },
+      { id: 'user-2', email: OTHER_EMAIL },
+    ]);
+    state.stored.verification = written;
+    const isTheirs = (row: { identifier: string; value: string }) =>
+      row.value === 'user-2' || row.identifier.endsWith(OTHER_EMAIL);
+
+    await restore({ email: EMAIL, execute: true });
+
+    expect(written).toHaveLength(8);
+    expect(state.stored.verification).toEqual(written.filter(isTheirs));
+    expect(state.stored.verification).toHaveLength(4);
+  }, 30_000);
 });
 
 describe('main', () => {
@@ -450,6 +583,10 @@ describe('packaging', () => {
     expect(read('Dockerfile.break-glass-restore')).toContain(
       'ENTRYPOINT ["node", "/break-glass-restore/jobs/break-glass-restore/dist/job.js"]'
     );
+  });
+
+  it.each(['jobs/break-glass-restore/README.md', 'docs/jobs.md'])('states the JWT gap in %s', (path) => {
+    expect(read(path)).toContain('JWTs already issued stay valid until they expire');
   });
 
   it('documents the rebuild step and an attached, self-removing command only', () => {

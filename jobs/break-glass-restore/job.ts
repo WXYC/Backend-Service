@@ -1,20 +1,23 @@
 /**
  * Break-glass restore (BS#3827): make an EXISTING account a working station manager when its own has stopped working
- * (banned, demoted, password lost). Dry run by default; `--execute` writes, and only to a terminal, because it prints
- * the new password once. "Ban" means the account ban on `auth_user`; request-line bans are not this job's. It never
- * creates an account and never reads `realName`. How to run it: README.md.
+ * (banned, demoted, password lost), and revoke the access it already had (BS#3828). Dry run by default; `--execute`
+ * writes, and only to a terminal, because it prints the new password once. "Ban" means the account ban on `auth_user`;
+ * request-line bans are not this job's. It never creates an account and never reads `realName`. How to run it: README.md.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
-import { hashAccountPassword } from '@wxyc/authentication';
+import { and, eq, inArray, like, or } from 'drizzle-orm';
+import { ACCOUNT_SETUP_TOKEN_PREFIX, hashAccountPassword } from '@wxyc/authentication';
 import {
   account,
   closeDatabaseConnection,
   db,
   member,
+  oauthAccessToken,
   organization,
   recordAccountAuditEvent,
+  session,
   user,
+  verification,
 } from '@wxyc/database';
 
 const JOB_NAME = 'break-glass-restore';
@@ -32,6 +35,31 @@ export const parseArgs = (argv: string[]): Options => {
   }
   return { email, execute: flags[0] === '--execute' };
 };
+
+/**
+ * The emailed codes that work without a session. better-auth keys each as `<type>-otp-<lowercased email>`, with no user
+ * id on the row. Its `change-email` codes are left out: redeeming one takes a session, and every session is deleted.
+ */
+const EMAILED_CODE_TYPES = ['sign-in', 'email-verification', 'forget-password'];
+
+/** What the account can still be reached with: `--execute` deletes these rows, and both modes count them. */
+const revocations = (userId: string, email: string) =>
+  [
+    ['sessions', session, eq(session.userId, userId)],
+    ['oidc_tokens', oauthAccessToken, eq(oauthAccessToken.userId, userId)],
+    [
+      'emailed_tokens',
+      verification,
+      or(
+        // Reset and account-setup links hold the user id as their value.
+        and(like(verification.identifier, `${ACCOUNT_SETUP_TOKEN_PREFIX}%`), eq(verification.value, userId)),
+        inArray(
+          verification.identifier,
+          EMAILED_CODE_TYPES.map((type) => `${type}-otp-${email}`)
+        )
+      ),
+    ],
+  ] as const;
 
 /** Report the account and the planned changes; with `execute`, apply them in one transaction. */
 export const restore = async ({ email, execute }: Options): Promise<void> => {
@@ -61,6 +89,10 @@ export const restore = async ({ email, execute }: Options): Promise<void> => {
     `Changes: clear the account ban; set the "${slug}" membership role to stationManager; set auth_user.role to admin; ` +
       'mark the email verified; set hasCompletedOnboarding; set a new random password.'
   );
+  const revoked = revocations(found.id, email);
+  const counts: string[] = [];
+  for (const [label, table, where] of revoked) counts.push(`${label}=${await db.$count(table, where)}`);
+  log(`Rows to delete: ${counts.join(' ')}`);
   if (!execute) return log('Dry run: nothing written. Re-run with --execute to apply.');
 
   const password = randomBytes(24).toString('base64url');
@@ -97,6 +129,7 @@ export const restore = async ({ email, execute }: Options): Promise<void> => {
         password: passwordHash,
       });
     }
+    for (const [, table, where] of revoked) await tx.delete(table).where(where);
   });
 
   // Awaited: this container exits as soon as the run ends. The writer never throws, so the password still prints.
