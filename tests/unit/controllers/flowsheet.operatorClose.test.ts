@@ -545,10 +545,11 @@ describe('POST /flowsheet/shows/:id/force-end — operator-supplied ended_at', (
   it('says the floor is the last logged entry when it is 2 ms above start_time', async () => {
     mockResolveShowEndInstant.mockResolvedValue(new Date(openShow.start_time.getTime() + 2));
     const { res } = createMockRes();
+    const req = makeReq({}, { id: '1951164' }, { ended_at: '2026-08-20T17:59:59.000Z' });
 
-    await expect(
-      forceEndShow(makeReq({}, { id: '1951164' }, { ended_at: '2026-08-20T17:59:59.000Z' }), res, next)
-    ).rejects.toThrow("the show's last logged entry");
+    await expect(forceEndShow(req as unknown as Parameters<typeof forceEndShow>[0], res, next)).rejects.toThrow(
+      "the show's last logged entry"
+    );
   });
 
   /**
@@ -576,7 +577,8 @@ describe('POST /flowsheet/shows/:id/force-end — operator-supplied ended_at', (
     mockResolveShowEndInstant.mockResolvedValue(roundedUp);
     const { res } = createMockRes();
 
-    await forceEndShow(makeReq({}, { id: '1951164' }, { ended_at: openShow.start_time.toISOString() }), res, next);
+    const req = makeReq({}, { id: '1951164' }, { ended_at: openShow.start_time.toISOString() });
+    await forceEndShow(req as unknown as Parameters<typeof forceEndShow>[0], res, next);
 
     expect(mockEndShow).toHaveBeenCalledWith(openShow, roundedUp);
   });
