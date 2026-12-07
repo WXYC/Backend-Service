@@ -5,6 +5,10 @@ import { isBanInForce } from './ban-in-force';
 /** One default-organization membership with the account columns that decide whether it can act as station manager. */
 export interface OrgMemberAccount {
   userId: string;
+  memberId: string;
+  organizationId: string;
+  /** `/organization/remove-member` may name it instead of the member id. Never logged. */
+  email: string;
   /** `auth_member.role` */
   memberRole: string;
   /** `auth_user.role`, the admin plugin's flag */
@@ -15,9 +19,11 @@ export interface OrgMemberAccount {
 
 /** The target account as the request would leave it; `null` means removed. */
 type Change = (account: OrgMemberAccount) => OrgMemberAccount | null;
-type Body = { userId?: unknown; role?: unknown; data?: unknown };
-/** An admin plugin permission statement, as `userHasPermission` takes it. */
+type Body = Partial<Record<'userId' | 'role' | 'data' | 'organizationId' | 'memberId' | 'memberIdOrEmail', unknown>>;
+/** A permission statement, as the admin and organization plugins' permission checks take it. */
 export type Permissions = Record<string, string[]>;
+/** What the guard resolved about the caller; a field it could not resolve is absent. */
+export type Caller = { userId?: string; activeOrganizationId?: string | null };
 
 const dataOf = (body: Body): Record<string, unknown> => (body.data ?? {}) as Record<string, unknown>;
 
@@ -27,14 +33,32 @@ const persistedRole = (role: unknown): string | null => {
   return typeof joined === 'string' ? joined : null;
 };
 
-/**
- * Each guarded route: the admin plugin permissions it checks for this body (the plugin refuses with 403 when the caller
- * lacks any of them, see `callerIsRefused` in protected-account-guard.ts), and its own write, or `null` when this
- * request writes nothing that decides usability.
- */
-const WRITES: Record<string, { permissions: (body: Body) => Permissions; change: (body: Body) => Change | null }> = {
+/** One guarded route: what its own plugin checks, and whose account it changes. */
+interface Write {
+  /** The admin plugin permissions the route checks for this body (it answers 403 when the caller lacks any of them). */
+  permissions?: (body: Body) => Permissions;
+  orgPermissions?: Permissions;
+  /** The route lets the creator role past a "no" from the organization plugin's check, so a "no" is not a refusal. */
+  creatorMayPass?: true;
+  /** The organization the route acts on; omitted for a route that is not scoped to one. */
+  organization?: (body: Body, caller: Caller) => unknown;
+  /** The affected account's user id, `undefined` when unresolvable; omitted on a route that is refused outright. */
+  target?: (body: Body, accounts: readonly OrgMemberAccount[], caller: Caller) => string | undefined;
+  /** The route's write, or `null` when this request writes nothing that decides usability. */
+  change: (body: Body) => Change | null;
+}
+
+// `String()` is the admin plugin's own `z.coerce.string()`, which runs after the before-hook sees the raw body.
+const bodyUserId = (body: Body) => String(body.userId);
+const callerId = (_body: Body, _accounts: readonly OrgMemberAccount[], caller: Caller) => caller.userId;
+const named = (body: Body) => body.organizationId;
+const namedOrActive = (body: Body, caller: Caller) => body.organizationId || caller.activeOrganizationId;
+const removed = (): Change => () => null;
+
+const WRITES: Record<string, Write> = {
   '/admin/set-role': {
     permissions: () => ({ user: ['set-role'] }),
+    target: bodyUserId,
     change: (body) => (account) => ({ ...account, userRole: persistedRole(body.role) }),
   },
   '/admin/update-user': {
@@ -48,6 +72,7 @@ const WRITES: Record<string, { permissions: (body: Body) => Permissions; change:
         ],
       };
     },
+    target: bodyUserId,
     // `data` is written straight through, so each column that decides usability is read from it.
     change: (body) => {
       const data = dataOf(body);
@@ -68,31 +93,56 @@ const WRITES: Record<string, { permissions: (body: Body) => Permissions; change:
   },
   '/admin/ban-user': {
     permissions: () => ({ user: ['ban'] }),
+    target: bodyUserId,
     // Always a ban in force. better-auth can leave an already-lapsed expiry in place when no `banExpiresIn` is given, so
     // this over-refuses in that corner on purpose: it fails closed.
     change: () => (account) => ({ ...account, banned: true, banExpires: null }),
   },
-  '/admin/remove-user': { permissions: () => ({ user: ['delete'] }), change: () => () => null },
+  '/admin/remove-user': { permissions: () => ({ user: ['delete'] }), target: bodyUserId, change: removed },
+  '/organization/update-member-role': {
+    orgPermissions: { member: ['update'] },
+    creatorMayPass: true,
+    organization: namedOrActive,
+    target: (body, accounts) => accounts.find((account) => account.memberId === body.memberId)?.userId,
+    change: (body) => (account) => ({ ...account, memberRole: String(persistedRole(body.role)) }),
+  },
+  // As the plugin reads `memberIdOrEmail`: an email when it holds an "@", lowercased before the lookup.
+  '/organization/remove-member': {
+    orgPermissions: { member: ['delete'] },
+    organization: namedOrActive,
+    target: ({ memberIdOrEmail: key }, accounts) =>
+      accounts.find((account) =>
+        typeof key === 'string' && key.includes('@') ? account.email === key.toLowerCase() : account.memberId === key
+      )?.userId,
+    change: removed,
+  },
+  '/organization/leave': { organization: named, target: callerId, change: removed }, // both self-service: the caller's own
+  '/delete-user': { target: callerId, change: removed },
+  // Removes every membership of the organization, so it is refused outright for the default one.
+  '/organization/delete': { orgPermissions: { organization: ['delete'] }, organization: named, change: removed },
+  // A new slug orphans DEFAULT_ORG_SLUG, leaving no default organization: refused outright. Other fields pass.
+  '/organization/update': {
+    orgPermissions: { organization: ['update'] },
+    organization: namedOrActive,
+    change: (body) => {
+      const { slug } = dataOf(body);
+      return typeof slug === 'string' && slug !== process.env.DEFAULT_ORG_SLUG ? removed() : null;
+    },
+  },
 };
 
-/** The routes this rule covers (BS#3822). Membership and self-service routes are BS#3823. */
+/** The routes this rule covers (BS#3822, BS#3823). */
 export const STATION_MANAGER_WRITE_PATHS: readonly string[] = Object.keys(WRITES);
 
-/**
- * The write a request would make to an account's usability, and the admin plugin permissions the same request needs, or
- * `null` when the rule does not apply to it.
- */
-export function stationManagerWrite(
-  path: string | undefined,
-  body: unknown
-): { userId: string; change: Change; permissions: Permissions } | null {
+/** The write a request would make, with the permissions it needs, or `null` when the rule does not apply to it. */
+export function stationManagerWrite(path: string | undefined, body: unknown) {
   if (path === undefined || !Object.hasOwn(WRITES, path)) {
     return null;
   }
   const input = (body ?? {}) as Body;
-  const change = WRITES[path].change(input);
-  // `String()` is the plugin's own `z.coerce.string()`, which runs after the before-hook sees the raw body.
-  return change && { userId: String(input.userId), change, permissions: WRITES[path].permissions(input) };
+  const { change, permissions, ...route } = WRITES[path];
+  const write = change(input);
+  return write && { ...route, input, change: write, permissions: permissions?.(input) };
 }
 
 /**
@@ -105,29 +155,40 @@ const isUsableStationManager = (account: OrgMemberAccount, now: number): boolean
 /**
  * Refuse a write that would take the default organization from having a usable station manager to having none.
  * `accounts` is the organization's memberships before the write. With no usable station manager to begin with there is
- * nothing to lose, so nothing is refused.
+ * nothing to lose, so nothing is refused, except on an outright-refused route or when the affected user is unknown.
  */
 export function assertStationManagerRemains(
   path: string | undefined,
   body: unknown,
   accounts: readonly OrgMemberAccount[],
-  now = Date.now()
+  now = Date.now(),
+  caller: Caller = {}
 ): void {
   const write = stationManagerWrite(path, body);
   if (!write) {
     return;
   }
 
+  if (write.organization) {
+    // Only the default organization is covered (none can act on it with no memberships). Unknown means the default.
+    const organizationId = write.organization(write.input, caller);
+    const defaultOrganizationId = accounts[0]?.organizationId;
+    if (!defaultOrganizationId || (typeof organizationId === 'string' && organizationId !== defaultOrganizationId)) {
+      return;
+    }
+  }
+
+  const userId = write.target?.(write.input, accounts, caller);
   const managers = accounts.filter((account) => isUsableStationManager(account, now));
   const survives = managers.some((account) => {
-    if (account.userId !== write.userId) {
+    if (account.userId !== userId) {
       return true;
     }
     const after = write.change(account);
     return after !== null && isUsableStationManager(after, now);
   });
 
-  if (managers.length > 0 && !survives) {
+  if (userId === undefined || (managers.length > 0 && !survives)) {
     throw new APIError('BAD_REQUEST', {
       code: 'LAST_STATION_MANAGER',
       // The web client's roster toast shows this message as it is.

@@ -6,19 +6,21 @@
 import { ADMIN_ACTIONS, ALLOWLIST, EXPLICIT_CALL_SITES, FLAT_MOUNTS } from '../../../apps/auth/audit-coverage';
 import { STATION_MANAGER_WRITE_PATHS } from '../../../shared/authentication/src/last-station-manager';
 
-const GUARDED = ['/admin/set-role', '/admin/update-user', '/admin/ban-user', '/admin/remove-user'];
-
-/** Routes that can leave the station with no usable station manager and are not covered yet. BS#3823 empties this. */
-const NOT_YET_GUARDED = [
-  '/organization/update-member-role', // BS#3823
-  '/organization/remove-member', // BS#3823
-  '/organization/leave', // BS#3823
-  '/organization/delete', // BS#3823
-  // Renaming the default organization's slug orphans the configured default slug, the same effect as
-  // `/organization/delete`: no membership is left in "the default organization". BS#3823 decides it.
-  '/organization/update',
-  '/delete-user', // BS#3823
+const GUARDED = [
+  '/admin/set-role',
+  '/admin/update-user',
+  '/admin/ban-user',
+  '/admin/remove-user',
+  '/organization/update-member-role',
+  '/organization/remove-member',
+  '/organization/leave',
+  '/organization/delete',
+  '/organization/update', // only a slug change, which orphans the configured default slug
+  '/delete-user',
 ];
+
+/** Routes that can leave the station with no usable station manager and are not covered. Keep it empty. */
+const NOT_YET_GUARDED: string[] = [];
 
 /** Routes that cannot take a station manager's membership, admin flag or account, and cannot ban it. */
 const NOT_RELEVANT = [
@@ -161,7 +163,11 @@ describe('last-station-manager route pin', () => {
     expect([...STATION_MANAGER_WRITE_PATHS].sort()).toEqual([...GUARDED].sort());
   });
 
-  it('gives every guarded route, and no other yet, the station-wide turn', () => {
+  it('leaves no route that can cost the station its last manager unguarded', () => {
+    expect(NOT_YET_GUARDED).toEqual([]);
+  });
+
+  it('gives every guarded route, and no other, the station-wide turn', () => {
     expect(flagged().sort()).toEqual([...GUARDED].sort());
   });
 });

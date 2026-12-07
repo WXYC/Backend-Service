@@ -780,6 +780,7 @@ describe('serializeSessionRead carve-out (MEDIUM 1, code review BS#2537 PR #2545
     resolveSession({ user: { id: 'self-1' }, session: {} });
     await flush();
     expect(next).toHaveBeenCalled();
+    await settle(res); // delete-user holds the station-wide turn (BS#3823) until its response finishes
   });
 
   it('calls next() synchronously (does not wait on the session promise) on an unflagged action (update-user)', async () => {

@@ -353,6 +353,9 @@ export const classifyFlatMountAction = (mount: FlatMount, body: unknown): string
   return typeof resolved === 'string' ? resolved : null;
 };
 
+/** BS#3823: a flat mount the last-station-manager guard covers; without the turn the guard refuses the write. */
+const GUARDED = { resolveActor: true, stationManagerTurn: true } as const;
+
 export const FLAT_MOUNTS: readonly FlatMount[] = [
   // Public (decision 11) — no session exists; mounted ahead of the Express
   // rate limiters in app.ts. device/approve+deny share that pre-limiter
@@ -484,7 +487,8 @@ export const FLAT_MOUNTS: readonly FlatMount[] = [
   { path: '/change-password', action: 'change-password', resolveActor: true, subject: 'actor' },
   { path: '/change-email', action: 'change-email', resolveActor: true, subject: 'actor' },
   { path: '/update-user', action: 'update-user', resolveActor: true, subject: 'actor' },
-  { path: '/delete-user', action: 'delete-user', resolveActor: true, subject: 'actor', serializeSessionRead: true },
+  // `user.deleteUser` is not enabled (the route 404s), so guarding it is defense in depth.
+  { path: '/delete-user', action: 'delete-user', subject: 'actor', serializeSessionRead: true, ...GUARDED },
 
   // Authenticated organization mutations. KNOWN LIMITATION, narrowed by
   // BS#2553 (was M4, code review BS#2537 PR #2545): `create`/`update`/
@@ -518,8 +522,8 @@ export const FLAT_MOUNTS: readonly FlatMount[] = [
   // AC#3 enforces for `forget-password`), and neither strategy above
   // touches those fields.
   { path: '/organization/create', action: 'organization.create', resolveActor: true, subject: 'body-user-id' },
-  { path: '/organization/update', action: 'organization.update', resolveActor: true, subject: 'body-user-id' },
-  { path: '/organization/delete', action: 'organization.delete', resolveActor: true, subject: 'body-user-id' },
+  { path: '/organization/update', action: 'organization.update', subject: 'body-user-id', ...GUARDED },
+  { path: '/organization/delete', action: 'organization.delete', subject: 'body-user-id', ...GUARDED },
   {
     path: '/organization/invite-member',
     action: 'organization.invite-member',
@@ -547,18 +551,18 @@ export const FLAT_MOUNTS: readonly FlatMount[] = [
   {
     path: '/organization/remove-member',
     action: 'organization.remove-member',
-    resolveActor: true,
     subject: 'response-user-id',
     responsePath: ['member', 'userId'],
+    ...GUARDED,
   },
   {
     path: '/organization/update-member-role',
     action: 'organization.update-member-role',
-    resolveActor: true,
     subject: 'response-user-id',
     responsePath: ['userId'],
+    ...GUARDED,
   },
-  { path: '/organization/leave', action: 'organization.leave', resolveActor: true, subject: 'body-user-id' },
+  { path: '/organization/leave', action: 'organization.leave', subject: 'body-user-id', ...GUARDED },
 ];
 
 /** Hand-written Express routes (bare, `/auth` stripped) audited via an
@@ -680,7 +684,7 @@ export const ALLOWLIST: ReadonlySet<string> = new Set([
   '/verify-email',
   '/send-verification-email',
   '/reset-password/:token', // validates + redirects; the mutation is POST /reset-password above.
-  '/delete-user/callback', // dead: deleteUser.sendDeleteAccountVerification isn't configured, so POST /delete-user deletes immediately.
+  '/delete-user/callback', // dead: `user.deleteUser.enabled` is unset, so this and POST /delete-user both 404.
 
   // Hand-written Express routes (arm 2), `/auth` stripped.
   '/wxyc/lookup-email', // read

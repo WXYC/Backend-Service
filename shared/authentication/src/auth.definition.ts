@@ -88,6 +88,9 @@ const selectOrgAccounts = async (orgSlug: string) =>
   db
     .select({
       userId: user.id,
+      memberId: member.id,
+      organizationId: member.organizationId,
+      email: user.email,
       memberRole: member.role,
       userRole: user.role,
       banned: user.banned,
@@ -364,8 +367,8 @@ export const auth = betterAuth({
     bearer(),
     // BS#3570: resolves the session through auth.api.getSession so bearer callers are seen, see capability-assign-plugin.ts.
     capabilityAssignGuardPlugin(() => auth, { selectMemberRole, readCapabilities }),
-    // BS#3822: refuses an admin-route write that would leave no usable station manager, see protected-account-guard.ts.
-    // The cast: while `auth` is being defined its type has no plugin endpoints, but `admin()` is registered above.
+    // BS#3822/BS#3823: refuses a write that would leave no usable station manager, see protected-account-guard.ts.
+    // The cast: while `auth` is being defined its type has no plugin endpoints, but both plugins are in this list.
     protectedAccountGuardPlugin(() => auth as unknown as GuardAuth, { selectOrgAccounts }),
     jwt({
       // JWT plugin configuration

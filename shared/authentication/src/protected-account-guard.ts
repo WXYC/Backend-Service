@@ -5,6 +5,7 @@ import {
   STATION_MANAGER_WRITE_PATHS,
   assertStationManagerRemains,
   stationManagerWrite,
+  type Caller,
   type OrgMemberAccount,
   type Permissions,
 } from './last-station-manager';
@@ -16,14 +17,21 @@ export interface ProtectedAccountGuardDeps {
 
 /**
  * The slice of the `betterAuth()` instance the guard needs. `getSession` is the full session pipeline, so a bearer
- * caller resolves as it does for the admin plugin (see capability-assign-plugin.ts), and `userHasPermission` is the
- * admin plugin's own permission check, built from the same options as the plugin's routes.
+ * caller resolves as it does for the routes (see capability-assign-plugin.ts). `userHasPermission` and `hasPermission`
+ * are the admin and organization plugins' own permission checks.
  */
 export interface GuardAuth {
   api: {
-    getSession: (input: { headers: Headers }) => Promise<{ user?: { id: string; role?: string | null } | null } | null>;
+    getSession: (input: { headers: Headers }) => Promise<{
+      user?: SessionUser | null;
+      session?: { activeOrganizationId?: string | null } | null;
+    } | null>;
     userHasPermission: (input: {
       body: { userId: string; role?: string; permissions: Permissions };
+    }) => Promise<{ success: boolean }>;
+    hasPermission: (input: {
+      headers: Headers;
+      body: { organizationId?: string; permissions: Permissions };
     }) => Promise<{ success: boolean }>;
   };
 }
@@ -54,11 +62,10 @@ const startDeadline = () => {
   };
 };
 
-const lookUpRefusal = async (auth: GuardAuth, headers: Headers, permissions: Permissions): Promise<boolean> => {
-  const caller = (await auth.api.getSession({ headers }))?.user;
-  if (!caller) {
-    return false;
-  }
+type Write = NonNullable<ReturnType<typeof stationManagerWrite>>;
+type SessionUser = { id: string; role?: string | null };
+
+const adminPluginRefuses = (auth: GuardAuth, caller: SessionUser, permissions: Permissions): Promise<boolean> => {
   const questions = Object.entries(permissions).flatMap(([resource, actions]) =>
     actions.map((action) => ({ [resource]: [action] }))
   );
@@ -83,40 +90,67 @@ const lookUpRefusal = async (auth: GuardAuth, headers: Headers, permissions: Per
   });
 };
 
+/** The codes with which the organization plugin turns this caller away outright, as the guarded route itself would. */
+const ORGANIZATION_REFUSALS = ['USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION', 'NO_ACTIVE_ORGANIZATION'];
+
+const organizationPluginRefuses = async (auth: GuardAuth, headers: Headers, write: Write): Promise<boolean> => {
+  const { organizationId } = write.input;
+  const named = typeof organizationId === 'string' && organizationId ? { organizationId } : {};
+  try {
+    const answer = await auth.api.hasPermission({ headers, body: { ...named, permissions: write.orgPermissions! } });
+    return !write.creatorMayPass && answer?.success === false;
+  } catch (error) {
+    return ORGANIZATION_REFUSALS.includes((error as { body?: { code?: string } } | undefined)?.body?.code ?? '');
+  }
+};
+
+type CallerAnswer = Caller & { refused: boolean };
+
+const lookUpCaller = async (auth: GuardAuth, headers: Headers, write: Write): Promise<CallerAnswer> => {
+  const session = await auth.api.getSession({ headers });
+  const user = session?.user;
+  if (!user) {
+    return { refused: false };
+  }
+  const refused = write.orgPermissions
+    ? await organizationPluginRefuses(auth, headers, write)
+    : !!write.permissions && (await adminPluginRefuses(auth, user, write.permissions));
+  return { refused, userId: user.id, activeOrganizationId: session.session?.activeOrganizationId };
+};
+
 /**
- * Whether the admin plugin will refuse this caller for the permissions the request needs; `false` when unknown. The
- * plugin checks each permission on its own and refuses when any one fails, so each is asked separately and one explicit
- * `success: false` is enough. A question that throws, never answers or answers nothing usable is not a refusal, and a
- * lookup that outlives its share of the deadline is not one either.
+ * Who is calling, and whether the route's own plugin will refuse them; `refused` is `false` when unknown. The admin
+ * plugin refuses when any one permission fails, so each is asked separately. A question that throws or never answers is
+ * not a refusal, and a lookup that outlives its share of the deadline is not one either, and resolves no caller.
  */
-const callerIsRefused = async (auth: GuardAuth, headers: Headers, permissions: Permissions): Promise<boolean> => {
+const identifyCaller = async (auth: GuardAuth, headers: Headers, write: Write): Promise<CallerAnswer> => {
   let timer: NodeJS.Timeout | undefined;
-  const stalled = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), CALLER_LOOKUP_MS);
+  const stalled = new Promise<CallerAnswer>((resolve) => {
+    timer = setTimeout(() => resolve({ refused: false }), CALLER_LOOKUP_MS);
   });
   try {
-    return await Promise.race([lookUpRefusal(auth, headers, permissions), stalled]);
+    return await Promise.race([lookUpCaller(auth, headers, write), stalled]);
   } catch {
-    return false;
+    return { refused: false };
   } finally {
     clearTimeout(timer);
   }
 };
 
 /**
- * The BS#3822 last-station-manager rule as an inline better-auth plugin, over the routes in
+ * The last-station-manager rule (BS#3822, BS#3823) as an inline better-auth plugin, over the routes in
  * `STATION_MANAGER_WRITE_PATHS`.
  *
- * The check reads the organization and the admin plugin then writes, so two concurrent requests could each remove one of
+ * The check reads the organization and the route then writes, so two concurrent requests could each remove one of
  * the last two station managers. A guarded write is therefore refused (400 `STATION_TURN_REQUIRED`) unless the request
  * holds the station-wide turn, which `stationManagerTurn` in apps/auth/audit-coverage.ts asks for: a route added without
  * the flag, or a direct `auth.api` call, fails closed. The hook only reads the turn and never takes one (the queue is
  * not re-entrant).
  *
- * A caller the admin plugin will refuse for the route (no `user:ban`, say) gets no verdict: the guard returns, and the
- * plugin's own 403 reaches the caller, so a caller without the permission learns nothing about who is the last station
- * manager. The permission comes from the plugin's own `userHasPermission`, never a role list kept here. Anything that
- * leaves the caller or the answer unknown (no session, a failed or slow lookup) is not a refusal, so the guard asserts.
+ * A caller the route's own plugin will refuse gets no verdict: the guard returns and the plugin's refusal reaches them,
+ * so they learn nothing about who is the last station manager. The answer comes from the plugins' own checks, never a
+ * role list kept here. Anything that leaves the caller or the answer unknown is not a refusal, so the guard asserts.
+ * `/organization/update-member-role` turns away only non-members: that route lets the creator role past a "no".
  */
 export function protectedAccountGuardPlugin(
   getAuth: () => GuardAuth,
@@ -143,7 +177,8 @@ export function protectedAccountGuardPlugin(
             const headers = ctx.request?.headers ?? ctx.headers ?? new Headers();
             const deadline = startDeadline();
             try {
-              if (await callerIsRefused(getAuth(), headers, write.permissions)) {
+              const caller = await identifyCaller(getAuth(), headers, write);
+              if (caller.refused) {
                 return;
               }
               const orgSlug = process.env.DEFAULT_ORG_SLUG;
@@ -151,11 +186,12 @@ export function protectedAccountGuardPlugin(
                 // Nothing requires the slug at boot (other features skip when it is unset), so this can happen in
                 // production: fail closed, as a failed read does, rather than let every roster write through.
                 console.error(
-                  'DEFAULT_ORG_SLUG is not set on the auth service: refusing a role, ban or removal write because the last-station-manager check cannot run without it'
+                  'DEFAULT_ORG_SLUG is not set on the auth service: refusing a role, ban, membership or removal write because the last-station-manager check cannot run without it'
                 );
                 throw new Error('DEFAULT_ORG_SLUG is not set, so the last-station-manager check cannot run');
               }
-              assertStationManagerRemains(ctx.path, ctx.body, await deadline.within(deps.selectOrgAccounts(orgSlug)));
+              const accounts = await deadline.within(deps.selectOrgAccounts(orgSlug));
+              assertStationManagerRemains(ctx.path, ctx.body, accounts, undefined, caller);
             } finally {
               deadline.clear();
             }

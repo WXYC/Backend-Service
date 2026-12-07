@@ -53,6 +53,9 @@ const auth = betterAuth({
               ? [
                   {
                     userId: id,
+                    memberId: `member-${id}`,
+                    organizationId: 'org-default',
+                    email: `${account.name}@test.wxyc.org`,
                     memberRole,
                     userRole: account.role ?? null,
                     banned: account.banned ?? null,
