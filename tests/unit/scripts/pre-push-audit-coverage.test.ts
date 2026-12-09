@@ -38,10 +38,7 @@ beforeEach(() => {
   copyFileSync(CHECKS, path.join(dir, 'scripts', 'pre-push-checks.sh'));
   // A wrapper stand-in: records its own arguments, then runs the command it was given.
   const wrap = path.join(dir, 'wrap');
-  writeFileSync(
-    wrap,
-    '#!/bin/sh\necho "wrap $*" >> "$WRAP_LOG"\n[ -n "$WRAP_FAIL" ] && exit 7\nexec "$@"\n'
-  );
+  writeFileSync(wrap, '#!/bin/sh\necho "wrap $*" >> "$WRAP_LOG"\n[ -n "$WRAP_FAIL" ] && exit 7\nexec "$@"\n');
   chmodSync(wrap, 0o755);
 });
 
