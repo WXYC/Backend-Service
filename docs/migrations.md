@@ -214,7 +214,7 @@ Each rule above is preceded by a `<!-- @rule -->` marker. Fields:
 - rules whose `enforced-by` is non-`none` AND whose prose body exceeds ~600 chars — the check now carries the load; the prose can collapse to a 1-line pointer
 - rules whose `review-after` date has passed
 
-Run on demand: `npm run check:doc-rules`. Also runs in `.husky/pre-push` (warn-only — never blocks).
+Run on demand: `npm run check:doc-rules`. Also runs in the pre-push hook, `scripts/pre-push-checks.sh` (warn-only — never blocks).
 
 The intent is a forcing function for the question this codebase keeps re-asking: when is an incident-anchored rule ready to compress? Once enforcement exists in a script or CI check, the prose stops being load-bearing and becomes commentary — the script tells you when the moment has arrived.
 
