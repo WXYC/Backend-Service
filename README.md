@@ -101,6 +101,8 @@ npm run lint:changed
 
 This catches type errors and lint violations locally (in ~15-30s) instead of waiting for CI to report them. The hooks are set up automatically when you run `npm install`.
 
+The checks themselves live in `scripts/pre-push-checks.sh`. To run them under a local command prefix, such as a job runner that limits how many heavy jobs run at once, set `PRE_PUSH_WRAPPER` in your environment (for example in husky's `~/.config/husky/init.sh`); the whole check set runs as one invocation of it. Unset, the hook behaves as described above.
+
 If you need to bypass the hook in exceptional cases, use `git push --no-verify`.
 
 #### Environment Variables

@@ -206,6 +206,8 @@ npm run typecheck:tests  # tests/ against tests/typecheck-baseline.json (per-fil
 npm run lint:changed     # pre-push: lints only changed files (everything on a config/tsconfig/package.json/.d.ts change); CI runs full `npm run lint`
 ```
 
+The hook's checks live in `scripts/pre-push-checks.sh`. An optional, local-only `PRE_PUSH_WRAPPER` command prefix (for example set in husky's `~/.config/husky/init.sh`) runs them all as one wrapped job, so a local job runner can throttle them; unset, nothing changes.
+
 Other quality commands:
 
 ```bash
@@ -218,7 +220,7 @@ npm run build            # Compile all workspaces
 
 ### Doc hygiene
 
-CLAUDE.md is the always-loaded reference card; topic depth lives in `docs/*.md`. Four checks run in `.husky/pre-push` — two warn-only, two hard-fail:
+CLAUDE.md is the always-loaded reference card; topic depth lives in `docs/*.md`. Four checks run in the pre-push hook (`scripts/pre-push-checks.sh`) — two warn-only, two hard-fail:
 
 - `npm run check:doc-budget` — **warn-only.** Warns if CLAUDE.md exceeds its char budget. When it fires, extract to `docs/` rather than growing CLAUDE.md.
 - `npm run check:doc-rules` — **warn-only.** Surfaces `<!-- @rule -->` markers in `docs/*.md` that are stale (unenforced + old, enforced + verbose, or past `review-after`). Convention documented in [`docs/migrations.md`](docs/migrations.md#rule-annotation-convention).
