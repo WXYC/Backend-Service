@@ -297,7 +297,8 @@ describe('lint-changed against a real git diff', () => {
 
 describe('pre-push hook wiring', () => {
   const hook = fs.readFileSync(path.join(root, '.husky', 'pre-push'), 'utf8');
-  const commands = hook.split('\n').filter((l) => /^npm run /.test(l));
+  const checks = fs.readFileSync(path.join(root, 'scripts', 'pre-push-checks.sh'), 'utf8');
+  const commands = checks.split('\n').filter((l) => /^npm run /.test(l));
 
   it('runs lint:changed, not the full lint', () => {
     expect(commands).toContain('npm run lint:changed');
@@ -306,11 +307,13 @@ describe('pre-push hook wiring', () => {
 
   it('keeps one command per line and the delete-only short-circuit', () => {
     expect(commands.filter((l) => l.includes('&&'))).toEqual([]);
+    expect(checks).toMatch(/^set -e$/m);
     expect(hook).toContain('has_real_push=false');
     expect(hook).toContain('exit 0');
   });
 
-  it("detect-changes' src filter lists .husky/**", () => {
+  it("detect-changes' src filter lists .husky/** and scripts/**", () => {
+    expect(srcFilter()).toContain('scripts/**');
     expect(srcFilter()).toContain('.husky/**');
   });
 
