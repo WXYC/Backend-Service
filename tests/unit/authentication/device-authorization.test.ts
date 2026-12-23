@@ -10,6 +10,7 @@ import {
   applyDeviceApproveRoleGate,
   applyDeviceTokenSessionTtl,
   capSessionUpdateAgainstDeviceFlow,
+  stampRoleCeilingOnDeviceSession,
 } from '../../../shared/authentication/src/device-authorization';
 
 describe('applyDeviceApproveRoleGate', () => {
@@ -136,5 +137,32 @@ describe('capSessionUpdateAgainstDeviceFlow', () => {
 
   it('is a no-op when expiresAt parses to NaN (defensive)', () => {
     expect(capSessionUpdateAgainstDeviceFlow({ expiresAt: 'not-a-date' }, cap)).toBeUndefined();
+  });
+});
+
+describe('stampRoleCeilingOnDeviceSession', () => {
+  const data = { userId: 'user-1', token: 'tok' };
+
+  it.each([
+    ['no ceiling yet', data],
+    ['a null ceiling', { ...data, roleCeiling: null }],
+  ])('caps a /device/token session with %s at dj, keeping the other fields', (_label, input) => {
+    expect(stampRoleCeilingOnDeviceSession(input, { path: '/device/token' })).toEqual({
+      data: { ...data, roleCeiling: 'dj' },
+    });
+  });
+
+  it.each([
+    ['/sign-in/username', { path: '/sign-in/username' }],
+    ['/sign-in/email-otp', { path: '/sign-in/email-otp' }],
+    ['a context with no path', {}],
+    ['a null context', null],
+    ['an undefined context', undefined],
+  ])('leaves the session untouched for %s', (_label, ctx) => {
+    expect(stampRoleCeilingOnDeviceSession(data, ctx)).toBeUndefined();
+  });
+
+  it.each(['dj', 'member'])('does not replace an existing %s ceiling', (roleCeiling) => {
+    expect(stampRoleCeilingOnDeviceSession({ ...data, roleCeiling }, { path: '/device/token' })).toBeUndefined();
   });
 });

@@ -802,6 +802,20 @@ export const user = {
   isAnonymous: 'user.is_anonymous',
   capabilities: 'user.capabilities',
 };
+export const session = {
+  id: 'session.id',
+  userId: 'session.user_id',
+  expiresAt: 'session.expires_at',
+  token: 'session.token',
+  createdAt: 'session.created_at',
+  updatedAt: 'session.updated_at',
+  ipAddress: 'session.ip_address',
+  userAgent: 'session.user_agent',
+  impersonatedBy: 'session.impersonated_by',
+  activeOrganizationId: 'session.active_organization_id',
+  deviceFlowExpiresAt: 'session.device_flow_expires_at',
+  roleCeiling: 'session.role_ceiling',
+};
 export const banned_fingerprints = {
   fingerprint: 'banned_fingerprints.fingerprint',
   banned_at: 'banned_fingerprints.banned_at',

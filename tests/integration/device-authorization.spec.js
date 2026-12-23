@@ -16,9 +16,12 @@
  * registration + hooks + session.update.before cap),
  * shared/authentication/src/device-authorization.ts (extracted helpers),
  * apps/auth/app.ts (rate-limit wiring), and migration 0110
- * (auth_device_code substrate + auth_session.device_flow_expires_at).
+ * (auth_device_code substrate + auth_session.device_flow_expires_at) and
+ * migration 0211 (auth_session.role_ceiling).
  */
 
+const fs = require('fs');
+const path = require('path');
 const postgres = require('postgres');
 
 const ORG_SLUG = process.env.DEFAULT_ORG_SLUG || 'test-org';
@@ -137,6 +140,28 @@ async function denyDeviceCode(authBaseUrl, cookie, userCode) {
   return { res, body };
 }
 
+// The session token inside a sign-in's signed `session_token` cookie.
+function tokenFromCookie(cookie) {
+  const match = cookie.match(/(?:__Secure-)?better-auth\.session_token=([^;]+)/);
+  if (!match) throw new Error(`No session_token cookie in: ${cookie}`);
+  return decodeURIComponent(match[1]).split('.')[0];
+}
+
+// Full QR flow: `username` approves, the browser's poll returns the session.
+async function qrSignIn(authBaseUrl, username) {
+  const { body: codeBody } = await requestDeviceCode(authBaseUrl);
+  const approverCookie = await signIn(authBaseUrl, username);
+  await claimDeviceCode(authBaseUrl, approverCookie, codeBody.user_code);
+  await approveDeviceCode(authBaseUrl, approverCookie, codeBody.user_code);
+  const { res, body } = await pollDeviceToken(authBaseUrl, codeBody.device_code);
+  if (res.status !== 200) throw new Error(`QR sign-in failed for ${username}: ${res.status} ${JSON.stringify(body)}`);
+  const cookie = res.headers
+    .getSetCookie()
+    .map((c) => c.split(';')[0].trim())
+    .join('; ');
+  return { token: body.access_token, cookie, approverCookie };
+}
+
 describe('QR device-authorization (ADR 0008)', () => {
   const authBaseUrl = getAuthBaseUrl();
   let sql;
@@ -244,6 +269,122 @@ describe('QR device-authorization (ADR 0008)', () => {
 
     // Clean up the session row so we don't leak across specs.
     await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [tokenBody.access_token]);
+  });
+
+  // BS#3857: the role ceiling is the privilege boundary of a QR session, so it
+  // is checked against the persisted row. This is also the only proof that
+  // better-auth hands `ctx.path === '/device/token'` to session.create.before.
+  describe('role ceiling (BS#3857)', () => {
+    const createdTokens = [];
+
+    async function roleCeilingOf(token) {
+      const rows = await sql.unsafe(`SELECT role_ceiling FROM auth_session WHERE token = $1`, [token]);
+      expect(rows).toHaveLength(1);
+      return rows[0].role_ceiling;
+    }
+
+    afterEach(async () => {
+      for (const token of createdTokens.splice(0)) {
+        await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [token]);
+      }
+    });
+
+    test.each(['test_dj1', 'test_station_manager'])(
+      'a QR session approved by %s is capped at dj; their password session is not capped',
+      async (username) => {
+        const { token, approverCookie } = await qrSignIn(authBaseUrl, username);
+        const passwordToken = tokenFromCookie(approverCookie);
+        createdTokens.push(token, passwordToken);
+
+        expect(await roleCeilingOf(token)).toBe('dj');
+        expect(await roleCeilingOf(passwordToken)).toBeNull();
+      }
+    );
+
+    test('an emailed-code session is not capped', async () => {
+      const email = 'test_dj1@wxyc.org';
+      const headers = { 'Content-Type': 'application/json' };
+      const sendRes = await fetch(`${authBaseUrl}/email-otp/send-verification-otp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ email, type: 'sign-in' }),
+      });
+      expect(sendRes.status).toBe(200);
+      // Stored as `<otp>:<attempts>`, in plain text outside production.
+      const [{ value }] = await sql.unsafe(`SELECT value FROM auth_verification WHERE identifier = $1`, [
+        `sign-in-otp-${email}`,
+      ]);
+      const res = await fetch(`${authBaseUrl}/sign-in/email-otp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ email, otp: value.split(':')[0] }),
+      });
+      expect(res.status).toBe(200);
+      const { token } = await res.json();
+      createdTokens.push(token);
+
+      expect(await roleCeilingOf(token)).toBeNull();
+    });
+
+    // The same statement is run by hand once after the deploy, so it is read
+    // from the migration and run twice.
+    test('the 0211 backfill caps only live, uncapped QR sessions', async () => {
+      const migration = fs.readFileSync(
+        path.join(__dirname, '../../shared/database/src/migrations/0211_auth-session-role-ceiling.sql'),
+        'utf8'
+      );
+      const backfill = migration.match(/^UPDATE "auth_session".*;$/m)[0];
+      const [{ id: userId }] = await sql.unsafe(`SELECT id FROM auth_user WHERE username = 'test_dj1'`);
+      const hour = 60 * 60 * 1000;
+      const rows = [
+        { name: 'live-qr', expiresIn: hour, qr: true, before: null, after: 'dj' },
+        { name: 'expired-qr', expiresIn: -hour, qr: true, before: null, after: null },
+        { name: 'live-password', expiresIn: hour, qr: false, before: null, after: null },
+        { name: 'already-capped-qr', expiresIn: hour, qr: true, before: 'member', after: 'member' },
+      ].map((row) => ({ ...row, token: `backfill-${row.name}-${Date.now()}` }));
+      for (const row of rows) {
+        const expiresAt = new Date(Date.now() + row.expiresIn);
+        createdTokens.push(row.token);
+        await sql.unsafe(
+          `INSERT INTO auth_session (id, user_id, token, expires_at, device_flow_expires_at, role_ceiling)
+           VALUES ($1, $2, $1, $3, $4, $5)`,
+          [row.token, userId, expiresAt, row.qr ? expiresAt : null, row.before]
+        );
+      }
+
+      await sql.unsafe(backfill);
+      await sql.unsafe(backfill);
+
+      for (const row of rows) {
+        expect([row.name, await roleCeilingOf(row.token)]).toEqual([row.name, row.after]);
+      }
+    });
+
+    // `session.additionalFields.roleCeiling.input: false` is what stops a QR
+    // session from lifting its own cap through the live /update-session route.
+    // 400 (not 401/403) shows the request authenticated and was refused there.
+    test.each([
+      ['cookie', null],
+      ['cookie', 'stationManager'],
+      ['bearer', null],
+      ['bearer', 'stationManager'],
+    ])('POST /update-session by %s with roleCeiling %s leaves the cap in place', async (auth, roleCeiling) => {
+      const { token, cookie, approverCookie } = await qrSignIn(authBaseUrl, 'test_dj1');
+      createdTokens.push(token, tokenFromCookie(approverCookie));
+
+      const res = await fetch(`${authBaseUrl}/update-session`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: new URL(authBaseUrl).origin,
+          ...(auth === 'cookie' ? { Cookie: cookie } : { Authorization: `Bearer ${token}` }),
+        },
+        body: JSON.stringify({ roleCeiling }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(await roleCeilingOf(token)).toBe('dj');
+    });
   });
 
   test('rolling refresh: /get-session cannot walk a 12h device-flow session past its cap (B3)', async () => {
