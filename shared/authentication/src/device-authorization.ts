@@ -67,6 +67,20 @@ export async function applyDeviceTokenSessionTtl(
 }
 
 /**
+ * Cap a session that /device/token is creating at DJ (BS#3857), whatever the
+ * approver's role. Fed by `databaseHooks.session.create.before`, so the ceiling
+ * is part of the row's insert and no QR session can exist without it. A ceiling
+ * that is already set is left as it is.
+ */
+export function stampRoleCeilingOnDeviceSession(
+  data: Record<string, unknown>,
+  ctx: { path?: string } | null | undefined
+): { data: Record<string, unknown> } | undefined {
+  if (ctx?.path !== '/device/token' || data.roleCeiling) return undefined;
+  return { data: { ...data, roleCeiling: 'dj' } };
+}
+
+/**
  * Enforce the 12h ceiling against better-auth's rolling session refresh.
  *
  * Every `getSession` call whose row is past `updateAge` (default 1 day)

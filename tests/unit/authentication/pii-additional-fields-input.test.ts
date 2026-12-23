@@ -127,7 +127,8 @@ function findMatchingBrace(text: string, openIndex: number): number {
 /** The body of `user.additionalFields`, comments removed. */
 function extractAdditionalFieldsBlock(fullSource: string): string {
   const stripped = stripComments(fullSource);
-  const marker = /additionalFields\s*:\s*\{/.exec(stripped);
+  // Anchored on `user:` because `session` declares additionalFields too.
+  const marker = /user\s*:\s*\{\s*additionalFields\s*:\s*\{/.exec(stripped);
   if (marker === null) {
     throw new Error('user.additionalFields block not found in auth.definition.ts');
   }

@@ -1457,6 +1457,13 @@
       "when": 1794599344567,
       "tag": "0210_library-discogs-release-change",
       "breakpoints": true
+    },
+    {
+      "idx": 211,
+      "version": "7",
+      "when": 1794599344568,
+      "tag": "0211_auth-session-role-ceiling",
+      "breakpoints": true
     }
   ]
 }

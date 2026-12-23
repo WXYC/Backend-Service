@@ -39,6 +39,7 @@ import {
   applyDeviceApproveRoleGate,
   applyDeviceTokenSessionTtl,
   capSessionUpdateAgainstDeviceFlow,
+  stampRoleCeilingOnDeviceSession,
   DEVICE_SESSION_TTL_MS,
 } from './device-authorization';
 import { deriveUserNameOnCreate, deriveOrRejectUserNameOnUpdate } from './derive-user-display-name';
@@ -184,6 +185,10 @@ export const auth = betterAuth({
     expiresIn: 60 * 60 * 24 * 365,
     updateAge: 60 * 60 * 24,
     cookieCache: { enabled: false },
+    additionalFields: {
+      // BS#3857. input: false keeps POST /update-session from lifting a QR session's cap.
+      roleCeiling: { type: 'string', required: false, input: false },
+    },
   },
 
   // Base URL for the auth service
@@ -641,6 +646,10 @@ export const auth = betterAuth({
       },
     },
     session: {
+      create: {
+        // BS#3857: see stampRoleCeilingOnDeviceSession.
+        before: async (data, ctx) => stampRoleCeilingOnDeviceSession(data, ctx),
+      },
       update: {
         // ADR 0008 — enforce the device-flow 12h cap against better-auth's
         // rolling refresh. `getSession` past `updateAge` (default 1d) calls
