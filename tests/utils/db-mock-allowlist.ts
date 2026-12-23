@@ -60,7 +60,6 @@ export const DB_MOCK_ALLOWLIST: DbMockAllowlist = {
     'oauthConsent',
     'organization',
     'rotation_library_view',
-    'session',
     'shift_covers',
     'station_passcode',
     'station_signup_attempt',

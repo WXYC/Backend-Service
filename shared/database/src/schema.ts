@@ -145,6 +145,10 @@ export const session = pgTable(
     // expiresAt = now + 7d) cannot walk the row past the 12h ceiling.
     // Nullable so all pre-existing (non-device-flow) sessions are unaffected.
     deviceFlowExpiresAt: timestamp('device_flow_expires_at', { withTimezone: true }),
+    // BS#3857 — the most this session may do: 'dj' on every /device/token
+    // session, NULL (no ceiling) on all others. Stamped by
+    // databaseHooks.session.create.before and not writable by clients.
+    roleCeiling: varchar('role_ceiling', { length: 32 }),
   },
   (table) => [uniqueIndex('auth_session_token_key').on(table.token)]
 );
