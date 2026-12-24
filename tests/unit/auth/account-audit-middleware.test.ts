@@ -1100,7 +1100,7 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
       // What the handler hands on: Express's error routing at the production mount.
       const downstream = jest.fn();
       const enter = () =>
-        void wrapped(mockReq(), res, downstream as NextFunction).catch((error: unknown) => {
+        void wrapped(mockReq(), res, downstream).catch((error: unknown) => {
           handled.error = error;
         });
       // `lateEntry`: the request is still on its way through the other middleware; the test calls `enter`.
