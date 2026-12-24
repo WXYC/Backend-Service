@@ -279,7 +279,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
     });
 
     it('BS#1914: budgetMs: null omits X-Caller-Budget-Ms even when the caller has a policy default', async () => {
@@ -302,7 +302,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
     });
 
     it('BS#1914: a per-call budgetMs <= 0 is sanitized away (warn + omit) by sanitizeCallBudgetMs', async () => {
@@ -317,7 +317,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
       expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/budgetMs=0 \(<= 0\)/));
       warnSpy.mockRestore();
     });
@@ -334,7 +334,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
       expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/non-finite budgetMs=NaN/));
       warnSpy.mockRestore();
     });
@@ -736,7 +736,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
     });
 
     it('throws LmlClientError on non-2xx response', async () => {
@@ -874,7 +874,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
     });
 
     it('BS#1914: budgetMs: null omits X-Caller-Budget-Ms even when the caller has a policy default', async () => {
@@ -892,7 +892,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
     });
 
     it('BS#1914: a per-call budgetMs <= 0 is sanitized away (warn + omit) by sanitizeCallBudgetMs', async () => {
@@ -910,7 +910,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
       expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/budgetMs=-5 \(<= 0\)/));
       warnSpy.mockRestore();
     });
@@ -930,7 +930,7 @@ describe('lml.client', () => {
 
       const init = mockFetch.mock.calls[0][1];
       if (!init) throw new Error('mockFetch was not called with init args');
-      expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+      expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
       expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/non-finite budgetMs=NaN/));
       warnSpy.mockRestore();
     });

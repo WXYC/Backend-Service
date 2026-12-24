@@ -144,7 +144,7 @@ describe('runPreview, real statements', () => {
     ]);
     expect(summary.totals).toEqual({ rebind: 2, clear: 1 });
     expect(bulkLookupMetadata).toHaveBeenCalledTimes(1);
-    const statements = execute.mock.calls.map(([statement]) => renderSql(statement as never).trim());
+    const statements = execute.mock.calls.map(([statement]) => renderSql(statement).trim());
     expect(statements.length).toBeGreaterThan(0);
     for (const text of statements) {
       expect(text).toMatch(/^(SET LOCAL statement_timeout = '\d+ms'|WITH pin AS \(|SELECT am\.\*)/);

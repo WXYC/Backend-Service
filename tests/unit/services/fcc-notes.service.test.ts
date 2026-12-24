@@ -9,7 +9,6 @@ jest.unmock('drizzle-orm');
 jest.mock('@wxyc/database', () => jest.requireActual('../../utils/real-database-module').realDatabaseModule());
 
 import { PgDialect } from 'drizzle-orm/pg-core';
-import type { SQL } from 'drizzle-orm';
 import { db, staffNameSql, user } from '@wxyc/database';
 import {
   confirmedFccNotesOf,
@@ -237,7 +236,7 @@ describe('confirmFccNote (BS#2863)', () => {
     const { select, account } = await run([{ name: 'Test Reviewer' }], [{ id: 5 }], [note]);
     const columns = select.mock.calls[0][0] as Record<string, unknown>;
     expect(Object.keys(columns)).toEqual(['name']);
-    expect(render(columns.name as SQL).sql).toBe(render(staffNameSql(user)).sql);
+    expect(render(columns.name).sql).toBe(render(staffNameSql(user)).sql);
     expect(account.from[0]).toBe(user);
     expect(render(account.where[0])).toEqual({ sql: '"auth_user"."id" = $1', params: ['md-1'] });
   });

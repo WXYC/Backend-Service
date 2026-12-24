@@ -115,7 +115,7 @@ describe('shouldCaptureExpressError', () => {
     expect(shouldCaptureExpressError(plainWithStatus)).toBe(true);
 
     expect(shouldCaptureExpressError('string throw' as unknown as Error)).toBe(true);
-    expect(shouldCaptureExpressError(undefined as unknown as Error)).toBe(true);
+    expect(shouldCaptureExpressError(undefined)).toBe(true);
   });
 });
 

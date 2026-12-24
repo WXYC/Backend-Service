@@ -99,7 +99,7 @@ describe('dispatchChunk X-Caller-Budget-Ms suppression (BS#1978)', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const init = mockFetch.mock.calls[0][1];
     if (!init) throw new Error('mockFetch was not called with init args');
-    expect(Object.keys((init.headers as Record<string, string>) ?? {})).not.toContain('X-Caller-Budget-Ms');
+    expect(Object.keys(init.headers ?? {})).not.toContain('X-Caller-Budget-Ms');
   });
 
   it('flag OFF (unset, the default): still sends X-Caller-Budget-Ms at the enrichment-worker class-5 default', async () => {
