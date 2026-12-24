@@ -1057,8 +1057,16 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
       jest.useRealTimers();
     });
 
-    /** A request whose handler appends `grants` to the stored capabilities once `finishHandler` is called (at once unless `defer`). */
-    function request(token: string, grants: string[], opts: { defer?: boolean; lateEntry?: boolean } = {}) {
+    /**
+     * A request whose handler appends `grants` to the stored capabilities once `finishHandler` is called (at once unless `defer`).
+     * `viaNext`: a failure is handed to the handler's `next` and the handler resolves, as better-call's node adapter does
+     * from 1.4.7 on when it is given a `next`, instead of rejecting.
+     */
+    function request(
+      token: string,
+      grants: string[],
+      opts: { defer?: boolean; lateEntry?: boolean; viaNext?: boolean } = {}
+    ) {
       const res = mockRes();
       (res as unknown as { status: unknown }).status = jest.fn((code: number) => {
         res.statusCode = code;
@@ -1074,15 +1082,25 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
       if (!opts.defer) {
         finishHandler();
       }
-      const handler = jest.fn(async () => {
-        await gate;
+      const handler = jest.fn(async (_req: unknown, _res: unknown, next?: NextFunction) => {
+        try {
+          await gate;
+        } catch (error) {
+          if (opts.viaNext && next) {
+            next(error);
+            return;
+          }
+          throw error;
+        }
         stored = [...stored, ...grants];
         res.statusCode = 200;
       });
       const wrapped = holdTurnAcross(handler as never);
       const handled = { error: undefined as unknown };
+      // What the handler hands on: Express's error routing at the production mount.
+      const downstream = jest.fn();
       const enter = () =>
-        void wrapped(mockReq(), res).catch((error: unknown) => {
+        void wrapped(mockReq(), res, downstream as NextFunction).catch((error: unknown) => {
           handled.error = error;
         });
       // `lateEntry`: the request is still on its way through the other middleware; the test calls `enter`.
@@ -1096,7 +1114,7 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
         res,
         next as NextFunction
       );
-      return { res, next, handler, handled, finishHandler, failHandler, enter };
+      return { res, next, handler, handled, downstream, finishHandler, failHandler, enter };
     }
 
     const settleRequests = async (): Promise<void> => {
@@ -1203,6 +1221,19 @@ describe('concurrent admin/update-user calls on one subject (BS#3717)', () => {
       a.failHandler(new Error('handler failed'));
       await settleRequests();
       expect(a.handled.error).toEqual(expect.objectContaining({ message: 'handler failed' }));
+      expect(b.handler).toHaveBeenCalledTimes(1);
+      expectAudited({ action: 'admin.update-user', actorUserId: 'manager-1', outcome: 500 });
+      expect(rowsFor('manager-1')).toEqual(['admin.update-user']);
+    });
+
+    it('records a 500, and still hands the error on, when the handler passes its failure to next and resolves', async () => {
+      const a = request('bearer-1', ['x'], { defer: true, viaNext: true });
+      const b = request('bearer-2', ['y']);
+      await settleRequests();
+      a.failHandler(new Error('handler failed'));
+      await settleRequests();
+      expect(a.handled.error).toBeUndefined();
+      expect(a.downstream).toHaveBeenCalledWith(expect.objectContaining({ message: 'handler failed' }));
       expect(b.handler).toHaveBeenCalledTimes(1);
       expectAudited({ action: 'admin.update-user', actorUserId: 'manager-1', outcome: 500 });
       expect(rowsFor('manager-1')).toEqual(['admin.update-user']);

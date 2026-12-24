@@ -317,10 +317,23 @@ export function holdTurnAcross<Args extends unknown[]>(
     if (!holder.enter()) {
       return;
     }
+    // better-call's node adapter, from 1.4.7 on, hands a thrown error to the `next` it is given and resolves
+    // instead of rejecting; Express writes the 500 only after this call settles. An error handed on counts as a failure.
+    let handedOnError = false;
+    const args = rest.map((arg) =>
+      typeof arg === 'function'
+        ? (error?: unknown, ...more: unknown[]) => {
+            if (error !== undefined && error !== 'route' && error !== 'router') {
+              handedOnError = true;
+            }
+            return (arg as (...params: unknown[]) => unknown)(error, ...more);
+          }
+        : arg
+    ) as Args;
     let failed = true;
     try {
-      await capabilityTurn.run(holder.context, () => handler(req, res, ...rest));
-      failed = false;
+      await capabilityTurn.run(holder.context, () => handler(req, res, ...args));
+      failed = handedOnError;
     } finally {
       await holder.ended(failed);
     }
