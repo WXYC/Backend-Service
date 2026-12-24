@@ -15,10 +15,7 @@ import { listenOnLoopback } from './listen-on-loopback';
 import { holdTurnAcross, mountAuthenticatedAccountAudit } from '../../../../apps/auth/account-audit-middleware';
 import { createAuthJsonBodyParser } from '../../../../apps/auth/json-content-type';
 import { WXYCRoles } from '../../../../shared/authentication/src/auth.roles';
-import {
-  protectedAccountGuardPlugin,
-  type GuardAuth,
-} from '../../../../shared/authentication/src/protected-account-guard';
+import { protectedAccountGuardPlugin } from '../../../../shared/authentication/src/protected-account-guard';
 
 const BASE = 'http://localhost:8082';
 const PASSWORD = 'testpassword123';
@@ -45,7 +42,7 @@ const auth = betterAuth({
   plugins: [
     admin(),
     bearer(),
-    protectedAccountGuardPlugin(() => auth as unknown as GuardAuth, {
+    protectedAccountGuardPlugin(() => auth, {
       selectOrgAccounts: (slug) => {
         const org = tables.organization.find((row) => row.slug === slug);
         const rows = tables.member

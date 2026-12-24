@@ -323,7 +323,7 @@ describe('protected-account-guard plugin hook', () => {
       ['no session resolves', () => getSession.mockResolvedValue(null)],
       ['the session read fails', () => getSession.mockRejectedValue(new Error('session store down'))],
       ['the permission check fails', () => userHasPermission.mockRejectedValue(new Error('lookup failed'))],
-      ['the permission check answers nothing usable', () => userHasPermission.mockResolvedValue(undefined as never)],
+      ['the permission check answers nothing usable', () => userHasPermission.mockResolvedValue(undefined)],
     ])('asserts when %s', async (_label, arrange) => {
       arrange();
       await expect(inTurn('/admin/remove-user', { userId: 'sm-1' })).rejects.toMatchObject({
@@ -442,7 +442,7 @@ describe('protected-account-guard plugin hook', () => {
 
     it.each([
       ['never answers', () => hasPermission.mockReturnValue(new Promise(() => undefined))],
-      ['answers nothing usable', () => hasPermission.mockResolvedValue(undefined as never)],
+      ['answers nothing usable', () => hasPermission.mockResolvedValue(undefined)],
     ])('asserts when the organization permission check %s', async (_label, arrange) => {
       asSm1();
       arrange();

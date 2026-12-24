@@ -195,7 +195,7 @@ describe('lml-client policy', () => {
     ] as const)('%s overrides %s.%s to %d', (envName, caller, field, value) => {
       process.env[envName] = String(value);
       _resetLmlPolicyForTest();
-      expect(resolveLmlPolicy(caller as LmlCaller)[field]).toBe(value);
+      expect(resolveLmlPolicy(caller)[field]).toBe(value);
     });
 
     it('class 5 budgetMs is derived as timeoutMs - 1000 when LML_CLASS5_TIMEOUT_MS is overridden', () => {

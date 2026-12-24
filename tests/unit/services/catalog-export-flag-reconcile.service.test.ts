@@ -27,7 +27,7 @@ describe('reconcileCatalogExportFlag', () => {
     else process.env[FLAG] = original;
   });
 
-  const statements = () => db.execute.mock.calls.map((call) => renderSql(call[0] as never));
+  const statements = () => db.execute.mock.calls.map((call) => renderSql(call[0]));
 
   it('first boot, flag false: inserts the row and does NOT touch the watermark', async () => {
     process.env[FLAG] = 'false';
