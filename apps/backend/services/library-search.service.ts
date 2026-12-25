@@ -797,7 +797,8 @@ function buildWhereClause(conditions: SearchCondition<CatalogField>[]): SQL | nu
 function buildConditionFragment(condition: SearchCondition<CatalogField>): SQL | null {
   const { field, value, exact, negated } = condition;
   const fragment = field === 'all' ? buildAllFieldMatch(value, exact) : buildColumnMatch(field, value, exact);
-  return negated ? sql`NOT (${fragment})` : fragment;
+  // `label` is nullable: `NOT (NULL)` is NULL and would drop unlabeled records, while `NULL IS NOT TRUE` keeps them.
+  return negated ? sql`(${fragment}) IS NOT TRUE` : fragment;
 }
 
 function buildColumnMatch(field: CatalogField, value: string, exact: boolean): SQL {

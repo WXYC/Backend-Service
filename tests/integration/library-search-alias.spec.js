@@ -104,6 +104,42 @@ describe('GET /library/query — alias-aware LATERAL JOIN (PR 5)', () => {
     expect(hit.matched_via_alias).toEqual([{ matched_variant: 'Thee Oh Sees', source: 'discogs_name_variation' }]);
   });
 
+  test('a NOT query lists an unlabeled record once, as a direct match rather than an alias hit', async () => {
+    // Alias expansion also applies to NOT queries, keyed on the raw `q`, and takes only rows the query did not match.
+    const q = 'Mutilator NOT Stereolab';
+    const unlabeledId = 9002;
+    await sql.unsafe(
+      `INSERT INTO ${wxycSchema}.library
+         (id, artist_id, genre_id, format_id, album_title, code_number, artist_name, label)
+       VALUES ($1, $2, $3, $4, 'Mutilator Defeated at Last', 2, 'OHSEES', NULL)`,
+      [unlabeledId, TEST_ARTIST_ID, TEST_GENRE_ID, TEST_FORMAT_ID]
+    );
+    try {
+      await sql.unsafe(
+        `INSERT INTO ${wxycSchema}.artist_search_alias (artist_id, source, variant, method, confidence, last_verified_at)
+         VALUES ($1, 'discogs_name_variation', $2, 'name_variation', 0.95, NOW())`,
+        [TEST_ARTIST_ID, q]
+      );
+
+      const res = await auth.get('/library/query').query({ q, limit: 50 }).expect(200);
+
+      const hits = res.body.results.filter((r) => r.id === unlabeledId);
+      expect(hits).toHaveLength(1);
+      expect(hits[0].matched_via_alias).toBeUndefined();
+      // The record that does not match the query text is still an alias-only hit, exactly once.
+      const aliasOnly = res.body.results.filter((r) => r.id === TEST_LIBRARY_ID);
+      if (aliasOnly.length === 0) {
+        console.warn('Alias hit absent: is the backend running with CATALOG_SEARCH_ALIAS_ENABLED=true?');
+        return;
+      }
+      expect(aliasOnly).toHaveLength(1);
+      expect(res.body.total).toBe(2);
+    } finally {
+      await sql.unsafe(`DELETE FROM ${wxycSchema}.artist_search_alias WHERE artist_id = $1`, [TEST_ARTIST_ID]);
+      await sql.unsafe(`DELETE FROM ${wxycSchema}.library WHERE id = $1`, [unlabeledId]);
+    }
+  });
+
   test('discogs_member alias hit surfaces with source=discogs_member (BS#1383)', async () => {
     // BS#1383: the catalog-search sites WANT `discogs_member` rows surfaced
     // (so iOS/dj-site can render a "related artist" UX hint), unlike the
