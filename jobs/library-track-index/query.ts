@@ -71,7 +71,10 @@ export interface TrackRow {
   fingerprint: string;
 }
 
-/** What is already stored for these records, without the tracks themselves. */
+/**
+ * What is already stored for these records, without the tracks themselves.
+ * `indexed_id` is null when a record has no `library_track_index` row.
+ */
 export const loadStoredRows = async (libraryIds: number[]) =>
   db
     .select({
@@ -80,20 +83,32 @@ export const loadStoredRows = async (libraryIds: number[]) =>
       source_batch: library_track_data.source_batch,
       discogs_release_id: library_track_data.discogs_release_id,
       fingerprint: library_track_data.fingerprint,
+      indexed_id: library_track_index.library_id,
     })
     .from(library_track_data)
+    .leftJoin(library_track_index, eq(library_track_index.library_id, library_track_data.library_id))
     .where(inArray(library_track_data.library_id, libraryIds));
 
 /**
- * Upsert `rows` into `library_track_data`, and the `retracked` ones (new, or with
- * changed tracks) into `library_track_index` too, in one transaction: a record has
- * a row in both tables or in neither.
+ * In one transaction: upsert the `retracked` records (new, changed tracks, or
+ * missing their index row) into both tables, and update the provenance of the
+ * `moved` ones in `library_track_data`. A record has a row in both tables or in
+ * neither, so `moved` is an UPDATE: a pair deleted since it was read stays deleted.
  */
-export const writeTrackRows = async (rows: TrackRow[], retracked: TrackRow[]): Promise<void> => {
+export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[]): Promise<void> => {
   await db.transaction(async (tx) => {
+    for (const { library_id, source, source_batch, discogs_release_id } of moved) {
+      await tx
+        .update(library_track_data)
+        .set({ source, source_batch, discogs_release_id, refreshed_at: sql`now()` })
+        .where(eq(library_track_data.library_id, library_id));
+    }
+    if (retracked.length === 0) {
+      return;
+    }
     await tx
       .insert(library_track_data)
-      .values(rows.map((row) => ({ ...row, refreshed_at: sql`now()` })))
+      .values(retracked.map((row) => ({ ...row, refreshed_at: sql`now()` })))
       .onConflictDoUpdate({
         target: library_track_data.library_id,
         set: {
@@ -105,9 +120,6 @@ export const writeTrackRows = async (rows: TrackRow[], retracked: TrackRow[]): P
           refreshed_at: sql`excluded.refreshed_at`,
         },
       });
-    if (retracked.length === 0) {
-      return;
-    }
     await tx
       .insert(library_track_index)
       .values(

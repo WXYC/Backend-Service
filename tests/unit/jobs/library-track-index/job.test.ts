@@ -5,9 +5,10 @@
  *
  * The real LML client runs against a stubbed `fetch`. `db` is backed by small
  * in-memory tables: `db.select` applies the query's own projection, filters,
- * order and limit, so sending the wrong column changes what LML gets, and
- * `db.insert` upserts only the columns the conflict clause names, so writing
- * under the wrong id or leaving a column out of the update shows in the rows.
+ * order and limit, so sending the wrong column changes what LML gets.
+ * `db.insert` upserts only the columns the conflict clause names, and
+ * `db.update` changes only a row that exists, so writing under the wrong id or
+ * leaving a column out of the update shows in the rows.
  */
 
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
@@ -81,6 +82,21 @@ const upsert = (target: unknown) => ({
   }),
 });
 
+const update = (target: unknown) => ({
+  set: (values: Stored) => ({
+    where: (condition: Condition) => {
+      const name = nameOf(target);
+      for (const [id, old] of stored[name]) {
+        if (matches(old as unknown as Row, condition)) {
+          stored[name].set(id, { ...old, ...values });
+          writes.push({ table: name, library_id: id });
+        }
+      }
+      return Promise.resolve();
+    },
+  }),
+});
+
 /** Restores both tables when the callback throws, as a real transaction would. */
 const transaction = async (run: (tx: unknown) => Promise<unknown>) => {
   const before = {
@@ -99,16 +115,25 @@ const transaction = async (run: (tx: unknown) => Promise<unknown>) => {
 
 const select = (fields: Record<string, string>) => {
   let rows = [...table];
+  // A column of `library_track_index` in a data row's projection comes from the left join.
   const project = (row: Stored) =>
-    Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, row[column(v)] ?? null]));
+    Object.fromEntries(
+      Object.entries(fields).map(([k, v]) => {
+        const source =
+          column_table(v) === 'library_track_index' ? stored.library_track_index.get(row.library_id as number) : row;
+        return [k, source?.[column(v)] ?? null];
+      })
+    );
   const chain = {
     from: (source: { library_id?: string }) => {
       if (source.library_id === 'library_track_data.library_id') {
         const data = [...stored.library_track_data.values()] as unknown as Row[];
-        return {
+        const joined = {
+          leftJoin: () => joined,
           where: (condition: Condition) =>
             Promise.resolve(data.filter((row) => matches(row, condition)).map((row) => project({ ...row }))),
         };
+        return joined;
       }
       return chain;
     },
@@ -185,6 +210,7 @@ beforeEach(() => {
   global.fetch = fetchMock;
   (db.select as jest.Mock).mockImplementation(select);
   (db.insert as jest.Mock).mockImplementation(upsert);
+  (db.update as jest.Mock).mockImplementation(update);
   (db.transaction as jest.Mock).mockImplementation(transaction);
   (db.execute as jest.Mock).mockImplementation(() => Promise.resolve([]));
   const capture = (chunk: string | Uint8Array) => {
@@ -473,6 +499,41 @@ describe('library-track-index write pass', () => {
 
     expect(writtenTables()).toEqual(BOTH);
     expect(data(7)).toMatchObject({ source_batch: 'md-user-1', discogs_release_id: 99 });
+  });
+
+  it.each<[string, Pin, string]>([
+    ['tracks', album(), 'la paradoja eras'],
+    ['an empty tracklist', album({ tracks: [] }), ''],
+  ])('writes both rows again for a data row of %s with no index row', async (_name, current, text) => {
+    pins = { 12: current };
+    await run();
+    stored.library_track_index.delete(7);
+
+    await run();
+
+    expect(writtenTables()).toEqual(BOTH);
+    expect(searchDoc(7)).toBe(text);
+    expect(line('finished')).toMatchObject({ written: 1, data_only: 0, unchanged: 0 });
+  });
+
+  it('leaves neither row when the pair is deleted before a data-only write, and rebuilds it next run', async () => {
+    pins = { 12: album() };
+    await run();
+    pins = { 12: album({ source: 'md-user-1' }) };
+    (db.transaction as jest.Mock).mockImplementationOnce((run_) => {
+      stored.library_track_data.delete(7);
+      stored.library_track_index.delete(7);
+      return transaction(run_ as (tx: unknown) => Promise<unknown>);
+    });
+
+    await run();
+
+    expect(stored.library_track_data.size + stored.library_track_index.size).toBe(0);
+
+    await run();
+
+    expect(writtenTables()).toEqual(BOTH);
+    expect(data(7)).toMatchObject({ source_batch: 'md-user-1' });
   });
 
   it('builds search_doc from the titles and credits', async () => {

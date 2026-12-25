@@ -743,8 +743,9 @@ describe('DELETE /library/:id (BS#2112)', () => {
    * its own FK points at `rotation.id`, not `library.id`, so it proves
    * `captureCatalogDeleteSnapshot`'s `via` shape actually resolves through
    * the parent hop rather than silently capturing nothing. `album_metadata`,
-   * `library_identity` + `library_identity_source`, and
-   * `uncovered_release_search_markers` are deliberately absent (derived
+   * `library_identity` + `library_identity_source`,
+   * `uncovered_release_search_markers`, `library_track_index` and
+   * `library_track_data` are deliberately absent (derived
    * data, re-obtained on restore rather than stored forever — see the
    * schema.ts docstring).
    */
@@ -869,11 +870,13 @@ describe('DELETE /library/:id (BS#2112)', () => {
     expect(children.album_review_submissions).toBeUndefined();
     expect(JSON.stringify(captured)).not.toContain('reviewer_raw');
     expect(JSON.stringify(captured)).not.toContain('BS2560-PII-PROBE-REVIEWER');
-    // The four derived children never appear in the captured JSON at all.
+    // The derived children never appear in the captured JSON at all.
     expect(children.album_metadata).toBeUndefined();
     expect(children.library_identity).toBeUndefined();
     expect(children.library_identity_source).toBeUndefined();
     expect(children.uncovered_release_search_markers).toBeUndefined();
+    expect(children.library_track_index).toBeUndefined();
+    expect(children.library_track_data).toBeUndefined();
   });
 
   /**

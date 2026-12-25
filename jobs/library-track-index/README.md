@@ -23,7 +23,7 @@ LML is asked by `library.legacy_release_id`. Both tables are keyed on `library.i
 ## Rows
 
 - A record has a row in `library_track_data` and in `library_track_index`, or in neither. Each page is written in one transaction.
-- A record is unchanged, and nothing is written, when the fingerprint of its tracks, `source`, `source_batch` and `discogs_release_id` all match. When only the last three differ, `library_track_index` is left alone.
+- A record is unchanged, and nothing is written, when the fingerprint of its tracks, `source`, `source_batch` and `discogs_release_id` all match. When only the last three differ, `library_track_data` is updated and `library_track_index` is left alone; a pair deleted since it was read is not recreated by that update. A data row with no index row is written again in both tables, unless LML returns nothing to replace its tracks with.
 - Titles are cut at 500 characters.
 - A pin whose release is in the discogs-cache with no tracks gets a row with an empty list.
 - No pin, a release outside the cache, or an empty tracklist never replaces a row that has tracks. The record is logged (`kept`) with the reason.

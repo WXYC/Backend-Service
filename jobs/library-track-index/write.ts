@@ -1,7 +1,7 @@
 /**
  * The write pass of jobs/library-track-index: turns each page of pins into rows
  * of `library_track_data` and `library_track_index`, keyed on `library.id`.
- * It only upserts.
+ * It deletes nothing.
  */
 
 import { createHash } from 'node:crypto';
@@ -44,10 +44,10 @@ const toRow = (libraryId: number, pin: PinnedTracklist): TrackRow => {
   };
 };
 
-/** Walk the whole id set and upsert what changed, one page per transaction. */
+/** Walk the whole id set and write what changed, one page per transaction. */
 export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: Log) => {
   const counts = {
-    /** Records written to both tables: new, or with changed tracks. */
+    /** Records written to both tables: new, with changed tracks, or missing their index row. */
     written: 0,
     /** Records whose source, batch or release changed and whose tracks did not. */
     data_only: 0,
@@ -65,7 +65,7 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       const stored = new Map(
         (await loadStoredRows(records.map((record) => record.id))).map((row) => [row.library_id, row])
       );
-      const rows: TrackRow[] = [];
+      const moved: TrackRow[] = [];
       const retracked: TrackRow[] = [];
       for (const [i, { id, legacy_release_id }] of records.entries()) {
         const { pin } = results[i];
@@ -76,24 +76,23 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
           log('warn', 'kept', 'kept the stored tracks', { library_id: id, legacy_release_id, reason });
           counts.kept += 1;
         } else if (row) {
-          if (old?.fingerprint !== row.fingerprint) {
+          if (old?.fingerprint !== row.fingerprint || old.indexed_id === null) {
             retracked.push(row);
-            rows.push(row);
           } else if (
             old.source !== row.source ||
             old.source_batch !== row.source_batch ||
             old.discogs_release_id !== row.discogs_release_id
           ) {
-            rows.push(row);
+            moved.push(row);
           } else {
             counts.unchanged += 1;
           }
         }
       }
-      if (rows.length > 0) {
-        await writeTrackRows(rows, retracked);
+      if (retracked.length + moved.length > 0) {
+        await writeTrackRows(retracked, moved);
         counts.written += retracked.length;
-        counts.data_only += rows.length - retracked.length;
+        counts.data_only += moved.length;
       }
       log('info', 'write_page', 'page written', { ...counts });
     }

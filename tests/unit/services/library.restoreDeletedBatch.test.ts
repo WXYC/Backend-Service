@@ -627,13 +627,15 @@ describe('restoreDeletedBatch (BS#2585 / F2b)', () => {
     });
   });
 
-  describe('the five dependents that are never synthesized', () => {
+  describe('the dependents that are never synthesized', () => {
     const EXCLUDED = [
       'album_metadata',
       'library_identity',
       'library_identity_source',
       'uncovered_release_search_markers',
       'album_review_submissions',
+      'library_track_index',
+      'library_track_data',
     ];
 
     // A corrupt or malicious envelope naming an excluded table must not get it
