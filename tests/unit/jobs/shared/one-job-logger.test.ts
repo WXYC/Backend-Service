@@ -54,6 +54,7 @@ const SINGLE_FILE_JOBS = [
   'flowsheet-etl',
   'flowsheet-linked-reenrichment',
   'library-discogs-unavailable-recheck',
+  'library-track-index',
 ];
 
 const filesCallingCreateJobLogger = (job: string): string[] =>

@@ -100,6 +100,8 @@ describe('lml-client policy', () => {
         'album-metadata-extended-fill': 5,
         // BS#3793: the release picker's pin write, an MD waiting on Save; class 3's 8 s covers LML's get_release check.
         'release-picker-set-pin': 3,
+        // BS#3752: the library-track-index job (tracker BS#3738).
+        'library-track-index': 5,
       };
       for (const [caller, expectedClass] of Object.entries(expected) as [LmlCaller, LmlCallerClass][]) {
         expect(resolveLmlPolicy(caller).class).toBe(expectedClass);

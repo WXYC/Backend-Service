@@ -290,6 +290,10 @@ export const ALL_LML_CALLERS = [
   // `RELEASE_PIN_WRITE_TIMEOUT_MS`, and a timeout is
   // `LmlReleasePinOutcomeUnknownError`, since LML may still commit the pin.
   'release-picker-set-pin',
+  // BS#3752: the catalog track search index job (tracker BS#3738). Class 5: an
+  // offline one-shot paging up to 1,000 legacy ids per `getPinnedTracklists`
+  // call, which sends no `X-Caller-Budget-Ms`.
+  'library-track-index',
 ] as const;
 
 export type LmlCaller = (typeof ALL_LML_CALLERS)[number];
@@ -334,6 +338,7 @@ const CALLER_CLASS: Record<LmlCaller, LmlCallerClass> = {
   'album-metadata-reask': 5,
   'album-metadata-extended-fill': 5,
   'release-picker-set-pin': 3,
+  'library-track-index': 5,
   'concerts-genre-enrichment': 5,
   'concerts-artist-lml-resolver': 5,
   'rotation-release-id-backfill': 5,
