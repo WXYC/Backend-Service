@@ -290,9 +290,9 @@ export const ALL_LML_CALLERS = [
   // `RELEASE_PIN_WRITE_TIMEOUT_MS`, and a timeout is
   // `LmlReleasePinOutcomeUnknownError`, since LML may still commit the pin.
   'release-picker-set-pin',
-  // BS#3752: the catalog track search index job (tracker BS#3738). Class 5: an
-  // offline one-shot paging up to 1,000 legacy ids per `getPinnedTracklists`
-  // call, which sends no `X-Caller-Budget-Ms`.
+  // BS#3752: the catalog track search index job (tracker BS#3738). Class 5: a
+  // nightly cron, with no one waiting on it, paging up to 1,000 legacy ids per
+  // `getPinnedTracklists` call, which sends no `X-Caller-Budget-Ms`.
   'library-track-index',
 ] as const;
 

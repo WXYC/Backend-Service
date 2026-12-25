@@ -216,8 +216,11 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
   const BASE_DELETE = BASE + 20_000;
   let sql;
   let ids;
+  let bystanders;
   let pins;
   let lines;
+  /** Pinned records nothing happens to, so one removal stays inside the count floor. */
+  const BYSTANDERS = 20;
 
   const pin = (title, artistCredits = []) => ({
     discogs_release_id: 55,
@@ -254,8 +257,10 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
   beforeEach(async () => {
     lines = [];
     ids = [];
+    bystanders = [];
     pins = new Map();
-    for (const [i, title] of ['la paradoja', 'Back, Baby', 'eras'].entries()) {
+    const titles = ['la paradoja', 'Back, Baby', 'eras', ...Array(BYSTANDERS).fill('Cybele')];
+    for (const [i, title] of titles.entries()) {
       const legacyReleaseId = BASE_DELETE + i + 1;
       const [row] = await sql`
         INSERT INTO ${sql(SCHEMA)}.library
@@ -263,7 +268,7 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
         VALUES (1, 11, 1, ${'b3754-track-index-' + legacyReleaseId}, 9999, ${legacyReleaseId})
         RETURNING id
       `;
-      ids.push(row.id);
+      (i < 3 ? ids : bystanders).push(row.id);
       pins.set(legacyReleaseId, pin(title));
     }
     await run();
@@ -271,14 +276,14 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
   });
 
   afterEach(async () => {
-    await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(ids)}`;
+    await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql([...ids, ...bystanders])}`;
   });
 
   it('deletes both rows of a record whose pin is gone, and leaves the others alone', async () => {
     const before = await stored();
     pins.delete(BASE_DELETE + 2);
 
-    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 });
+    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 + BYSTANDERS });
     expect(await stored()).toEqual({
       data: [before.data[0], before.data[2]],
       index: [before.index[0], before.index[2]],
@@ -299,17 +304,20 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
     pins.set(BASE_DELETE + 3, pin('retitled'));
 
     await expect(run({ pins: 2, pins_with_tracks: 2, pins_outside_cache: 0 })).rejects.toThrow(
-      /count floor held 1 delete.*2 pins.*previous 3/
+      /count floor held 1 delete.*2 pins.*counting pass.*previous 23/
     );
     expect(await storedIds()).toEqual(both(...ids));
     expect((await stored()).index[2].search_doc).toBe("'retitled':1");
   });
 
   it('holds the deletes when no row named a release before the run', async () => {
-    await sql`UPDATE ${sql(SCHEMA)}.library_track_data SET discogs_release_id = NULL WHERE library_id IN ${sql(ids)}`;
+    await sql`
+      UPDATE ${sql(SCHEMA)}.library_track_data SET discogs_release_id = NULL
+      WHERE library_id IN ${sql([...ids, ...bystanders])}
+    `;
     pins.clear();
 
-    expect(await run()).toMatchObject({ deleted: 0, held: 3 });
+    expect(await run()).toMatchObject({ deleted: 0, held: 3 + BYSTANDERS });
     expect(await storedIds()).toEqual(both(...ids));
   });
 
@@ -341,6 +349,40 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
 
     expect(await run(HEALTHY, deletedMidRun)).toMatchObject({ written: 1, record_gone: 1 });
     expect(await storedIds()).toEqual(both(ids[0], ids[2]));
+  });
+
+  it('waits for an uncommitted library delete, then skips the record', async () => {
+    pins.set(BASE_DELETE + 1, pin('retitled'));
+    pins.set(BASE_DELETE + 2, pin('retitled'));
+    let run_;
+    let settled = false;
+    // A second connection holds the delete open until the write pass is waiting on it.
+    await sql.begin(async (holder) => {
+      const [{ pid }] = await holder`SELECT pg_backend_pid() AS pid`;
+      await holder`DELETE FROM ${sql(SCHEMA)}.library WHERE id = ${ids[1]}`;
+      run_ = run().finally(() => (settled = true));
+      run_.catch(() => {});
+      let blocked = false;
+      while (!blocked && !settled) {
+        [{ blocked }] = await sql`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity WHERE ${pid}::int = ANY (pg_blocking_pids(pid))
+          ) AS blocked
+        `;
+      }
+      expect(blocked).toBe(true);
+    });
+
+    await expect(run_).resolves.toMatchObject({ written: 1, record_gone: 1 });
+    expect(await storedIds()).toEqual(both(ids[0], ids[2]));
+  });
+
+  it('holds the deletes when the write pass sees pins the counting pass did not lose', async () => {
+    const before = await stored();
+    pins.clear();
+
+    await expect(run()).rejects.toThrow(/count floor held 23 delete.*0 pins.*write pass.*previous 23/);
+    expect(await stored()).toEqual(before);
   });
 
   it('deletes nothing when a late page fails', async () => {

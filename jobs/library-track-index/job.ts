@@ -43,8 +43,6 @@ const emptyCounts = () => ({
   no_pin: 0,
   skipped_discogs_unavailable: 0,
   tracks: 0,
-  /** Records whose pin is gone but whose rows came from a pin. */
-  removed_pins: 0,
 });
 
 type Counts = ReturnType<typeof emptyCounts>;
@@ -69,16 +67,22 @@ const tally = (counts: Counts, results: PinnedTracklistsResult[]): void => {
 
 const lookup: PinnedLookup = (ids) => getPinnedTracklists(ids, { caller: JOB_NAME });
 
-/** The counting pass: read every pin, write nothing. */
-const runDryRun = async (): Promise<Counts> => {
+/**
+ * The counting pass: read every pin, write nothing. With `countRemoved`, also
+ * count the records whose pin is gone but whose rows came from a pin.
+ */
+const runDryRun = async (countRemoved: boolean): Promise<{ counts: Counts; removed_pins: number }> => {
   const counts = emptyCounts();
+  let removed_pins = 0;
   counts.skipped_discogs_unavailable = await countDiscogsUnavailable();
   for await (const { records, results } of pinnedPages(lookup, PINNED_TRACKLISTS_BATCH_CAP)) {
     tally(counts, results);
-    counts.removed_pins += removedPins(records, results, await storedRows(records)).length;
+    if (countRemoved) {
+      removed_pins += removedPins(records, results, await storedRows(records)).length;
+    }
     log('info', 'page', `page ${counts.pages} read`, { ids_sent: counts.ids_sent });
   }
-  return counts;
+  return { counts, removed_pins };
 };
 
 /** Entry point: check the gates, run, log the outcome, close the logger and the pool. */
@@ -96,12 +100,12 @@ export const main = async (args: readonly string[] = process.argv.slice(2)): Pro
         `unknown arguments, so nothing was written; pass none, or --dry-run alone (got ${JSON.stringify(args)})`
       );
     }
-    const counts = await runDryRun();
+    const { counts, removed_pins } = await runDryRun(dryRun);
     if (dryRun) {
       const floors = await checkFloors(counts);
-      const would_delete = floors.deletes_allowed ? counts.removed_pins : 0;
-      const held = counts.removed_pins - would_delete;
-      log('info', 'finished', 'DRY RUN done; nothing was written', { ...counts, ...floors, would_delete, held });
+      const would_delete = floors.deletes_allowed ? removed_pins : 0;
+      const report = { ...counts, removed_pins, ...floors, would_delete, held: removed_pins - would_delete };
+      log('info', 'finished', 'DRY RUN done; nothing was written', report);
       return;
     }
     log('info', 'counted', 'counting pass done; starting the write pass', { ...counts });

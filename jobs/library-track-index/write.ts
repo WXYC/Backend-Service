@@ -57,6 +57,8 @@ export interface PinCounts {
   pins_outside_cache: number;
 }
 
+const meetsCountFloor = (pinsInCache: number, previous: number) => pinsInCache * 100 >= previous * 95;
+
 /**
  * Pass floor: at least 99% of pins are in the discogs-cache with a track, or the
  * run writes and deletes nothing. Count floor: the pins in the cache are at least
@@ -67,7 +69,7 @@ export const checkFloors = async ({ pins, pins_with_tracks, pins_outside_cache }
   const pins_in_cache = pins - pins_outside_cache;
   const previous_pins_in_cache = await countRowsWithRelease();
   const pass_floor_holds = pins > 0 && pins_with_tracks * 100 >= pins * 99;
-  const count_floor_holds = pins_in_cache * 100 >= previous_pins_in_cache * 95;
+  const count_floor_holds = meetsCountFloor(pins_in_cache, previous_pins_in_cache);
   return {
     pass_floor_holds,
     count_floor_holds,
@@ -120,8 +122,13 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
     }
   };
   const removed: LibraryIdPair[] = [];
+  /** `pins - pins_outside_cache`, as this pass sees it. */
+  let pinsInCache = 0;
+  /** What the count floor refused, if it did: the pins in the cache, and which pass saw them. */
+  let short = floors.count_floor_holds ? null : { pins: floors.pins_in_cache, pass: 'counting' };
   try {
     for await (const { records, results } of pinnedPages(lookup, pageSize)) {
+      pinsInCache += results.filter(({ pin }) => pin?.in_cache).length;
       const stored = await storedRows(records);
       const unpinned = new Set(removedPins(records, results, stored));
       removed.push(...unpinned);
@@ -166,7 +173,11 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       log('info', 'write_page', 'page written', { ...counts });
     }
     // Deletes wait for the last page: a page that fails must leave every row in place.
-    const doomed = floors.deletes_allowed ? removed : [];
+    // The count floor again, on what this pass saw: pins can be lost after the counting pass.
+    if (!short && removed.length > 0 && !meetsCountFloor(pinsInCache, floors.previous_pins_in_cache)) {
+      short = { pins: pinsInCache, pass: 'write' };
+    }
+    const doomed = floors.deletes_allowed && !short ? removed : [];
     counts.held = removed.length - doomed.length;
     for (let i = 0; i < doomed.length; i += pageSize) {
       const batch = doomed.slice(i, i + pageSize);
@@ -194,10 +205,10 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
     throw err;
   }
   await analyze();
-  if (!floors.count_floor_holds) {
+  if (short) {
     log('warn', 'held', 'deletes held by the count floor', { ...counts });
     throw new Error(
-      `count floor held ${counts.held} delete(s): ${floors.pins_in_cache} pins in the discogs-cache, under 95% of the previous ${floors.previous_pins_in_cache}`
+      `count floor held ${counts.held} delete(s): ${short.pins} pins in the discogs-cache in the ${short.pass} pass, under 95% of the previous ${floors.previous_pins_in_cache}`
     );
   }
   return counts;

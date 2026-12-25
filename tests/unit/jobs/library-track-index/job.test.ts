@@ -213,8 +213,8 @@ const requestedIds = (init?: RequestInit) =>
   (JSON.parse(init?.body as string) as { legacy_release_ids: number[] }).legacy_release_ids;
 
 const answer = (_url: unknown, init?: RequestInit) => {
-  // No test needs ten pages: a cursor that does not advance fails here instead of spinning.
-  if (fetchMock.mock.calls.length > 10) {
+  // No test needs a hundred pages: a cursor that does not advance fails here instead of spinning.
+  if (fetchMock.mock.calls.length > 100) {
     return Promise.reject(new Error('the job is not advancing through the id set'));
   }
   const results = requestedIds(init).map((id) => ({ legacy_release_id: id, pin: pins[id] ?? null }));
@@ -793,6 +793,69 @@ describe('library-track-index floors', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('counts only pins in the cache towards the count floor', async () => {
+    await indexed(200);
+    unpin(0, 10);
+    repin(10, 1, album({ in_cache: false, tracks: [] }));
+
+    await run();
+
+    expect(deletes).toEqual([]);
+    expect(line('failed')?.message).toMatch(/count floor held 10 delete.*189 pins.*counting pass.*200/);
+  });
+
+  /** `damage` lands after the counting pass, as the write pass asks for its page. */
+  const betweenPasses = (damage: () => void) => {
+    fetchMock.mockImplementationOnce(answer).mockImplementationOnce((url, init) => {
+      damage();
+      return answer(url, init);
+    });
+  };
+
+  it.each<[string, () => void, number]>([
+    ['a handful of pins is removed', () => unpin(0, 3), 3],
+    ['the pins fall to exactly 95%', () => unpin(0, 10), 10],
+  ])('still deletes when %s between the passes', async (_name, damage, deleted) => {
+    await indexed(200);
+    betweenPasses(damage);
+
+    await run();
+
+    expect(line('finished')).toMatchObject({ deleted, held: 0 });
+    expect(process.exitCode).toBe(0);
+  });
+
+  it.each<[string, () => void, number]>([
+    ['pins are lost', () => unpin(0, 11), 11],
+    ['every other pin is lost', () => (pins = {}), 199],
+    ['releases leave the cache', () => (repin(0, 10, album({ in_cache: false, tracks: [] })), unpin(10, 1)), 1],
+  ])('keeps the writes, holds the deletes and fails when %s between the passes', async (_name, damage, held) => {
+    await indexed(200);
+    pins[5199] = album({ tracks: [track(1, 'Back, Baby')] });
+    betweenPasses(() => {
+      damage();
+      pins[5198] = album({ tracks: [track(1, 'eras')] });
+    });
+
+    await run();
+
+    expect(deletes).toEqual([]);
+    expect(writtenTables().length).toBeGreaterThan(0);
+    expect(line('held')).toMatchObject({ held, deleted: 0 });
+    expect(line('failed')?.message).toMatch(new RegExp(`count floor held ${held} delete.*write pass.*previous 200`));
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([[[]], [['--dry-run']]])('reads the stored rows of a page once, with arguments %j', async (args) => {
+    await indexed(2);
+    (db.select as jest.Mock).mockClear();
+
+    await run(args);
+
+    const reads = (db.select as jest.Mock).mock.calls.filter(([fields]) => 'fingerprint' in (fields as object));
+    expect(reads).toHaveLength(1);
+  });
+
   it('holds the deletes of a first run, which is not a failure', async () => {
     table = rows(2);
     pins = { 5000: album() };
@@ -849,9 +912,13 @@ describe('library-track-index floors', () => {
 });
 
 describe('library-track-index deletes', () => {
+  /** Pinned records nothing happens to, so one or two removals stay inside the count floor. */
+  const bystanders = Array.from({ length: 40 }, (_, i) => row(100 + i, 1000 + i));
+  const BYSTANDERS = bystanders.length;
+
   beforeEach(() => {
-    table = [row(7, 12), row(12, 40)];
-    pins = { 12: album(), 40: album() };
+    table = [row(7, 12), row(12, 40), ...bystanders];
+    pins = { 12: album(), 40: album(), ...Object.fromEntries(bystanders.map((r) => [r.legacy_release_id, album()])) };
   });
 
   it.each([
@@ -871,8 +938,9 @@ describe('library-track-index deletes', () => {
     ]);
     expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(db.execute).toHaveBeenCalledTimes(1);
-    expect(line('finished')).toMatchObject({ deleted: 1, held: 0, kept: 0, unchanged: 1 });
-    expect([...stored.library_track_data.keys()]).toEqual([12]);
+    expect(line('finished')).toMatchObject({ deleted: 1, held: 0, kept: 0, unchanged: 1 + BYSTANDERS });
+    expect(data(7)).toBeUndefined();
+    expect(data(12)).toBeDefined();
   });
 
   it.each(['album_metadata', 'compilation'])('never deletes a row whose source is %s', async (source) => {
@@ -904,7 +972,7 @@ describe('library-track-index deletes', () => {
 
     expect(deletes).toEqual([]);
     expect(line('kept')).toMatchObject({ library_id: 7, legacy_release_id: 12, reason: 'pin_added' });
-    expect(line('finished')).toMatchObject({ deleted: 0, kept: 1 });
+    expect(line('finished')).toMatchObject({ deleted: 0, held: 0, kept: 1 });
   });
 
   it('keeps the rows of a record flagged discogs_unavailable during the run', async () => {
@@ -915,7 +983,7 @@ describe('library-track-index deletes', () => {
     await pass();
 
     expect(deletes).toEqual([]);
-    expect(line('finished')).toMatchObject({ deleted: 0 });
+    expect(line('finished')).toMatchObject({ deleted: 0, held: 0 });
   });
 
   it('keeps a row whose source changes during the run', async () => {
@@ -926,17 +994,19 @@ describe('library-track-index deletes', () => {
     await pass();
 
     expect(deletes).toEqual([]);
-    expect(line('finished')).toMatchObject({ deleted: 0 });
+    expect(line('finished')).toMatchObject({ deleted: 0, held: 0 });
   });
 
   it('asks again for, and deletes, one batch at a time', async () => {
     await pass();
-    pins = {};
+    delete pins[12];
+    delete pins[40];
     fetchMock.mockClear();
 
     await pass(1);
 
-    expect(sentIds()).toEqual([[12], [40], [12], [40]]);
+    expect(sentIds()).toHaveLength(table.length + 2);
+    expect(sentIds().slice(-2)).toEqual([[12], [40]]);
     expect(line('finished')).toMatchObject({ deleted: 2 });
   });
 
@@ -948,9 +1018,10 @@ describe('library-track-index deletes', () => {
 
     await pass();
 
-    expect([...stored.library_track_data.keys()]).toEqual([12]);
-    expect([...stored.library_track_index.keys()]).toEqual([12]);
-    expect(line('finished')).toMatchObject({ written: 1, record_gone: 1 });
+    expect(data(7)).toBeUndefined();
+    expect(stored.library_track_index.has(7)).toBe(false);
+    expect(sizes()).toEqual([1 + BYSTANDERS, 1 + BYSTANDERS]);
+    expect(line('finished')).toMatchObject({ written: 1 + BYSTANDERS, record_gone: 1 });
   });
 
   it('writes nothing when every record of a page is gone', async () => {
@@ -962,7 +1033,7 @@ describe('library-track-index deletes', () => {
     await pass();
 
     expect(db.insert).not.toHaveBeenCalled();
-    expect(line('finished')).toMatchObject({ written: 0, record_gone: 2 });
+    expect(line('finished')).toMatchObject({ written: 0, record_gone: 2 + BYSTANDERS });
   });
 
   it('cuts an oversize search text, keeps the tracks and logs the record', async () => {
