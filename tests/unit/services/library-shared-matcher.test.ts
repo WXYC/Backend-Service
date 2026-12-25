@@ -328,6 +328,16 @@ describe('shared catalog matcher', () => {
       expect(await matching(q)).toEqual(await matching(equivalent));
     });
 
+    it.each([
+      ['a no-break space', '\u00a0'],
+      ['a tab', '\t'],
+    ])('keeps a negated value holding %s as one exclusion of the whole value', async (_label, space) => {
+      const data = await flat(`Pratt NOT Back${space}Baby`);
+
+      expect(wordCtes(data)).toBe(1);
+      expect(data).toContain(`${anyColumn(`%Back${space}Baby%`.replace(/\s+/g, ' '))} IS NOT TRUE`);
+    });
+
     it('treats a query left with only ignored words as an empty one', async () => {
       expect(await flat('NOT & OR -')).not.toContain('MATERIALIZED');
     });
