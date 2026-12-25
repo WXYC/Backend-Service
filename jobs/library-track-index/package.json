@@ -1,0 +1,28 @@
+{
+  "name": "@wxyc/library-track-index",
+  "job-type": "one-shot",
+  "version": "1.0.0",
+  "description": "WXYC one-shot dry run (BS#3752): reads each library record's pinned Discogs tracklist from LML and reports counts; writes nothing.",
+  "type": "module",
+  "main": "./dist/job.js",
+  "scripts": {
+    "start": "node dist/job.js",
+    "build": "tsup --minify",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist",
+    "docker:build": "docker build -t wxyc_library_track_index:ci -f ../../Dockerfile.library-track-index ../../",
+    "dev": "tsup --watch"
+  },
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "dependencies": {
+    "@wxyc/database": "^1.0.0",
+    "@wxyc/lml-client": "^1.0.0",
+    "@wxyc/observability": "^1.0.0"
+  },
+  "peerDependencies": {
+    "drizzle-orm": "^0.45.0"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}
