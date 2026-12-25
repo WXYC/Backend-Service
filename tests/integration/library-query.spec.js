@@ -691,3 +691,59 @@ describe('GET /library/query — active rotation card (BS#2476)', () => {
     expect(row).not.toHaveProperty('card_name');
   });
 });
+
+// A condition on a NULL `label` is NULL, not FALSE, so a negation written as `NOT (...)` dropped unlabeled records.
+describe('GET /library/query — NOT keeps records with no label', () => {
+  const ARTIST_IDS = [9101, 9102];
+  const UNLABELED_ID = 9101;
+  const MATCHING_ID = 9102;
+  let auth;
+  let sql;
+
+  const cleanup = async () => {
+    await sql`DELETE FROM wxyc_schema.library WHERE id = ANY(${[UNLABELED_ID, MATCHING_ID]})`;
+    await sql`DELETE FROM wxyc_schema.genre_artist_crossreference WHERE artist_id = ANY(${ARTIST_IDS})`;
+    await sql`DELETE FROM wxyc_schema.artists WHERE id = ANY(${ARTIST_IDS})`;
+  };
+
+  beforeAll(async () => {
+    auth = createAuthRequest(request, global.access_token);
+    sql = getTestDb();
+    await cleanup();
+    // Genre 11 and format 1 come from dev_env/seed_db.sql.
+    await sql`
+      INSERT INTO wxyc_schema.artists (id, artist_name, alphabetical_name, code_letters)
+      VALUES (9101, 'Juana Molina', 'Molina, Juana', 'MO'), (9102, 'Stereolab', 'Stereolab', 'ST')`;
+    await sql`
+      INSERT INTO wxyc_schema.genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+      VALUES (9101, 11, 902), (9102, 11, 903)`;
+    await sql`
+      INSERT INTO wxyc_schema.library (id, artist_id, genre_id, format_id, album_title, code_number, artist_name, label)
+      VALUES (${UNLABELED_ID}, 9101, 11, 1, 'Negcheck DOGA', 1, 'Juana Molina', NULL),
+             (${MATCHING_ID}, 9102, 11, 1, 'Negcheck Aluminum Tunes', 1, 'Stereolab', 'Duophonic')`;
+  });
+
+  afterAll(cleanup);
+
+  const ids = async (q) => {
+    const res = await auth.get('/library/query').query({ q, limit: 50 }).expect(200);
+    return { ids: res.body.results.map((r) => r.id).sort(), total: res.body.total };
+  };
+
+  test('control: the positive term finds both records', async () => {
+    expect(await ids('album:Negcheck')).toEqual({ ids: [UNLABELED_ID, MATCHING_ID], total: 2 });
+  });
+
+  test.each([
+    ['a bare word', 'NOT Duophonic'],
+    ['a quoted bare value', 'NOT "Duophonic"'],
+    ['label:', 'NOT label:Duophonic'],
+    ['a quoted label:', 'NOT label:"Duophonic"'],
+    ['artist:', 'NOT artist:Stereolab'],
+    ['a quoted artist:', 'NOT artist:"Stereolab"'],
+    ['album:', 'NOT album:Aluminum'],
+    ['a quoted album:', 'NOT album:"Negcheck Aluminum Tunes"'],
+  ])('NOT with %s keeps the unlabeled record and drops the matching one', async (_kind, negation) => {
+    expect(await ids(`album:Negcheck ${negation}`)).toEqual({ ids: [UNLABELED_ID], total: 1 });
+  });
+});
