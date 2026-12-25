@@ -21,6 +21,8 @@ import { runCatalogTrackSearchCascade, type TaggedLibraryViewEntry } from './lib
 import { buildCard, type RotationCardWire } from '../utils/rotation-card.js';
 import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/types.js';
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
+import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
+import { normalizeQueryWords, searchFlatFirst } from './library-shared-matcher.service.js';
 import WxycError from '../utils/error.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import {
@@ -243,9 +245,14 @@ const SECONDARY_SORT_UNQUALIFIED: Record<CatalogSort, SQL> = {
 export const MIN_CASCADE_QUERY_LENGTH = 4;
 export const MAX_CASCADE_CONDITIONS = 6;
 
-export function isPlainTextQuery(conditions: SearchCondition<CatalogField>[]): boolean {
-  if (conditions.length === 0 || conditions.length > MAX_CASCADE_CONDITIONS) return false;
+/** Only unqualified, unquoted, AND-ed words: no field term, quote, `NOT` or `OR`. */
+function isBareWordQuery(conditions: SearchCondition<CatalogField>[]): boolean {
+  if (conditions.length === 0) return false;
   return conditions.every((c) => c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND');
+}
+
+export function isPlainTextQuery(conditions: SearchCondition<CatalogField>[]): boolean {
+  return conditions.length <= MAX_CASCADE_CONDITIONS && isBareWordQuery(conditions);
 }
 
 export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<CatalogField>[]): boolean {
@@ -269,6 +276,13 @@ export async function searchLibrary(
   await validateEnumFilters(params.genres, params.formats);
 
   const conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
+  // BS#3741: the flat-first path. `null` (not covered, or no match) continues into the view query below.
+  if (getCatalogSharedMatcherConfig().enabled && isBareWordQuery(conditions)) {
+    const words = normalizeQueryWords(conditions.map((c) => c.value).join(' '));
+    if (words.length === 0) return searchLibrary({ ...params, q: '' });
+    const flat = await searchFlatFirst(words, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
+    if (flat) return { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
+  }
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation
   // mid-call doesn't give the SELECT projection and the WHERE predicate

@@ -395,6 +395,8 @@ Feature flags for the fallback cascade in `searchLibrary` (`apps/backend/service
 
 Strict-`true` gating: only the literal string `'true'` enables a layer. Any other value (including `1`, `TRUE`, missing) reads as `false`.
 
+`CATALOG_SHARED_MATCHER_ENABLED` (default `false`, strict-`true`, loaded by `apps/backend/config/catalogSharedMatcher.ts`) moves `GET /library/query` bare-word queries onto the shared catalog matcher's flat-first path (`apps/backend/services/library-shared-matcher.service.ts`, WXYC/Backend-Service#3741): every word must be found in artist, album, label or alternate artist name, and records rank by their weakest word (whole word, then word prefix, then substring for words of 3 or more letters and digits), in album order within a level. Today it covers only `sort=album&order=asc` with no `on_streaming`, `missing`, genre, format or rotation filter, and only unqualified, unquoted words without `NOT` or `OR`; every other request, and a covered one that matches nothing, runs the pre-existing query. While it answers a query it adds no `artist_search_alias` hits, even with `CATALOG_SEARCH_ALIAS_ENABLED` on (WXYC/Backend-Service#3746). Unset it to revert; with it off the SQL is unchanged.
+
 ### Alias-aware catalog search
 
 Widens the three trigram read paths (`/library/query`, Both-mode trigram, request-line `searchByArtist`) with a CTE over `artist_search_alias`, so a query for a Discogs name variation, alias, or group member finds the canonical artist. Loaded by `apps/backend/config/catalogSearchAlias.ts`; the shared CTE builder is `apps/backend/utils/alias-hits.ts`. Plan: `Backend-Service/plans/artist-search-alias.md` §PR 5.
