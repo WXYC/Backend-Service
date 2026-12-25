@@ -35,10 +35,11 @@ A record whose pin is gone loses its `override` rows, `library_track_data` first
 
 ## Floors
 
-Both are decided from the counting pass, so that a damaged cache cannot empty the index.
+Both are decided from the counting pass, so that a damaged cache cannot empty the index. The count floor is then checked once more against the write pass.
 
 - **Pass floor:** at least 99% of pins are in the discogs-cache with a track. Below it, or with no pins at all, nothing is written or deleted and the run exits 1.
 - **Count floor:** the pins in the discogs-cache are at least 95% of the `library_track_data` rows that name a release, counted before the write pass. Below it, the write pass runs, the deletes are held and the run then exits 1, naming both counts and the number held.
+- **Count floor, again:** before the first delete, the write pass's own count of pins in the discogs-cache must meet the same 95%, so pins lost after the counting pass hold the deletes too. It is checked only when there is something to delete.
 - **First run:** with no such row yet, deletes are held and the run succeeds.
 
 A count floor refusal repeats every night while the rows it protects stay, because they are what the next run compares against. If the pins were removed on purpose, someone has to remove those rows by hand.
