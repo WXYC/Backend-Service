@@ -8,7 +8,7 @@
  * and no id can repeat within or across pages.
  */
 
-import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { db, library, library_track_data, library_track_index } from '@wxyc/database';
 import type { PinnedTrack, PinnedTracklistsResult } from '@wxyc/lml-client';
 
@@ -89,26 +89,64 @@ export const loadStoredRows = async (libraryIds: number[]) =>
     .leftJoin(library_track_index, eq(library_track_index.library_id, library_track_data.library_id))
     .where(inArray(library_track_data.library_id, libraryIds));
 
+/** Rows naming a Discogs release: how many pins the last runs found in the discogs-cache. */
+export const countRowsWithRelease = async (): Promise<number> => {
+  const [row] = await db
+    .select({ total: sql<number>`count(*)::int` })
+    .from(library_track_data)
+    .where(isNotNull(library_track_data.discogs_release_id));
+  return row.total;
+};
+
+/**
+ * Bytes of text indexed per record. `to_tsvector` fails above 1 MB of output,
+ * and its output can be more than three times its input.
+ */
+export const SEARCH_TEXT_CAP_BYTES = 256 * 1024;
+
+/** The text a record's `search_doc` is built from, before the cap. */
+export const searchText = (tracks: TrackRow['tracks']): string =>
+  tracks.flatMap((track) => [track.title, ...track.artist_credits]).join(' ');
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Which of these records still exist, locked so that none can be deleted before the transaction ends. */
+const lockRecords = async (tx: Transaction, libraryIds: number[], filter?: ReturnType<typeof eq>) => {
+  const found = await tx
+    .select({ id: library.id })
+    .from(library)
+    .where(and(inArray(library.id, libraryIds), filter))
+    .for('key share');
+  return found.map((record) => record.id);
+};
+
 /**
  * In one transaction: upsert the `retracked` records (new, changed tracks, or
  * missing their index row) into both tables, and update the provenance of the
  * `moved` ones in `library_track_data`. A record has a row in both tables or in
  * neither, so `moved` is an UPDATE: a pair deleted since it was read stays deleted.
+ * A record deleted from `library` since it was read is skipped and counted in `record_gone`.
  */
-export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[]): Promise<void> => {
-  await db.transaction(async (tx) => {
+export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[]) =>
+  db.transaction(async (tx) => {
+    const ids = [...retracked, ...moved].map((row) => row.library_id);
+    const live = new Set(await lockRecords(tx, ids));
+    const present = retracked.filter((row) => live.has(row.library_id));
+    const counts = { written: present.length, data_only: 0, record_gone: ids.length - live.size };
     for (const { library_id, source, source_batch, discogs_release_id } of moved) {
-      await tx
+      const updated = await tx
         .update(library_track_data)
         .set({ source, source_batch, discogs_release_id, refreshed_at: sql`now()` })
-        .where(eq(library_track_data.library_id, library_id));
+        .where(eq(library_track_data.library_id, library_id))
+        .returning({ library_id: library_track_data.library_id });
+      counts.data_only += updated.length;
     }
-    if (retracked.length === 0) {
-      return;
+    if (present.length === 0) {
+      return counts;
     }
     await tx
       .insert(library_track_data)
-      .values(retracked.map((row) => ({ ...row, refreshed_at: sql`now()` })))
+      .values(present.map((row) => ({ ...row, refreshed_at: sql`now()` })))
       .onConflictDoUpdate({
         target: library_track_data.library_id,
         set: {
@@ -123,16 +161,37 @@ export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[]): 
     await tx
       .insert(library_track_index)
       .values(
-        retracked.map(({ library_id, tracks }) => {
-          const text = tracks.flatMap((track) => [track.title, ...track.artist_credits]).join(' ');
+        present.map(({ library_id, tracks }) => {
+          const text = Buffer.from(searchText(tracks)).subarray(0, SEARCH_TEXT_CAP_BYTES).toString();
           return { library_id, search_doc: sql`to_tsvector('simple', ${text})` };
         })
       )
       .onConflictDoUpdate({ target: library_track_index.library_id, set: { search_doc: sql`excluded.search_doc` } });
+    return counts;
   });
-};
 
-/** ANALYZE after a run that wrote, aborts included, per `docs/bulk-update-playbook.md`. */
+/**
+ * In one transaction, data rows first: delete the `override` rows of these records
+ * from both tables. A record now flagged `discogs_unavailable` is left alone, as
+ * are rows from any other source. Returns the number of records deleted.
+ */
+export const deleteTrackRows = async (libraryIds: number[]): Promise<number> =>
+  db.transaction(async (tx) => {
+    const ids = await lockRecords(tx, libraryIds, eq(library.discogs_unavailable, false));
+    const gone = await tx
+      .delete(library_track_data)
+      .where(and(inArray(library_track_data.library_id, ids), eq(library_track_data.source, 'override')))
+      .returning({ library_id: library_track_data.library_id });
+    await tx.delete(library_track_index).where(
+      inArray(
+        library_track_index.library_id,
+        gone.map((row) => row.library_id)
+      )
+    );
+    return gone.length;
+  });
+
+/** ANALYZE after a run that wrote or deleted, aborts included, per `docs/bulk-update-playbook.md`. */
 export const analyzeTrackTables = async (): Promise<void> => {
   await db.execute(sql`ANALYZE ${library_track_data}, ${library_track_index}`);
 };

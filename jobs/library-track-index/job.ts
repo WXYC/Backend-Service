@@ -3,11 +3,14 @@
  * record's pinned Discogs tracklist from LML, in pages of legacy ids, and fills
  * `library_track_data` and `library_track_index` under `library.id`.
  *
- * With no arguments it makes two passes over the whole catalog: a read-only
- * counting pass, then the write pass (`write.ts`). `--dry-run` is the counting
- * pass alone. Any other arguments are refused. Any failed page, a 503 included,
- * ends the run with exit 1, keeping the pages already written: a partial pass
- * must never read as "these records have no pin". Nothing is deleted.
+ * With no arguments, which is how the nightly cron runs it, it makes two passes
+ * over the whole catalog: a read-only counting pass, then the write pass
+ * (`write.ts`), which ends by deleting the rows of records whose pin is gone.
+ * `--dry-run` is the counting pass alone, plus what the floors would decide. Any
+ * other arguments are refused. Any failed page, a 503 included, ends the run
+ * with exit 1, keeping the pages already written and deleting nothing not
+ * already deleted: a partial pass must never read as "these records have no
+ * pin". A floor that refuses the run ends it with exit 1 too.
  *
  * Invocation:
  *   docker run --rm --env-file .env -e LIBRARY_TRACK_INDEX_REFRESH_ENABLED=true <image> [--dry-run]
@@ -20,7 +23,7 @@ import { closeDatabaseConnection } from '@wxyc/database';
 import { PINNED_TRACKLISTS_BATCH_CAP, getPinnedTracklists, type PinnedTracklistsResult } from '@wxyc/lml-client';
 import { createJobLogger, errorMessageWithCause as errorMessage } from '@wxyc/observability/job-logger';
 import { countDiscogsUnavailable, pinnedPages, type PinnedLookup } from './query.js';
-import { runWritePass } from './write.js';
+import { checkFloors, removedPins, runWritePass, storedRows } from './write.js';
 
 const JOB_NAME = 'library-track-index' as const;
 export const ENABLED_ENV = 'LIBRARY_TRACK_INDEX_REFRESH_ENABLED';
@@ -40,6 +43,8 @@ const emptyCounts = () => ({
   no_pin: 0,
   skipped_discogs_unavailable: 0,
   tracks: 0,
+  /** Records whose pin is gone but whose rows came from a pin. */
+  removed_pins: 0,
 });
 
 type Counts = ReturnType<typeof emptyCounts>;
@@ -68,8 +73,9 @@ const lookup: PinnedLookup = (ids) => getPinnedTracklists(ids, { caller: JOB_NAM
 const runDryRun = async (): Promise<Counts> => {
   const counts = emptyCounts();
   counts.skipped_discogs_unavailable = await countDiscogsUnavailable();
-  for await (const { results } of pinnedPages(lookup, PINNED_TRACKLISTS_BATCH_CAP)) {
+  for await (const { records, results } of pinnedPages(lookup, PINNED_TRACKLISTS_BATCH_CAP)) {
     tally(counts, results);
+    counts.removed_pins += removedPins(records, results, await storedRows(records)).length;
     log('info', 'page', `page ${counts.pages} read`, { ids_sent: counts.ids_sent });
   }
   return counts;
@@ -92,11 +98,14 @@ export const main = async (args: readonly string[] = process.argv.slice(2)): Pro
     }
     const counts = await runDryRun();
     if (dryRun) {
-      log('info', 'finished', 'DRY RUN done; nothing was written', { ...counts });
+      const floors = await checkFloors(counts);
+      const would_delete = floors.deletes_allowed ? counts.removed_pins : 0;
+      const held = counts.removed_pins - would_delete;
+      log('info', 'finished', 'DRY RUN done; nothing was written', { ...counts, ...floors, would_delete, held });
       return;
     }
     log('info', 'counted', 'counting pass done; starting the write pass', { ...counts });
-    const written = await runWritePass(lookup, PINNED_TRACKLISTS_BATCH_CAP, log);
+    const written = await runWritePass(lookup, PINNED_TRACKLISTS_BATCH_CAP, log, counts);
     log('info', 'finished', 'write run done', { ...counts, ...written });
   } catch (err) {
     captureError(err, 'main');
