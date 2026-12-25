@@ -3,17 +3,20 @@
  * `CATALOG_SHARED_MATCHER_ENABLED`. It works in three stages:
  *
  *   1. Match: each word is a `UNION ALL` of single-table terms on `library` (so each can use its own index),
- *      keeping the best (lowest) level per record. A record matches when every word does, and ranks by its
- *      weakest word, the highest of those levels.
+ *      keeping the best (lowest) level per record. A record matches an `OR` branch when it holds every word of it
+ *      and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
+ *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
+ *      membership only; a branch with no word puts every match on level 1.
  *   2. Order, page and count on `library`.
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
  * 3 names substring (those three plus label). Track levels 4 and 5 are WXYC/Backend-Service#3758.
  */
-import { sql, type SQL } from 'drizzle-orm';
+import { sql, type Column, type SQL } from 'drizzle-orm';
 import { db, library, library_artist_view, genre_artist_crossreference } from '@wxyc/database';
 import type { LibraryQueryParams } from './library-search.service.js';
+import type { CatalogField, SearchCondition } from './search-parser.service.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 
@@ -21,7 +24,7 @@ import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 const MIN_SUBSTRING_LENGTH = 3;
 
 /**
- * The words of a bare-word query that take part in matching. A word repeated in any case counts once, and a word
+ * The bare words of a query that take part in matching. A word repeated in any case counts once, and a word
  * with no letter or digit (`&`, `-`) is dropped because it could never match. An empty result means the query
  * behaves as an empty one.
  */
@@ -33,6 +36,62 @@ export function normalizeQueryWords(q: string): string[] {
     seen.add(key);
     return true;
   });
+}
+
+/** One `OR` branch of a query. */
+export type FlatBranch = {
+  /** Words a record must hold; they alone decide its level. */
+  words: string[];
+  /** Words a record must not hold at any level. */
+  excluded: string[];
+  /** Field and quoted terms, negated or not, as predicates on `library`. */
+  predicates: SQL[];
+};
+
+const FLAT_COLUMNS: Record<CatalogField, Column> = {
+  artist_name: library.artist_name,
+  album_title: library.album_title,
+  label: library.label,
+};
+
+function termPredicate({ field, value, exact, negated }: SearchCondition<CatalogField>): SQL {
+  const columns = field === 'all' ? Object.values(FLAT_COLUMNS) : [FLAT_COLUMNS[field]];
+  const match = sql`(${sql.join(
+    columns.map((column) => ilikeEscaped(column, value, exact ? 'exact' : 'contains')),
+    sql` OR `
+  )})`;
+  // `label` and `artist_name` are nullable: `NOT (NULL)` would drop those records, `IS NOT TRUE` keeps them.
+  return negated ? sql`${match} IS NOT TRUE` : match;
+}
+
+/**
+ * Parsed conditions as `OR` branches (`AND` binds tighter). Ignored and repeated words are dropped per branch and
+ * polarity (see {@link normalizeQueryWords}), and a branch with nothing left is removed rather than matching every
+ * record. An empty result means the query behaves as an empty one.
+ */
+export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatBranch[] {
+  const groups: SearchCondition<CatalogField>[][] = [[]];
+  for (const condition of conditions) {
+    if (condition.operator === 'OR') groups.push([]);
+    groups[groups.length - 1].push(condition);
+  }
+  const isWord = (c: SearchCondition<CatalogField>) => c.field === 'all' && !c.exact;
+  return groups
+    .map((group) => {
+      const words = (negated: boolean) =>
+        normalizeQueryWords(
+          group
+            .filter((c) => isWord(c) && c.negated === negated)
+            .map((c) => c.value)
+            .join(' ')
+        );
+      return {
+        words: words(false),
+        excluded: words(true),
+        predicates: group.filter((c) => !isWord(c)).map(termPredicate),
+      };
+    })
+    .filter((b) => b.words.length + b.excluded.length + b.predicates.length > 0);
 }
 
 /** Filters and other sorts stay on the view query until WXYC/Backend-Service#3743 rewrites them for this path. */
@@ -71,36 +130,62 @@ function wordMatches(word: string): SQL {
 }
 
 /** The `matched(id, level)` CTE chain. `MATERIALIZED`, or Postgres may inline it into the view join. */
-function matchedCte(words: string[]): SQL {
-  const names = words.map((_, i) => sql.raw(`w${i}`));
-  const wordCtes = words.map((word, i) => sql`${names[i]} AS MATERIALIZED (${wordMatches(word)})`);
-  const levels = sql.join(
-    names.map((name) => sql`${name}.level`),
-    sql`, `
-  );
-  const joins = sql.join(
-    names.slice(1).map((name) => sql` INNER JOIN ${name} USING (id)`),
-    sql``
-  );
-  return sql`WITH ${sql.join(wordCtes, sql`, `)}, matched AS MATERIALIZED (SELECT w0.id, GREATEST(${levels}) AS level FROM w0${joins})`;
+function matchedCte(branches: FlatBranch[]): SQL {
+  // One CTE per distinct word, shared by every branch and polarity that names it.
+  const wordCtes = new Map<string, { name: SQL; word: string }>();
+  const cteFor = (word: string): SQL => {
+    const key = word.toLowerCase();
+    const cte = wordCtes.get(key) ?? { name: sql.raw(`w${wordCtes.size}`), word };
+    wordCtes.set(key, cte);
+    return cte.name;
+  };
+
+  const selects = branches.map(({ words, excluded, predicates }) => {
+    const names = words.map(cteFor);
+    const conditions = [
+      ...predicates,
+      ...excluded.map(cteFor).map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`),
+    ];
+    const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
+    if (names.length === 0) return sql`SELECT ${library.id}, 1 AS level FROM ${library}${where}`;
+
+    const levels = sql.join(
+      names.map((name) => sql`${name}.level`),
+      sql`, `
+    );
+    const joins = sql.join(
+      names.slice(1).map((name) => sql` INNER JOIN ${name} USING (id)`),
+      sql``
+    );
+    const onLibrary =
+      conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${names[0]}.id${where}` : sql``;
+    return sql`SELECT ${names[0]}.id, GREATEST(${levels}) AS level FROM ${names[0]}${joins}${onLibrary}`;
+  });
+
+  const matched =
+    selects.length === 1
+      ? selects[0]
+      : sql`SELECT id, MIN(level) AS level FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
+  const ctes = [...wordCtes.values()].map(({ name, word }) => sql`${name} AS MATERIALIZED (${wordMatches(word)}), `);
+  return sql`WITH ${sql.join(ctes, sql``)}matched AS MATERIALIZED (${matched})`;
 }
 
 /**
- * Answer a bare-word catalog query from `library`, ordered by level and then album order. Returns `null` when this
- * path does not cover the request (see {@link coversParams}) or matches nothing, and the caller then runs the
- * view query with its alias and track fallbacks.
+ * Answer a catalog query from `library`, ordered by level and then album order. Returns `null` when this path does
+ * not cover the request (see {@link coversParams}). A `total` of 0 leaves it to the caller whether the view query,
+ * with its alias and track fallbacks, has anything to add.
  *
- * @param words Non-empty output of {@link normalizeQueryWords}.
+ * @param branches Non-empty output of {@link planBranches}.
  * @param view The caller's view-row projection and the joins it depends on.
  */
 export async function searchFlatFirst(
-  words: string[],
+  branches: FlatBranch[],
   params: LibraryQueryParams,
   view: { projection: SQL; joins: SQL }
 ): Promise<{ rows: unknown[]; total: number } | null> {
   if (!coversParams(params)) return null;
 
-  const cte = matchedCte(words);
+  const cte = matchedCte(branches);
   // The view inner-joins this membership, so it must bound the page and the count too.
   const from = sql`FROM matched INNER JOIN ${library} ON ${library.id} = matched.id
     WHERE EXISTS (SELECT 1 FROM ${genre_artist_crossreference}
@@ -128,5 +213,5 @@ export async function searchFlatFirst(
 
   const [rows, countRows] = await Promise.all([db.execute(dataQuery), db.execute(countQuery)]);
   const total = (countRows as unknown as { total: number }[])[0]?.total ?? 0;
-  return total > 0 ? { rows: rows as unknown as unknown[], total } : null;
+  return { rows: rows as unknown as unknown[], total };
 }
