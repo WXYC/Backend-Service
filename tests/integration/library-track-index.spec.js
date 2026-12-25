@@ -21,6 +21,7 @@ const { getTestDb } = require('../utils/db');
 const distDir = path.join(__dirname, '..', '..', 'jobs', 'library-track-index', 'dist');
 const { loadLegacyIdPage, countDiscogsUnavailable } = require(path.join(distDir, 'query.cjs'));
 const { runWritePass } = require(path.join(distDir, 'write.cjs'));
+const { writeTrackRows } = require(path.join(distDir, 'query.cjs'));
 
 const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 /** Above every seeded and minted legacy id, so the cursor isolates this spec's rows. */
@@ -174,5 +175,25 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
     expect(rows.data[0]).toMatchObject({ source_batch: 'md-user-1' });
     expect(rows.data[1]).toEqual(second.rows.data[1]);
     expect(rows.index).toEqual(second.rows.index);
+  });
+
+  it('writes both rows again for a data row with no index row', async () => {
+    await sql`DELETE FROM ${sql(SCHEMA)}.library_track_index WHERE library_id = ${tracked}`;
+
+    const counts = await runWritePass(lookup, 500, log);
+    const rows = await snapshot([tracked]);
+
+    expect(counts).toMatchObject({ written: 1 });
+    expect(rows.index).toEqual([expect.objectContaining({ search_doc: first.rows.index[0].search_doc })]);
+  });
+
+  it('inserts nothing when a provenance update finds the pair deleted', async () => {
+    const [row] = (await snapshot([tracked])).data;
+    await sql`DELETE FROM ${sql(SCHEMA)}.library_track_index WHERE library_id = ${tracked}`;
+    await sql`DELETE FROM ${sql(SCHEMA)}.library_track_data WHERE library_id = ${tracked}`;
+
+    await writeTrackRows([], [{ ...row, source_batch: 'md-user-2' }]);
+
+    expect(await snapshot([tracked])).toMatchObject({ data: [], index: [] });
   });
 });
