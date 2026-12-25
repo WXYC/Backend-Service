@@ -25,6 +25,7 @@ import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSha
 import { planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
 import WxycError from '../utils/error.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
+import { missingSql } from '../utils/library-missing.js';
 import {
   buildAliasHitsCte,
   buildAliasOnlyTier,
@@ -304,13 +305,13 @@ export async function searchLibrary(
   const hasExpandableAllField = conditions.some((c) => c.field === 'all' && !c.exact);
   const aliasConfig = getCatalogSearchAliasConfig();
   const aliasActive = aliasConfig.enabled && params.q.trim().length > 0 && hasExpandableAllField;
-  // BS#3741: the flat-first path. `null` (not covered) continues into the view query below, and so does an empty
-  // result that the alias or track fallback could still fill. Any other empty result is final.
+  // BS#3741: the flat-first path. An empty result that the alias or track fallback could still fill continues into
+  // the view query below. Any other empty result is final.
   if (getCatalogSharedMatcherConfig().enabled && conditions.length > 0) {
     const branches = planBranches(conditions);
     if (branches.length === 0) return searchLibrary({ ...params, q: '' });
     const flat = await searchFlatFirst(branches, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
-    if (flat && (flat.total > 0 || !(aliasActive || isPlainTextQuery(conditions)))) {
+    if (flat.total > 0 || !(aliasActive || isPlainTextQuery(conditions))) {
       return { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
     }
   }
@@ -840,20 +841,9 @@ function buildFilterClause(params: LibraryQueryParams): SQL | null {
   if (params.on_streaming !== undefined) {
     parts.push(sql`${library_artist_view.on_streaming} = ${params.on_streaming}`);
   }
-  if (params.missing === true) {
-    parts.push(sql`EXISTS (
-      SELECT 1 FROM ${library}
-      WHERE ${library.id} = ${library_artist_view.id}
-        AND ${library.date_lost} IS NOT NULL
-        AND (${library.date_found} IS NULL OR ${library.date_found} < ${library.date_lost})
-    )`);
-  } else if (params.missing === false) {
-    parts.push(sql`NOT EXISTS (
-      SELECT 1 FROM ${library}
-      WHERE ${library.id} = ${library_artist_view.id}
-        AND ${library.date_lost} IS NOT NULL
-        AND (${library.date_found} IS NULL OR ${library.date_found} < ${library.date_lost})
-    )`);
+  if (params.missing !== undefined) {
+    const marked = sql`SELECT 1 FROM ${library} WHERE ${library.id} = ${library_artist_view.id} AND ${missingSql()}`;
+    parts.push(params.missing ? sql`EXISTS (${marked})` : sql`NOT EXISTS (${marked})`);
   }
   if (params.genres !== undefined && params.genres.length > 0) {
     parts.push(inArray(library_artist_view.genre_name, params.genres));

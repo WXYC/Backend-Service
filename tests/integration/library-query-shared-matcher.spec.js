@@ -1,7 +1,7 @@
 /**
  * WXYC/Backend-Service#3741: what the shared catalog matcher's flat-first path returns, against Postgres — level
- * order, the weakest word, the short-word rule, the rotation collapse, and a total that agrees with the pages. The
- * SQL it emits is pinned in tests/unit/services/library-shared-matcher.test.ts.
+ * order, the weakest word, the short-word rule, the rotation collapse, filters and sorts, and a total that agrees
+ * with the pages. The SQL it emits is pinned in tests/unit/services/library-shared-matcher.test.ts.
  */
 const { getTestDb } = require('../utils/db');
 const { runTsxDriver } = require('../utils/run-tsx-driver');
@@ -10,6 +10,8 @@ const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 const ROCK = 11;
 const UNFILED_GENRE = 6; // no probe artist holds a membership here
 const CD = 1;
+const JAZZ = 7;
+const VINYL = 2;
 
 // [key, artist, album, label, alternate artist name]
 const PROBES = [
@@ -25,6 +27,26 @@ const PROBES = [
   // Filed under Cat Power, but the flat `library.artist_name` has drifted from the artist row.
   ['drift', 'Cat Power', 'You Are Free', 'Matador', null, 'Chan Marshall'],
 ];
+
+// What filters and sorts read. `added` is a day of January 2020, `lost`/`found` set `date_lost`/`date_found`, and
+// `bins` are `[rotation_bin, kill_date]` rows. `unfiled` is outside the genre membership and matches most filters.
+const TRAITS = {
+  doga: { added: 1, plays: 1, onStreaming: true, bins: [['S'], ['H']] },
+  son: { added: 2, lost: '2021-01-01' },
+  love: { added: 3 },
+  back: { added: 4, plays: 3, bins: [['M', '2999-01-01']] },
+  dots: { added: 5, onStreaming: true, format: VINYL, bins: [['S']] },
+  transient: { added: 6, plays: 2, lost: '2021-01-01', found: '2022-01-01' },
+  total: { added: 7, onStreaming: false, genre: JAZZ },
+  eureka: { added: 8, lost: '2022-01-01', found: '2021-01-01' },
+  moon: { added: 8, onStreaming: false, bins: [['M', '2000-01-01']] },
+  drift: { added: 10, plays: 2, onStreaming: true, bins: [['S']] },
+  unfiled: { added: 11, plays: 4, onStreaming: true, lost: '2021-01-01', bins: [['S']] },
+};
+
+// Bare-word queries for the filter and sort rows. The first matches total, doga and son on level 1, dots and
+// transient on level 2, and back on level 3.
+const BARE = 'stereo OR juana';
 
 // [rule, query, expected `level:probe` in result order]
 const CASES = [
@@ -99,7 +121,115 @@ const SYNTAX_CASES = [
     ['back', 'doga', 'dots', 'eureka', 'moon', 'total', 'son', 'transient', 'drift'],
     { onlyOn: ['doga', 'dots', 'moon', 'son'] },
   ],
+  ['on_streaming=true, bare', BARE, ['doga', 'dots'], {}, { on_streaming: true }],
+  ['on_streaming=true, field-only', 'album:o', ['doga', 'dots', 'drift'], {}, { on_streaming: true }],
+  [
+    'on_streaming=false, NOT label: and a record with no label',
+    'NOT label:city',
+    ['moon', 'total'],
+    {},
+    { on_streaming: false },
+  ],
+  ['missing=true, bare', BARE, ['son'], {}, { missing: true }],
+  ['missing=false, bare', BARE, ['doga', 'total', 'dots', 'transient', 'back'], {}, { missing: false }],
+  ['missing=true, field-only', 'album:o', ['son'], {}, { missing: true }],
+  ['missing=true, NOT-only', 'NOT artist:Stereolab', ['eureka', 'son'], {}, { missing: true }],
+  [
+    'missing=false, NOT a word and a record with no label',
+    'NOT sonamos',
+    ['back', 'dots', 'moon', 'total', 'love', 'transient', 'drift'],
+    {},
+    { missing: false },
+  ],
+  ['genres, bare', BARE, ['total'], {}, { genres: ['Jazz'] }],
+  ['two genres, bare', BARE, ['doga', 'total', 'son', 'dots', 'transient', 'back'], {}, { genres: ['Jazz', 'Rock'] }],
+  ['genres, field-only', 'album:o', ['total'], {}, { genres: ['Jazz'] }],
+  ['genres, NOT-only', 'NOT label:city', ['total'], {}, { genres: ['Jazz'] }],
+  ['genres leave out a record outside the membership', 'label:domino', [], {}, { genres: ['Hiphop'] }],
+  ['formats, bare', BARE, ['dots'], {}, { formats: ['vinyl'] }],
+  ['formats, field-only', 'album:o', ['dots'], {}, { formats: ['vinyl'] }],
+  ['formats, NOT-only', 'NOT artist:"Stereo Total"', ['dots'], {}, { formats: ['vinyl'] }],
+  ['rotation_bins, bare', BARE, ['doga', 'dots'], {}, { rotation_bins: ['S'] }],
+  ['rotation_bins, two bins, bare', BARE, ['doga', 'back'], {}, { rotation_bins: ['H', 'M'] }],
+  ['rotation_bins, field-only', 'album:o', ['doga', 'dots', 'drift'], {}, { rotation_bins: ['S'] }],
+  ['rotation_bins skip a killed row, NOT-only', 'NOT label:sonamos', ['back'], {}, { rotation_bins: ['M'] }],
+  [
+    'filters combine, under a sort',
+    'album:o',
+    ['drift', 'dots', 'doga'],
+    {},
+    { on_streaming: true, rotation_bins: ['S'], sort: 'date', order: 'desc' },
+  ],
+  [
+    'sort=artist order=asc keeps levels, bare',
+    BARE,
+    ['doga', 'son', 'total', 'dots', 'transient', 'back'],
+    {},
+    { sort: 'artist', order: 'asc' },
+  ],
+  [
+    'sort=artist order=desc keeps levels, bare',
+    BARE,
+    ['total', 'doga', 'son', 'dots', 'transient', 'back'],
+    {},
+    { sort: 'artist', order: 'desc' },
+  ],
+  [
+    'sort=album order=asc keeps levels, bare',
+    BARE,
+    ['doga', 'total', 'son', 'dots', 'transient', 'back'],
+    {},
+    { sort: 'album', order: 'asc' },
+  ],
+  [
+    'sort=album order=desc keeps levels, bare',
+    BARE,
+    ['son', 'total', 'doga', 'transient', 'dots', 'back'],
+    {},
+    { sort: 'album', order: 'desc' },
+  ],
+  [
+    'sort=plays order=asc keeps levels, bare',
+    BARE,
+    ['son', 'total', 'doga', 'dots', 'transient', 'back'],
+    {},
+    { sort: 'plays', order: 'asc' },
+  ],
+  [
+    'sort=plays order=desc keeps levels, bare',
+    BARE,
+    ['doga', 'son', 'total', 'transient', 'dots', 'back'],
+    {},
+    { sort: 'plays', order: 'desc' },
+  ],
+  [
+    'sort=date order=asc keeps levels, bare',
+    BARE,
+    ['doga', 'son', 'total', 'dots', 'transient', 'back'],
+    {},
+    { sort: 'date', order: 'asc' },
+  ],
+  [
+    'sort=date order=desc keeps levels, bare',
+    BARE,
+    ['total', 'son', 'doga', 'transient', 'dots', 'back'],
+    {},
+    { sort: 'date', order: 'desc' },
+  ],
+  [
+    'the artist sort reads the flat artist name, NOT-only',
+    'NOT artist:"Stereo Total"',
+    ['dots', 'transient', 'doga', 'son', 'eureka', 'back', 'love', 'drift', 'moon'],
+    {},
+    { sort: 'artist', order: 'desc' },
+  ],
 ];
+
+// Queries with no bare word put every record on one level, so each sort must give the flag-off order exactly.
+const ONE_LEVEL_QUERIES = ['album:o', 'NOT artist:Stereolab', 'NOT sonamos', 'NOT label:city'];
+const PARITY_CASES = ONE_LEVEL_QUERIES.flatMap((q) =>
+  ['artist', 'album', 'plays', 'date'].flatMap((sort) => ['asc', 'desc'].map((order) => [q, sort, order]))
+);
 
 describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
   const sql = getTestDb();
@@ -108,6 +238,15 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
   let answers;
   let syntaxOn;
   let syntaxOff;
+  let parityOn;
+  let parityOff;
+
+  const search = (batch, flag) =>
+    runTsxDriver('tests/utils/run-shared-matcher-search.ts', [JSON.stringify(batch)], {
+      marker: 'SEARCH_RESULT',
+      timeoutMs: 120000,
+      env: { CATALOG_SHARED_MATCHER_ENABLED: flag },
+    });
 
   const insertRecord = async (artist, genre, album, label, alternate, codeNumber, flatArtist = artist) => {
     const [row] = await sql.unsafe(
@@ -143,37 +282,73 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
     }
     // A record the view's membership join drops; the match and the count must drop it too.
     ids.unfiled = await insertRecord('Juana Molina', UNFILED_GENRE, 'Segundo', 'Domino', null, 90);
-    // Two active rotation rows, so the view join returns this record twice.
-    for (const bin of ['S', 'H']) {
-      await sql.unsafe(`INSERT INTO "${SCHEMA}".rotation (album_id, rotation_bin) VALUES ($1, $2)`, [ids.doga, bin]);
+    await sql.unsafe(
+      `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+       VALUES ($1, $2, 1)`,
+      [artistIds['Stereo Total'], JAZZ]
+    );
+    for (const [key, trait] of Object.entries(TRAITS)) {
+      const { added, plays = 0, onStreaming = null, lost = null, found = null, bins = [] } = trait;
+      await sql.unsafe(
+        `UPDATE "${SCHEMA}".library SET add_date = $2, on_streaming = $3, date_lost = $4, date_found = $5,
+           genre_id = COALESCE($6, genre_id), format_id = COALESCE($7, format_id) WHERE id = $1`,
+        [
+          ids[key],
+          `2020-01-${String(added).padStart(2, '0')}`,
+          onStreaming,
+          lost,
+          found,
+          trait.genre ?? null,
+          trait.format ?? null,
+        ]
+      );
+      // doga's two active rows make the view join return that record twice.
+      for (const [bin, killDate = null] of bins) {
+        await sql.unsafe(`INSERT INTO "${SCHEMA}".rotation (album_id, rotation_bin, kill_date) VALUES ($1, $2, $3)`, [
+          ids[key],
+          bin,
+          killDate,
+        ]);
+      }
+      for (let play = 0; play < plays; play++) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".flowsheet (album_id, entry_type, play_order, artist_name, album_title, track_title)
+           VALUES ($1, 'track', $2, 'Juana Molina', 'probe', 'probe')`,
+          [ids[key], 9300 + play]
+        );
+      }
     }
+    await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
     const queries = [
       ...CASES.map(([, q]) => ({ q })),
       { q: 'stereo', limit: 2 },
       { q: 'stereo', limit: 2, page: 1 },
       { q: 'stereo', limit: 2, page: 500 },
+      { q: BARE, sort: 'plays', order: 'desc' },
+      { q: BARE, sort: 'plays', order: 'desc', limit: 4 },
+      { q: BARE, sort: 'plays', order: 'desc', limit: 4, page: 1 },
+      { q: 'juana', rotation_bins: ['S'] },
     ];
-    const search = (batch, flag) =>
-      runTsxDriver('tests/utils/run-shared-matcher-search.ts', [JSON.stringify(batch)], {
-        marker: 'SEARCH_RESULT',
-        timeoutMs: 60000,
-        env: { CATALOG_SHARED_MATCHER_ENABLED: flag },
-      });
     // The limit is above the table's size, so a NOT-only query returns every probe it keeps.
-    const syntax = SYNTAX_CASES.map(([, q]) => ({ q, limit: 100000 }));
+    const syntax = SYNTAX_CASES.map(([, q, , , params]) => ({ q, limit: 100000, ...params }));
+    const parity = PARITY_CASES.map(([q, sort, order]) => ({ q, sort, order, limit: 100000 }));
     answers = search(queries, 'true');
     syntaxOn = search(syntax, 'true');
     syntaxOff = search(syntax, 'false');
-  }, 200000);
+    parityOn = search(parity, 'true');
+    parityOff = search(parity, 'false');
+  }, 500000);
 
   afterAll(async () => {
     const albumIds = Object.values(ids);
     const artists = Object.values(artistIds);
+    await sql`DELETE FROM ${sql(SCHEMA)}.flowsheet WHERE album_id IN ${sql(albumIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.rotation WHERE album_id IN ${sql(albumIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(albumIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.genre_artist_crossreference WHERE artist_id IN ${sql(artists)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.artists WHERE id IN ${sql(artists)}`;
+    await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
   });
 
   test.each(CASES.map(([rule, q, expected], index) => [rule, q, expected, index]))(
@@ -197,6 +372,56 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       }).toEqual({ onlyOn: [], onlyOff: [], ...differs });
     }
   );
+
+  test.each(PARITY_CASES.map(([q, sort, order], index) => [q, sort, order, index]))(
+    '%j sort=%s order=%s gives the flag-off order',
+    (_q, sort, _order, index) => {
+      // The artist sort reads the flat name, so the drifted record moves; its place is pinned in the table above.
+      const ordered = (answer) => probeKeys(answer).filter((key) => sort !== 'artist' || key !== 'drift');
+
+      expect(ordered(parityOn[index])).toEqual(ordered(parityOff[index]));
+      expect(ordered(parityOn[index]).length).toBeGreaterThan(1);
+      expect(parityOn[index].total).toBe(parityOff[index].total);
+    }
+  );
+
+  test('pages under a sort are consecutive slices with one total', () => {
+    const [all, first, second] = answers.slice(CASES.length + 3);
+
+    expect([...first.rows, ...second.rows]).toEqual(all.rows.slice(0, 8));
+    expect([first.total, second.total]).toEqual([all.total, all.total]);
+  });
+
+  test('a record filtered by a rotation bin shows that bin, not a heavier one', () => {
+    const answer = answers[CASES.length + 6];
+
+    expect(answer.rows.filter((row) => row.id === ids.doga)).toEqual([{ id: ids.doga, rotation_bin: 'S' }]);
+  });
+
+  describe('a record whose flat artist name is not filled in', () => {
+    let on;
+    let off;
+
+    beforeAll(async () => {
+      ids.unnamed = await insertRecord('Jessica Pratt', ROCK, 'Quiet Signs', 'Mexican Summer', null, 91, null);
+      const queries = ['asc', 'desc'].map((order) => ({
+        q: 'NOT artist:Stereolab',
+        sort: 'artist',
+        order,
+        limit: 100000,
+      }));
+      on = search(queries, 'true');
+      off = search(queries, 'false');
+    }, 200000);
+
+    test.each(['asc', 'desc'])('sorts by the artist name, order=%s, as with the flag off', (order) => {
+      const index = order === 'asc' ? 0 : 1;
+      const ordered = (answer) => probeKeys(answer).filter((key) => key !== 'drift');
+
+      expect(ordered(on[index])).toContain('unnamed');
+      expect(ordered(on[index])).toEqual(ordered(off[index]));
+    });
+  });
 
   test('a record on two rotation bins appears once, showing the heavier bin', () => {
     const rows = answers[CASES.findIndex(([, q]) => q === 'juana')].rows.filter((row) => row.id === ids.doga);

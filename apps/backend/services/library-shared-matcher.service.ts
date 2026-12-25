@@ -7,18 +7,30 @@
  *      and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1.
- *   2. Order, page and count on `library`.
+ *   2. Filter, order, page and count on `library`. A sort reorders records within a level, never across levels.
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
  * 3 names substring (those three plus label). Track levels 4 and 5 are WXYC/Backend-Service#3758.
  */
 import { sql, type Column, type SQL } from 'drizzle-orm';
-import { db, library, library_artist_view, genre_artist_crossreference } from '@wxyc/database';
-import type { LibraryQueryParams } from './library-search.service.js';
+import {
+  db,
+  library,
+  library_artist_view,
+  genre_artist_crossreference,
+  artists,
+  genres,
+  format,
+  rotation,
+  rotationActiveSql,
+  album_plays,
+} from '@wxyc/database';
+import type { CatalogSort, LibraryQueryParams } from './library-search.service.js';
 import type { CatalogField, SearchCondition } from './search-parser.service.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
+import { missingSql } from '../utils/library-missing.js';
 
 /** Words with fewer letters and digits than this never match inside a word (level 3). */
 const MIN_SUBSTRING_LENGTH = 3;
@@ -96,17 +108,48 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
     .filter((b) => b.words.length + b.excluded.length + b.predicates.length > 0);
 }
 
-/** Filters and other sorts stay on the view query until WXYC/Backend-Service#3743 rewrites them for this path. */
-function coversParams(params: LibraryQueryParams): boolean {
-  return (
-    params.sort === 'album' &&
-    params.order === 'asc' &&
-    params.on_streaming === undefined &&
-    params.missing === undefined &&
-    !params.genres?.length &&
-    !params.formats?.length &&
-    !params.rotation_bins?.length
+// A row whose flat name is not denormalized yet sorts by the artist's name, as the view query does.
+const ARTIST_KEY = sql`COALESCE(${library.artist_name}, (SELECT ${artists.artist_name} FROM ${artists} WHERE ${artists.id} = ${library.artist_id}))`;
+const ALBUM_KEY = sql`${library.album_title}`;
+
+/** Each sort's primary and secondary key on `library`. `plays` needs the `album_plays` join. */
+const SORT_KEYS: Record<CatalogSort, [primary: SQL, secondary: SQL]> = {
+  artist: [ARTIST_KEY, ALBUM_KEY],
+  album: [ALBUM_KEY, ARTIST_KEY],
+  plays: [sql`COALESCE(${album_plays.plays}, 0)`, ARTIST_KEY],
+  date: [sql`${library.add_date}`, ARTIST_KEY],
+};
+
+const valueList = (values: string[]): SQL =>
+  sql.join(
+    values.map((value) => sql`${value}`),
+    sql`, `
   );
+
+/** The request's filters as predicates on `library`. Each must keep the records the view query's filter keeps. */
+function filterPredicates(params: LibraryQueryParams): SQL[] {
+  const parts: SQL[] = [];
+  if (params.on_streaming !== undefined) {
+    parts.push(sql`${library.on_streaming} = ${params.on_streaming}`);
+  }
+  if (params.missing !== undefined) {
+    parts.push(params.missing ? missingSql() : sql`NOT (${missingSql()})`);
+  }
+  if (params.genres?.length) {
+    parts.push(
+      sql`${library.genre_id} IN (SELECT ${genres.id} FROM ${genres} WHERE ${genres.genre_name} IN (${valueList(params.genres)}))`
+    );
+  }
+  if (params.formats?.length) {
+    parts.push(
+      sql`${library.format_id} IN (SELECT ${format.id} FROM ${format} WHERE ${format.format_name} IN (${valueList(params.formats)}))`
+    );
+  }
+  if (params.rotation_bins?.length) {
+    parts.push(sql`EXISTS (SELECT 1 FROM ${rotation} WHERE ${rotation.album_id} = ${library.id}
+      AND ${rotation.rotation_bin} IN (${valueList(params.rotation_bins)}) AND ${rotationActiveSql()})`);
+  }
+  return parts;
 }
 
 /** One word's `(id, level)` rows: the best level at which each `library` record holds it. */
@@ -173,9 +216,9 @@ function matchedCte(branches: FlatBranch[]): SQL {
 }
 
 /**
- * Answer a catalog query from `library`, ordered by level and then album order. Returns `null` when this path does
- * not cover the request (see {@link coversParams}). A `total` of 0 leaves it to the caller whether the view query,
- * with its alias and track fallbacks, has anything to add.
+ * Answer a catalog query from `library`: filtered, then ordered by level and the requested sort within a level. A
+ * `total` of 0 leaves it to the caller whether the view query, with its alias and track fallbacks, has anything to
+ * add.
  *
  * @param branches Non-empty output of {@link planBranches}.
  * @param view The caller's view-row projection and the joins it depends on.
@@ -184,34 +227,47 @@ export async function searchFlatFirst(
   branches: FlatBranch[],
   params: LibraryQueryParams,
   view: { projection: SQL; joins: SQL }
-): Promise<{ rows: unknown[]; total: number } | null> {
-  if (!coversParams(params)) return null;
-
+): Promise<{ rows: unknown[]; total: number }> {
   const cte = matchedCte(branches);
-  // The view inner-joins this membership, so it must bound the page and the count too.
-  const from = sql`FROM matched INNER JOIN ${library} ON ${library.id} = matched.id
-    WHERE EXISTS (SELECT 1 FROM ${genre_artist_crossreference}
+  // The view inner-joins this membership, so it must bound the page and the count too, as the filters do.
+  const predicates = [
+    sql`EXISTS (SELECT 1 FROM ${genre_artist_crossreference}
       WHERE ${genre_artist_crossreference.artist_id} = ${library.artist_id}
-        AND ${genre_artist_crossreference.genre_id} = ${library.genre_id})`;
+        AND ${genre_artist_crossreference.genre_id} = ${library.genre_id})`,
+    ...filterPredicates(params),
+  ];
+  const from = (sortJoin: SQL) => sql`FROM matched INNER JOIN ${library} ON ${library.id} = matched.id ${sortJoin}
+    WHERE ${sql.join(predicates, sql` AND `)}`;
+
+  const [primary, secondary] = SORT_KEYS[params.sort];
+  const playsJoin =
+    params.sort === 'plays' ? sql`LEFT JOIN ${album_plays} ON ${album_plays.album_id} = ${library.id}` : sql``;
+  // `desc` inverts the primary key only. The page and the rows projected from it order the same way.
+  const order = sql`page_level ASC, page_primary ${sql.raw(params.order === 'asc' ? 'ASC' : 'DESC')}, page_secondary ASC`;
+  // A record on several active bins must show one the caller filtered by.
+  const shownBins = params.rotation_bins?.length
+    ? sql`WHERE ${library_artist_view.rotation_bin} IN (${valueList(params.rotation_bins)})`
+    : sql``;
 
   const dataQuery = sql`
     ${cte}, page AS (
       SELECT ${library.id} AS page_id, matched.level AS page_level,
-             ${library.album_title} AS page_album, ${library.artist_name} AS page_artist
-      ${from}
-      ORDER BY matched.level ASC, ${library.album_title} ASC, ${library.artist_name} ASC, ${library.id} ASC
+             ${primary} AS page_primary, ${secondary} AS page_secondary
+      ${from(playsJoin)}
+      ORDER BY ${order}, page_id ASC
       LIMIT ${params.limit} OFFSET ${params.page * params.limit}
     )
     SELECT * FROM (
       SELECT DISTINCT ON (id) * FROM (
         SELECT page.*, ${view.projection}
         FROM page INNER JOIN ${library_artist_view} ON ${library_artist_view.id} = page.page_id ${view.joins}
+        ${shownBins}
       ) AS raw
       ORDER BY id ASC, ${ROTATION_BIN_DEDUP_ORDINAL} ASC
     ) AS deduped
-    ORDER BY page_level ASC, page_album ASC, page_artist ASC, id ASC
+    ORDER BY ${order}, id ASC
   `;
-  const countQuery = sql`${cte} SELECT COUNT(*)::int AS total ${from}`;
+  const countQuery = sql`${cte} SELECT COUNT(*)::int AS total ${from(sql``)}`;
 
   const [rows, countRows] = await Promise.all([db.execute(dataQuery), db.execute(countQuery)]);
   const total = (countRows as unknown as { total: number }[])[0]?.total ?? 0;

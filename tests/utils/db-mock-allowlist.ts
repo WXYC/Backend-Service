@@ -30,9 +30,9 @@
  *
  *   - 66 tables + views in the schema, 48 doubles present
  *   - 18 tables/views with **no double at all** (`missingDoubles`)
- *   - 144 missing columns across 22 doubles (`missingColumns`)
+ *   - 143 missing columns across 22 doubles (`missingColumns`)
  *
- * Worst offenders: `library_artist_view` 25, `digital_asset` 18, `library` 16,
+ * Worst offenders: `library_artist_view` 24, `digital_asset` 18, `library` 16,
  * `library_identity` 13, `artists` 9.
  *
  * Six doubles are still declared bare `{}` and appear here with their full
@@ -124,7 +124,6 @@ export const DB_MOCK_ALLOWLIST: DbMockAllowlist = {
       'alphabetical_name',
       'format_name',
       'genre_name',
-      'rotation_bin',
       'add_date',
       'label_id',
       'album_artist',
