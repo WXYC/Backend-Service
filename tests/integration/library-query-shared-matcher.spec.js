@@ -21,6 +21,9 @@ const PROBES = [
   ['transient', 'Stereolab', 'Transient Random-Noise Bursts', 'Elektra', null],
   ['total', 'Stereo Total', 'Musique Automatique', 'Bobsled', null],
   ['eureka', "Jim O'Rourke", 'Eureka', 'Drag City', null],
+  ['moon', 'Cat Power', 'Moon Pix', null, null],
+  // Filed under Cat Power, but the flat `library.artist_name` has drifted from the artist row.
+  ['drift', 'Cat Power', 'You Are Free', 'Matador', null, 'Chan Marshall'],
 ];
 
 // [rule, query, expected `level:probe` in result order]
@@ -43,18 +46,65 @@ const CASES = [
   ['a hyphenated word', 'random-noise', ['1:transient']],
 ];
 
+// [rule, query, expected probes in result order, how the flag-on id set is meant to differ from the flag-off one]
+const SYNTAX_CASES = [
+  ['artist:', 'artist:stereolab', ['dots', 'transient']],
+  ['album:', 'album:eureka', ['eureka']],
+  ['a quoted field term is whole-value', 'label:"drag city"', ['eureka', 'love']],
+  ['a quoted bare term is whole-value', '"Juana Molina"', ['doga', 'son']],
+  ['a field-only query with no match', 'artist:autechre', []],
+  ['a quoted field term does not match part of a value', 'artist:"stereo"', []],
+  ['a field term mixed with a word', 'juana label:domino', ['son']],
+  ['NOT a quoted field term', 'Stereolab NOT artist:"Cat Power"', ['dots', 'transient']],
+  ['OR field terms', 'Stereolab OR artist:Cat artist:Power', ['dots', 'moon', 'transient'], { onlyOff: ['drift'] }],
+  ['AND binds tighter than OR', 'eureka OR juana son', ['eureka', 'son', 'doga']],
+  ['an OR query ranks by its best branch', 'olina OR son', ['son', 'doga']],
+  ['a word repeated across OR branches', 'juana doga OR juana son', ['doga', 'son']],
+  ['a negated word does not affect rank', 'stereo NOT loops', ['total', 'transient', 'back']],
+  ['a field term does not affect rank', 'stereo NOT artist:"Stereo Total"', ['dots', 'transient', 'back']],
+  ['a word and its negation', 'eureka NOT eureka', []],
+  ['a branch of ignored words is removed', 'Stereolab OR &', ['dots', 'transient']],
+  ['only NOT terms', 'NOT artist:Stereolab', ['back', 'doga', 'eureka', 'moon', 'total', 'love', 'son', 'drift']],
+  [
+    'NOT a word keeps a record with no label',
+    'NOT sonamos',
+    ['back', 'dots', 'eureka', 'moon', 'total', 'love', 'son', 'transient', 'drift'],
+  ],
+  [
+    'NOT label: keeps a record with no label',
+    'NOT label:city',
+    ['back', 'doga', 'dots', 'moon', 'total', 'son', 'transient', 'drift'],
+  ],
+  ['artist: reads the flat artist name', 'artist:"chan marshall"', ['drift'], { onlyOn: ['drift'] }],
+  ['a word also finds the alternate artist name', 'presley OR eureka', ['back', 'eureka'], { onlyOn: ['back'] }],
+  [
+    'NOT a word also excludes by alternate artist name',
+    'NOT presley',
+    ['doga', 'dots', 'eureka', 'moon', 'total', 'love', 'son', 'transient', 'drift'],
+    { onlyOff: ['back'] },
+  ],
+  [
+    'NOT a two-letter word excludes whole words and word starts only',
+    'NOT on',
+    ['back', 'doga', 'dots', 'eureka', 'moon', 'total', 'son', 'transient', 'drift'],
+    { onlyOn: ['doga', 'dots', 'moon', 'son'] },
+  ],
+];
+
 describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
   const sql = getTestDb();
   const artistIds = {};
   const ids = {};
   let answers;
+  let syntaxOn;
+  let syntaxOff;
 
-  const insertRecord = async (artist, genre, album, label, alternate, codeNumber) => {
+  const insertRecord = async (artist, genre, album, label, alternate, codeNumber, flatArtist = artist) => {
     const [row] = await sql.unsafe(
       `INSERT INTO "${SCHEMA}".library
          (artist_id, genre_id, format_id, album_title, label, alternate_artist_name, code_number, artist_name)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-      [artistIds[artist], genre, CD, album, label, alternate, codeNumber, artist]
+      [artistIds[artist], genre, CD, album, label, alternate, codeNumber, flatArtist]
     );
     return row.id;
   };
@@ -78,8 +128,8 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
         [row.id, ROCK, 741 + index]
       );
     }
-    for (const [index, [key, artist, album, label, alternate]] of PROBES.entries()) {
-      ids[key] = await insertRecord(artist, ROCK, album, label, alternate, index + 1);
+    for (const [index, [key, artist, album, label, alternate, flatArtist]] of PROBES.entries()) {
+      ids[key] = await insertRecord(artist, ROCK, album, label, alternate, index + 1, flatArtist);
     }
     // A record the view's membership join drops; the match and the count must drop it too.
     ids.unfiled = await insertRecord('Juana Molina', UNFILED_GENRE, 'Segundo', 'Domino', null, 90);
@@ -94,12 +144,18 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       { q: 'stereo', limit: 2, page: 1 },
       { q: 'stereo', limit: 2, page: 500 },
     ];
-    answers = runTsxDriver('tests/utils/run-shared-matcher-search.ts', [JSON.stringify(queries)], {
-      marker: 'SEARCH_RESULT',
-      timeoutMs: 60000,
-      env: { CATALOG_SHARED_MATCHER_ENABLED: 'true' },
-    });
-  }, 90000);
+    const search = (batch, flag) =>
+      runTsxDriver('tests/utils/run-shared-matcher-search.ts', [JSON.stringify(batch)], {
+        marker: 'SEARCH_RESULT',
+        timeoutMs: 60000,
+        env: { CATALOG_SHARED_MATCHER_ENABLED: flag },
+      });
+    // The limit is above the table's size, so a NOT-only query returns every probe it keeps.
+    const syntax = SYNTAX_CASES.map(([, q]) => ({ q, limit: 100000 }));
+    answers = search(queries, 'true');
+    syntaxOn = search(syntax, 'true');
+    syntaxOff = search(syntax, 'false');
+  }, 200000);
 
   afterAll(async () => {
     const albumIds = Object.values(ids);
@@ -114,6 +170,20 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
     '%s: %j -> %j',
     (_rule, _q, expected, index) => {
       expect(probeKeys(answers[index])).toEqual(expected.map((entry) => entry.split(':')[1]));
+    }
+  );
+
+  test.each(SYNTAX_CASES.map(([rule, q, expected, differs], index) => [rule, q, expected, differs, index]))(
+    '%s: %j',
+    (_rule, _q, expected, differs, index) => {
+      const on = probeKeys(syntaxOn[index]);
+      const off = probeKeys(syntaxOff[index]);
+
+      expect(on).toEqual(expected);
+      expect({
+        onlyOn: on.filter((key) => !off.includes(key)).sort(),
+        onlyOff: off.filter((key) => !on.includes(key)).sort(),
+      }).toEqual({ onlyOn: [], onlyOff: [], ...differs });
     }
   );
 

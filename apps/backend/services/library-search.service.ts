@@ -22,7 +22,7 @@ import { buildCard, type RotationCardWire } from '../utils/rotation-card.js';
 import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/types.js';
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
-import { normalizeQueryWords, searchFlatFirst } from './library-shared-matcher.service.js';
+import { planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
 import WxycError from '../utils/error.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import {
@@ -276,13 +276,6 @@ export async function searchLibrary(
   await validateEnumFilters(params.genres, params.formats);
 
   const conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
-  // BS#3741: the flat-first path. `null` (not covered, or no match) continues into the view query below.
-  if (getCatalogSharedMatcherConfig().enabled && isBareWordQuery(conditions)) {
-    const words = normalizeQueryWords(conditions.map((c) => c.value).join(' '));
-    if (words.length === 0) return searchLibrary({ ...params, q: '' });
-    const flat = await searchFlatFirst(words, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
-    if (flat) return { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
-  }
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation
   // mid-call doesn't give the SELECT projection and the WHERE predicate
@@ -315,6 +308,16 @@ export async function searchLibrary(
   const hasExpandableAllField = conditions.some((c) => c.field === 'all' && !c.exact);
   const aliasConfig = getCatalogSearchAliasConfig();
   const aliasActive = aliasConfig.enabled && params.q.trim().length > 0 && hasExpandableAllField;
+  // BS#3741: the flat-first path. `null` (not covered) continues into the view query below, and so does an empty
+  // result that the alias or track fallback could still fill. Any other empty result is final.
+  if (getCatalogSharedMatcherConfig().enabled && conditions.length > 0) {
+    const branches = planBranches(conditions);
+    if (branches.length === 0) return searchLibrary({ ...params, q: '' });
+    const flat = await searchFlatFirst(branches, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
+    if (flat && (flat.total > 0 || !(aliasActive || isPlainTextQuery(conditions)))) {
+      return { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
+    }
+  }
   const filterWhere = buildFilterClause(params);
 
   const orderDirection = params.order === 'asc' ? sql`ASC` : sql`DESC`;

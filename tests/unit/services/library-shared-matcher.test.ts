@@ -229,20 +229,133 @@ describe('shared catalog matcher', () => {
       expect(statements.slice(2)).toEqual(flagOff);
     });
 
-    it.each([
-      ['a field-prefixed query', 'artist:Stereolab'],
-      ['a quoted term', '"Juana Molina"'],
-      ['a NOT term', 'Stereolab NOT Transient'],
-      ['an OR query', 'Stereolab OR Autechre'],
-      ['an empty query', ''],
-    ])('does not route %s through the matcher', async (_label, q) => {
-      const flagOn = await statementsFor(q);
+    it('does not route an empty query through the matcher', async () => {
+      const flagOn = await statementsFor('');
       delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
       resetSharedMatcherConfig();
-      const flagOff = await statementsFor(q);
 
-      expect(flagOn).toEqual(flagOff);
+      expect(flagOn).toEqual(await statementsFor(''));
       expect(flagOn.join('\n')).not.toContain('MATERIALIZED');
+    });
+  });
+
+  describe('flag on, query syntax', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+    });
+
+    const wordCtes = (sql: string): number => sql.match(/\bw\d+ AS MATERIALIZED/g)?.length ?? 0;
+    const term = (column: string, pattern: string) => `library.${column} ILIKE ${pattern} ESCAPE '\\'`;
+    const anyColumn = (pattern: string) =>
+      `(${['artist_name', 'album_title', 'label'].map((c) => term(c, pattern)).join(' OR ')})`;
+    const flat = async (q: string) => (await statementsFor(q))[0].replace(/\s+/g, ' ');
+
+    it.each([
+      ['artist:Stereolab', `(${term('artist_name', '%Stereolab%')})`],
+      ['album:Aluminum', `(${term('album_title', '%Aluminum%')})`],
+      ['label:Sonamos', `(${term('label', '%Sonamos%')})`],
+      ['artist:"Cat Power"', `(${term('artist_name', 'Cat Power')})`],
+      ['"Juana Molina"', anyColumn('Juana Molina')],
+      ['artist:!!!', `(${term('artist_name', '%!!!%')})`],
+      ['label:50%', `(${term('label', '%50\\%%')})`],
+      ['NOT artist:Stereolab', `(${term('artist_name', '%Stereolab%')}) IS NOT TRUE`],
+      ['NOT label:Sonamos', `(${term('label', '%Sonamos%')}) IS NOT TRUE`],
+      ['NOT "Juana Molina"', `${anyColumn('Juana Molina')} IS NOT TRUE`],
+    ])('%j alone matches on library by %s, at one level', async (q, predicate) => {
+      const data = await flat(q);
+
+      expect(data).toContain(`matched AS MATERIALIZED (SELECT library.id, 1 AS level FROM WHERE ${predicate})`);
+      expect(wordCtes(data)).toBe(0);
+      expect(data.indexOf('library_artist_view')).toBeGreaterThan(data.indexOf('LIMIT'));
+    });
+
+    it.each([
+      [
+        'Stereolab artist:Cat',
+        1,
+        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 INNER JOIN ON library.id = w0.id ' +
+          `WHERE (${term('artist_name', '%Cat%')}))`,
+      ],
+      [
+        'Stereolab NOT artist:"Cat Power"',
+        1,
+        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 INNER JOIN ON library.id = w0.id ' +
+          `WHERE (${term('artist_name', 'Cat Power')}) IS NOT TRUE)`,
+      ],
+      [
+        'Stereolab NOT Transient',
+        2,
+        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 INNER JOIN ON library.id = w0.id ' +
+          'WHERE NOT EXISTS (SELECT 1 FROM w1 WHERE w1.id = library.id))',
+      ],
+      [
+        'Stereolab OR Juana Molina',
+        3,
+        'matched AS MATERIALIZED (SELECT id, MIN(level) AS level FROM (' +
+          'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 UNION ALL ' +
+          'SELECT w1.id, GREATEST(w1.level, w2.level) AS level FROM w1 INNER JOIN w2 USING (id)' +
+          ') AS branches GROUP BY id)',
+      ],
+      [
+        'Stereolab OR artist:Cat artist:Power',
+        1,
+        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 UNION ALL SELECT library.id, 1 AS level FROM ' +
+          `WHERE (${term('artist_name', '%Cat%')}) AND (${term('artist_name', '%Power%')})`,
+      ],
+      // a word repeated across OR branches or polarities shares one CTE
+      ['juana doga OR Juana son', 3, 'SELECT w0.id, GREATEST(w0.level, w2.level) AS level FROM w0 INNER JOIN w2'],
+      ['Orb NOT Orb', 1, 'WHERE NOT EXISTS (SELECT 1 FROM w0 WHERE w0.id = library.id))'],
+      // lowercase operators are plain words
+      ['Stereolab or not', 3, 'FROM w0 INNER JOIN w1 USING (id) INNER JOIN w2 USING (id))'],
+    ])('%j builds %i word CTEs', async (q, words, fragment) => {
+      const data = await flat(q);
+
+      expect(wordCtes(data)).toBe(words);
+      expect(data).toContain(fragment);
+    });
+
+    it.each([
+      ['Stereolab OR &', 'Stereolab'],
+      ['& OR Stereolab', 'Stereolab'],
+      ['OR Stereolab', 'Stereolab'],
+      ['Stereolab NOT &', 'Stereolab'],
+      ['Stereolab NOT Cat NOT cat', 'Stereolab NOT Cat'],
+    ])('%j matches with the SQL of %j', async (q, equivalent) => {
+      // The data and count statements only: whether a view query follows an empty match depends on the raw query.
+      const matching = async (query: string) => (await statementsFor(query)).slice(0, 2);
+
+      expect(await matching(q)).toEqual(await matching(equivalent));
+    });
+
+    it('treats a query left with only ignored words as an empty one', async () => {
+      expect(await flat('NOT & OR -')).not.toContain('MATERIALIZED');
+    });
+
+    it.each([
+      'artist:Autechre',
+      'NOT artist:Stereolab',
+      '"Juana Molina"',
+      'Stereolab OR Autechre',
+      'Stereolab NOT Transient',
+      'one two three four five six seven',
+    ])('%j is final when it matches nothing: no view query follows', async (q) => {
+      const statements = await statementsFor(q);
+
+      expect(statements).toHaveLength(2);
+      for (const sql of statements) expect(sql).toContain('matched AS MATERIALIZED');
+    });
+
+    it.each([
+      ['Stereolab OR Autechre', true],
+      ['Stereolab NOT Transient', true],
+      ['artist:Autechre', false],
+      ['"Juana Molina"', false],
+    ])('with aliases on, %j falls back to the view query: %s', async (q, fallsBack) => {
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+      resetAliasConfig();
+
+      expect((await statementsFor(q)).length > 2).toBe(fallsBack);
     });
   });
 
@@ -267,6 +380,17 @@ describe('shared catalog matcher', () => {
           ') AS deduped ORDER BY album_title ASC, artist_name ASC, id ASC LIMIT 20 OFFSET 0'
       );
       expect(count).toContain('SELECT COUNT(*)::int AS total FROM (');
+    });
+
+    it('keeps the view predicate for field, quoted, NOT and OR terms', async () => {
+      const [data] = await statementsFor('Stereolab OR artist:Cat NOT label:"Sonamos"');
+
+      const term = (column: string, pattern: string) => `library_artist_view.${column} ILIKE ${pattern} ESCAPE '\\'`;
+      expect(data.replace(/\s+/g, ' ')).toContain(
+        `WHERE ((${['artist_name', 'album_title', 'label'].map((c) => term(c, '%Stereolab%')).join(' OR ')}) ` +
+          `OR ${term('artist_name', '%Cat%')} AND (${term('label', 'Sonamos')}) IS NOT TRUE) ) AS raw`
+      );
+      expect(data).not.toContain('MATERIALIZED');
     });
 
     it('is not changed by unrelated values of the flag variable', async () => {

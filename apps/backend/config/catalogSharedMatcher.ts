@@ -2,7 +2,7 @@
  * Configuration for the shared catalog matcher's flat-first query path
  * (WXYC/Backend-Service#3741, step 4 of #3738).
  *
- * With the flag on, `searchLibrary` answers a bare-word query through
+ * With the flag on, `searchLibrary` answers a query through
  * `library-shared-matcher.service.ts`: single-table match terms on `library`,
  * a weakest-word level per record, and a `library_artist_view` join for the
  * page only. With it off the SQL is the unchanged pre-#3741 shape, so
