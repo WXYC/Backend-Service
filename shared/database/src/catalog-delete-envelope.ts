@@ -93,8 +93,8 @@ export function orderBatchEntities<T extends { entity_kind: string; id: number }
 }
 
 /**
- * The five dependents a RELEASE envelope never captures (BS#2561 issue body):
- * four are derived and rebuilt by their own jobs, and
+ * The dependents a RELEASE envelope never captures (BS#2561 issue body): all
+ * but one are derived and rebuilt by their own jobs, and
  * `album_review_submissions` is `ON DELETE SET NULL` (nothing was lost) with
  * a `reviewer_raw` column that is PII behind ADR 0011's projection barrier. A
  * restore of a batch cannot bring these back, and a listing that stayed
@@ -106,6 +106,8 @@ export const UNRECOVERABLE_DEPENDENTS = [
   'library_identity_source',
   'uncovered_release_search_markers',
   'album_review_submissions',
+  'library_track_index',
+  'library_track_data',
 ] as const;
 
 /**
@@ -121,8 +123,8 @@ export const UNRECOVERABLE_DEPENDENTS = [
  *   the alias rows go; `related_artist_id` is `ON DELETE set null`, so an
  *   alias pointing AT the deleted artist survives unlinked.
  * - `artist_similar_artists`, `artist_station_plays` — both `ON DELETE
- *   cascade`, both rebuilt by their own jobs, so the same "derived" case the
- *   release list's first four are.
+ *   cascade`, both rebuilt by their own jobs, so the same "derived" case as
+ *   most of the release list.
  * - `concerts` (`headlining_artist_id`), `concert_performers` (`artist_id`) —
  *   both `ON DELETE set null`: the rows survive with the link gone, the same
  *   case as `album_review_submissions` above.
@@ -148,7 +150,7 @@ export const UNRECOVERABLE_ARTIST_DEPENDENTS = [
  * the entity kinds the batch actually holds, deduped and stably ordered.
  *
  * A constant per-batch list was correct only while every batch was a release.
- * Handing an artist batch the release list names five tables the delete never
+ * Handing an artist batch the release list names tables the delete never
  * touched and says nothing about the five it did, which is precisely the
  * lossless-restore promise `UNRECOVERABLE_DEPENDENTS`' own docstring says the
  * field exists to avoid — and the restore consumer is the reader being

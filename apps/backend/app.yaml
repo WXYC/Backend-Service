@@ -5394,8 +5394,9 @@ paths:
 
 
         For a `library` batch: `album_metadata`, `library_identity`,
-        `library_identity_source`, `uncovered_release_search_markers` (all
-        four rebuilt by their own jobs) and `album_review_submissions` (`ON
+        `library_identity_source`, `uncovered_release_search_markers`,
+        `library_track_index`, `library_track_data` (all six rebuilt by their
+        own jobs) and `album_review_submissions` (`ON
         DELETE SET NULL` — the row survives unlinked, and its `reviewer_raw`
         is PII behind ADR 0011's projection barrier, so this endpoint never
         reads that table).
@@ -5644,10 +5645,11 @@ paths:
         `unrecoverable` depends on the batch's `entity_kind`.
 
 
-        For a `library` batch, the five dependents no envelope ever captures
+        For a `library` batch, the seven dependents no envelope ever captures
         are NOT synthesized — `album_metadata`, `library_identity`,
-        `library_identity_source` and `uncovered_release_search_markers` are
-        derived and their own jobs rebuild them, and `album_review_submissions`
+        `library_identity_source`, `uncovered_release_search_markers`,
+        `library_track_index` and `library_track_data` are derived and their
+        own jobs rebuild them, and `album_review_submissions`
         is `ON DELETE SET NULL`, so that submission survived the delete with a
         NULL `album_id` and there is nothing to replay. This endpoint never
         reads that table: its `reviewer_raw` column is PII behind ADR 0011's

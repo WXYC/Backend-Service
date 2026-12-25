@@ -1,14 +1,16 @@
 /**
- * library-track-index (BS#3752, tracker BS#3738): reads each library record's
- * pinned Discogs tracklist from LML, in pages of legacy ids, and reports counts.
+ * library-track-index (BS#3752, BS#3753, tracker BS#3738): reads each library
+ * record's pinned Discogs tracklist from LML, in pages of legacy ids, and fills
+ * `library_track_data` and `library_track_index` under `library.id`.
  *
- * `--dry-run` is the only mode. There is no write mode yet (BS#3753 adds the
- * writes), so this build reads `library` and LML and writes nothing. Any failed
- * page, a 503 included, ends the run with exit 1: a partial pass must never
- * read as "these records have no pin".
+ * With no arguments it makes two passes over the whole catalog: a read-only
+ * counting pass, then the write pass (`write.ts`). `--dry-run` is the counting
+ * pass alone. Any other arguments are refused. Any failed page, a 503 included,
+ * ends the run with exit 1, keeping the pages already written: a partial pass
+ * must never read as "these records have no pin". Nothing is deleted.
  *
  * Invocation:
- *   docker run --rm --env-file .env -e LIBRARY_TRACK_INDEX_REFRESH_ENABLED=true <image> --dry-run
+ *   docker run --rm --env-file .env -e LIBRARY_TRACK_INDEX_REFRESH_ENABLED=true <image> [--dry-run]
  *
  * Required env: LIBRARY_METADATA_URL, LML_API_KEY, DB_* (postgres connection).
  * LIBRARY_TRACK_INDEX_REFRESH_ENABLED defaults off.
@@ -17,7 +19,8 @@
 import { closeDatabaseConnection } from '@wxyc/database';
 import { PINNED_TRACKLISTS_BATCH_CAP, getPinnedTracklists, type PinnedTracklistsResult } from '@wxyc/lml-client';
 import { createJobLogger, errorMessageWithCause as errorMessage } from '@wxyc/observability/job-logger';
-import { countDiscogsUnavailable, loadLegacyIdPage } from './query.js';
+import { countDiscogsUnavailable, pinnedPages, type PinnedLookup } from './query.js';
+import { runWritePass } from './write.js';
 
 const JOB_NAME = 'library-track-index' as const;
 export const ENABLED_ENV = 'LIBRARY_TRACK_INDEX_REFRESH_ENABLED';
@@ -59,23 +62,17 @@ const tally = (counts: Counts, results: PinnedTracklistsResult[]): void => {
   }
 };
 
-/** Page the whole id set through LML, one request at a time. */
+const lookup: PinnedLookup = (ids) => getPinnedTracklists(ids, { caller: JOB_NAME });
+
+/** The counting pass: read every pin, write nothing. */
 const runDryRun = async (): Promise<Counts> => {
   const counts = emptyCounts();
   counts.skipped_discogs_unavailable = await countDiscogsUnavailable();
-  let after: number | null = null;
-  for (;;) {
-    const page = await loadLegacyIdPage(after, PINNED_TRACKLISTS_BATCH_CAP);
-    if (page.length === 0) {
-      return counts;
-    }
-    // LML sees legacy ids only. The client rejects a response that is not index-aligned
-    // with the request, so result i belongs to the record page[i].id.
-    const ids = page.map((record) => record.legacy_release_id);
-    tally(counts, await getPinnedTracklists(ids, { caller: JOB_NAME }));
+  for await (const { results } of pinnedPages(lookup, PINNED_TRACKLISTS_BATCH_CAP)) {
+    tally(counts, results);
     log('info', 'page', `page ${counts.pages} read`, { ids_sent: counts.ids_sent });
-    after = ids[ids.length - 1];
   }
+  return counts;
 };
 
 /** Entry point: check the gates, run, log the outcome, close the logger and the pool. */
@@ -87,12 +84,20 @@ export const main = async (args: readonly string[] = process.argv.slice(2)): Pro
       log('info', 'disabled', `${ENABLED_ENV} is not 'true'; nothing was read or written`);
       return;
     }
-    if (args.length !== 1 || args[0] !== '--dry-run') {
+    const dryRun = args.length === 1 && args[0] === '--dry-run';
+    if (args.length > 0 && !dryRun) {
       throw new Error(
-        `this build has no write mode, so nothing was written; pass --dry-run and nothing else (got ${JSON.stringify(args)})`
+        `unknown arguments, so nothing was written; pass none, or --dry-run alone (got ${JSON.stringify(args)})`
       );
     }
-    log('info', 'finished', 'DRY RUN done; nothing was written', { ...(await runDryRun()) });
+    const counts = await runDryRun();
+    if (dryRun) {
+      log('info', 'finished', 'DRY RUN done; nothing was written', { ...counts });
+      return;
+    }
+    log('info', 'counted', 'counting pass done; starting the write pass', { ...counts });
+    const written = await runWritePass(lookup, PINNED_TRACKLISTS_BATCH_CAP, log);
+    log('info', 'finished', 'write run done', { ...counts, ...written });
   } catch (err) {
     captureError(err, 'main');
     log('error', 'failed', `${JOB_NAME} failed: ${errorMessage(err)}`);

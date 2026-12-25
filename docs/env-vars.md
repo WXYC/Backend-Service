@@ -339,9 +339,9 @@ Daily cron for BS#1283 / epic #1280 sub-issue 3. Job-scoped limiter (not `BACKFI
 
 No `DRY_RUN` / no-match-TTL knob: the candidate query's own `last_discogs_recheck_at`-vs-7-days predicate is the idempotency + retry-window gate (a row rechecked today isn't reselected until the window passes), and there's no separate "confirmed no match" vs "never tried" marker to protect — every outcome (match / low-confidence / no-match) stamps the same timestamp.
 
-### Library track index (`jobs/library-track-index`, BS#3752)
+### Library track index (`jobs/library-track-index`, BS#3752, BS#3753)
 
-- `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` (default `false`) — Strict `=== 'true'` gate on the whole job, the dry run included. Unset or any other value: the job logs `disabled` and exits 0 without reading the database or LML. The job also needs `LIBRARY_METADATA_URL` and `LML_API_KEY`.
+- `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` (default `false`) — Strict `=== 'true'` gate on the whole job: the write run and `--dry-run` alike. Unset or any other value: the job logs `disabled` and exits 0 without reading the database or LML. The job also needs `LIBRARY_METADATA_URL` and `LML_API_KEY`.
 
 ### Library canonical-entity backfill (`jobs/library-canonical-entity-backfill`)
 

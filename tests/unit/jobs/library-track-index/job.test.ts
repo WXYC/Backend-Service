@@ -1,10 +1,13 @@
 /**
- * jobs/library-track-index (BS#3752): the dry run that pages the catalog's
- * legacy ids through LML's pinned-tracklists route and reports counts.
+ * jobs/library-track-index (BS#3752, BS#3753): the run that pages the catalog's
+ * legacy ids through LML's pinned-tracklists route, counts them, and writes the
+ * track rows under `library.id`.
  *
- * The real LML client runs against a stubbed `fetch`, and `db.select` is backed
- * by a small in-memory `library` table that applies the query's own projection,
- * filters, order and limit, so sending the wrong column changes what LML gets.
+ * The real LML client runs against a stubbed `fetch`. `db` is backed by small
+ * in-memory tables: `db.select` applies the query's own projection, filters,
+ * order and limit, so sending the wrong column changes what LML gets, and
+ * `db.insert` upserts only the columns the conflict clause names, so writing
+ * under the wrong id or leaving a column out of the update shows in the rows.
  */
 
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
@@ -22,9 +25,14 @@ interface Row {
   discogs_unavailable: boolean;
 }
 
-type Condition = { and?: (Condition | undefined)[]; eq?: [string, unknown]; gt?: [string, number] };
+type Condition = {
+  and?: (Condition | undefined)[];
+  eq?: [string, unknown];
+  gt?: [string, number];
+  inArray?: [string, unknown[]];
+};
 
-const column = (ref: string) => ref.replace('library.', '') as keyof Row;
+const column = (ref: string) => ref.slice(ref.indexOf('.') + 1) as keyof Row;
 
 const matches = (row: Row, condition: Condition | undefined): boolean => {
   if (condition === undefined) {
@@ -39,15 +47,71 @@ const matches = (row: Row, condition: Condition | undefined): boolean => {
   if (condition.gt) {
     return (row[column(condition.gt[0])] as number) > condition.gt[1];
   }
+  if (condition.inArray) {
+    return condition.inArray[1].includes(row[column(condition.inArray[0])]);
+  }
   throw new Error(`unexpected condition ${JSON.stringify(condition)}`);
 };
 
 let table: Row[] = [];
 
+type Stored = Record<string, unknown>;
+type TableName = 'library_track_data' | 'library_track_index';
+
+let stored: Record<TableName, Map<number, Stored>>;
+/** One entry per row an upsert wrote, in order. */
+let writes: { table: TableName; library_id: number }[] = [];
+
+const nameOf = (target: unknown) => column_table((target as { library_id: string }).library_id);
+const column_table = (ref: string) => ref.slice(0, ref.indexOf('.')) as TableName;
+
+const upsert = (target: unknown) => ({
+  values: (values: Stored[]) => ({
+    onConflictDoUpdate: ({ set }: { set: Stored }) => {
+      const name = nameOf(target);
+      for (const value of values) {
+        const id = value.library_id as number;
+        const old = stored[name].get(id);
+        const updated = old && { ...old, ...Object.fromEntries(Object.keys(set).map((k) => [k, value[k]])) };
+        stored[name].set(id, updated ?? value);
+        writes.push({ table: name, library_id: id });
+      }
+      return Promise.resolve();
+    },
+  }),
+});
+
+/** Restores both tables when the callback throws, as a real transaction would. */
+const transaction = async (run: (tx: unknown) => Promise<unknown>) => {
+  const before = {
+    library_track_data: new Map(stored.library_track_data),
+    library_track_index: new Map(stored.library_track_index),
+  };
+  const written = writes.length;
+  try {
+    return await run(db);
+  } catch (err) {
+    stored = before;
+    writes.length = written;
+    throw err;
+  }
+};
+
 const select = (fields: Record<string, string>) => {
   let rows = [...table];
+  const project = (row: Stored) =>
+    Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, row[column(v)] ?? null]));
   const chain = {
-    from: () => chain,
+    from: (source: { library_id?: string }) => {
+      if (source.library_id === 'library_track_data.library_id') {
+        const data = [...stored.library_track_data.values()] as unknown as Row[];
+        return {
+          where: (condition: Condition) =>
+            Promise.resolve(data.filter((row) => matches(row, condition)).map((row) => project({ ...row }))),
+        };
+      }
+      return chain;
+    },
     where: (condition: Condition) => {
       rows = rows.filter((row) => matches(row, condition));
       return chain;
@@ -112,12 +176,17 @@ beforeEach(() => {
   table = [];
   pins = {};
   lines = [];
+  stored = { library_track_data: new Map(), library_track_index: new Map() };
+  writes = [];
   process.env.LIBRARY_METADATA_URL = 'http://lml.test:8000';
   process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED = 'true';
   process.exitCode = undefined;
   fetchMock.mockImplementation(answer);
   global.fetch = fetchMock;
   (db.select as jest.Mock).mockImplementation(select);
+  (db.insert as jest.Mock).mockImplementation(upsert);
+  (db.transaction as jest.Mock).mockImplementation(transaction);
+  (db.execute as jest.Mock).mockImplementation(() => Promise.resolve([]));
   const capture = (chunk: string | Uint8Array) => {
     const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8');
     if (text.startsWith('{')) {
@@ -131,6 +200,7 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+  jest.clearAllMocks();
   global.fetch = originalFetch;
   process.env = { ...originalEnv };
   process.exitCode = 0;
@@ -261,34 +331,306 @@ describe('library-track-index --dry-run', () => {
   });
 });
 
-describe('library-track-index gates', () => {
-  it.each([undefined, '', 'false', 'TRUE', '1'])(
-    'does nothing and exits 0 when the enable flag is %j',
-    async (value) => {
-      table = rows(3);
-      if (value === undefined) {
-        delete process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED;
-      } else {
-        process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED = value;
-      }
+type Pin = ReturnType<typeof pin> | null;
 
-      await main(['--dry-run']);
+const album = (over: Partial<NonNullable<Pin>> = {}) => ({ ...pin(true, ['la paradoja', 'eras']), ...over });
 
-      expect(line('disabled')?.message).toMatch(/LIBRARY_TRACK_INDEX_REFRESH_ENABLED/);
-      expect(db.select).not.toHaveBeenCalled();
-      expect(fetchMock).not.toHaveBeenCalled();
-      expect(process.exitCode).toBe(0);
+const run = async (args: string[] = []) => {
+  writes.length = 0;
+  lines = [];
+  await main(args);
+};
+
+const writtenTables = () => writes.map((w) => w.table).sort();
+
+const data = (id: number) => stored.library_track_data.get(id);
+
+/** The text bound into the `to_tsvector` call that built a record's `search_doc`. */
+const searchDoc = (id: number) => {
+  const doc = stored.library_track_index.get(id)?.search_doc as { sql: string[]; values: unknown[] };
+  expect(doc.sql.join('?')).toBe("to_tsvector('simple', ?)");
+  return doc.values[0];
+};
+
+const BOTH: TableName[] = ['library_track_data', 'library_track_index'];
+const DATA: TableName[] = ['library_track_data'];
+
+describe('library-track-index write pass', () => {
+  beforeEach(() => {
+    // Record 7 carries card 12, which is also the library.id of another record.
+    table = [row(7, 12), row(12, 40)];
+  });
+
+  it('writes both rows under library.id, never under the legacy id sent to LML', async () => {
+    pins = { 12: album() };
+
+    await run();
+
+    expect(sentIds()).toEqual([
+      [12, 40],
+      [12, 40],
+    ]);
+    expect([...stored.library_track_data.keys()]).toEqual([7]);
+    expect([...stored.library_track_index.keys()]).toEqual([7]);
+    expect(data(7)).toMatchObject({
+      library_id: 7,
+      source: 'override',
+      source_batch: 'alex-l-2026',
+      discogs_release_id: 55,
+      tracks: [
+        { title: 'la paradoja', position: 'A1', artist_credits: [] },
+        { title: 'eras', position: 'A2', artist_credits: [] },
+      ],
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(line('finished')).toMatchObject({ pins: 1, written: 1, data_only: 0, unchanged: 0, kept: 0 });
+    expect(process.exitCode).toBe(0);
+  });
+
+  const retitled = album({ tracks: [track(1, 'la paradoja'), track(2, 'Eras')] });
+  const recredited = album({
+    tracks: [track(1, 'la paradoja'), { ...track(2, 'eras'), artist_credits: ['Stereolab'] }],
+  });
+  const gone = null;
+  const uncached = album({ in_cache: false, tracks: [] });
+  const emptied = album({ tracks: [] });
+
+  it.each<[string, Pin, Pin, TableName[], string]>([
+    ['a new record', gone, album(), BOTH, 'written'],
+    ['a changed title', album(), retitled, BOTH, 'written'],
+    ['a changed credit', album(), recredited, BOTH, 'written'],
+    ['an unchanged pin', album(), album(), [], 'unchanged'],
+    ['a pin moved to another batch', album(), album({ source: 'md-user-1' }), DATA, 'data_only'],
+    ['a pin moved to a release with the same tracks', album(), album({ discogs_release_id: 56 }), DATA, 'data_only'],
+    ['a removed pin against a non-empty row', album(), gone, [], 'kept'],
+    ['a release outside the cache against a non-empty row', album(), uncached, [], 'kept'],
+    ['an empty tracklist against a non-empty row', album(), emptied, [], 'kept'],
+    ['a first sight of an empty tracklist', gone, emptied, BOTH, 'written'],
+    ['an empty tracklist seen twice', emptied, emptied, [], 'unchanged'],
+    ['an empty row whose release goes missing', emptied, uncached, [], 'none'],
+    ['a first sight of a release outside the cache', gone, uncached, [], 'none'],
+    ['a record that never had a pin', gone, gone, [], 'none'],
+  ])('handles %s', async (_name, before, after, expected, count) => {
+    pins = before ? { 12: before } : {};
+    await run();
+    const old = data(7);
+    pins = after ? { 12: after } : {};
+
+    await run();
+
+    expect(writtenTables()).toEqual(expected);
+    expect(line('finished')).toMatchObject(
+      Object.fromEntries(['written', 'data_only', 'unchanged', 'kept'].map((k) => [k, k === count ? 1 : 0]))
+    );
+    if (expected.length === 0) {
+      expect(data(7)).toBe(old);
+    } else {
+      expect(data(7)).toMatchObject({
+        source_batch: after?.source,
+        discogs_release_id: after?.discogs_release_id,
+        tracks: after?.tracks.map(({ title, position, artist_credits }) => ({ title, position, artist_credits })),
+      });
+      // What was stored is what the next run compares against.
+      await run();
+      expect(writtenTables()).toEqual([]);
     }
-  );
+    expect(process.exitCode).toBe(0);
+  });
 
-  it.each([[[]], [['--execute']], [['--dryrun']], [['--dry-run', '--execute']]])(
+  it.each([
+    ['no_pin', gone],
+    ['not_in_cache', uncached],
+    ['empty_tracklist', emptied],
+  ])('logs a kept row with the reason %s and both ids', async (reason, after) => {
+    pins = { 12: album() };
+    await run();
+    pins = after ? { 12: after } : {};
+
+    await run();
+
+    expect(line('kept')).toMatchObject({ level: 'warn', library_id: 7, legacy_release_id: 12, reason });
+  });
+
+  it('updates a row whose stored source differs', async () => {
+    pins = { 12: album() };
+    await run();
+    stored.library_track_data.set(7, { ...data(7), source: 'album_metadata' });
+
+    await run();
+
+    expect(writtenTables()).toEqual(DATA);
+    expect(data(7)).toMatchObject({ source: 'override' });
+  });
+
+  it("rebuilds a missing pair of rows from a music director's pin", async () => {
+    pins = { 12: album() };
+    await run();
+    stored.library_track_data.delete(7);
+    stored.library_track_index.delete(7);
+    pins = { 12: album({ source: 'md-user-1', discogs_release_id: 99 }) };
+
+    await run();
+
+    expect(writtenTables()).toEqual(BOTH);
+    expect(data(7)).toMatchObject({ source_batch: 'md-user-1', discogs_release_id: 99 });
+  });
+
+  it('builds search_doc from the titles and credits', async () => {
+    pins = {
+      12: album({ tracks: [{ ...track(1, 'la paradoja'), artist_credits: ['Juana Molina'] }, track(2, 'eras')] }),
+    };
+
+    await run();
+
+    expect(searchDoc(7)).toBe('la paradoja Juana Molina eras');
+  });
+
+  it.each([
+    ['500 characters', 'a'.repeat(500), 'a'.repeat(500)],
+    ['501 characters', 'a'.repeat(501), 'a'.repeat(500)],
+    ['a 274,000 character title', 'a'.repeat(274_000), 'a'.repeat(500)],
+    // Cutting by UTF-16 units would leave half a surrogate pair, which jsonb refuses.
+    ['a pair straddling the cap', `${'a'.repeat(499)}\u{1F3B6}b`, `${'a'.repeat(499)}\u{1F3B6}`],
+  ])('caps a title of %s', async (_name, title, capped) => {
+    pins = { 12: album({ tracks: [track(1, title)] }) };
+
+    await run();
+
+    expect(data(7)?.tracks).toEqual([{ title: capped, position: 'A1', artist_credits: [] }]);
+    expect(searchDoc(7)).toBe(capped);
+  });
+
+  it('counts the whole id set before it writes anything', async () => {
+    table = rows(1001);
+    pins = { 5000: album(), 6000: album() };
+    const fetchesAtWrite: number[] = [];
+    (db.insert as jest.Mock).mockImplementation((target) => {
+      fetchesAtWrite.push(fetchMock.mock.calls.length);
+      return upsert(target);
+    });
+
+    await run();
+
+    expect(sentIds().map((page) => page.length)).toEqual([1000, 1, 1000, 1]);
+    // Two count pages and the first write page, then the second write page.
+    expect(fetchesAtWrite).toEqual([3, 3, 4, 4]);
+    expect(lines.filter((l) => l.step === 'counted' || l.step === 'finished').map((l) => l.step)).toEqual([
+      'counted',
+      'finished',
+    ]);
+    expect(line('counted')).toMatchObject({ pins: 2, pins_with_tracks: 2 });
+  });
+
+  it('writes nothing when the counting pass fails', async () => {
+    table = rows(1001);
+    pins = { 5000: album() };
+    fetchMock.mockImplementationOnce(answer).mockImplementationOnce(() => Promise.reject(new Error('reset')));
+
+    await run();
+
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('keeps the committed pages, analyzes them and exits 1 when LML fails in the write pass', async () => {
+    table = rows(1001);
+    pins = { 5000: album(), 6000: album() };
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(() => Promise.reject(new Error('socket hang up')));
+
+    await run();
+
+    expect([...stored.library_track_data.keys()]).toEqual([1]);
+    expect([...stored.library_track_index.keys()]).toEqual([1]);
+    expect(line('failed')?.message).toMatch(/socket hang up/);
+    expect(db.execute).toHaveBeenCalledTimes(1);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each(BOTH)('leaves a record with neither row when the %s write fails, and logs the cause', async (failing) => {
+    pins = { 12: album() };
+    (db.insert as jest.Mock).mockImplementation((target) => {
+      if (nameOf(target) === failing) {
+        throw new Error('Failed query: insert', { cause: new Error('deadlock detected') });
+      }
+      return upsert(target);
+    });
+
+    await run();
+
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(stored.library_track_data.size + stored.library_track_index.size).toBe(0);
+    expect(line('failed')?.message).toMatch(/Failed query: insert \[cause: deadlock detected\]/);
+    expect(db.execute).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('analyzes both tables after a run that wrote, and issues no write at all when nothing changed', async () => {
+    pins = { 12: album() };
+    await run();
+    expect(db.execute).toHaveBeenCalledTimes(1);
+    const [[statement]] = (db.execute as jest.Mock).mock.calls as [[{ sql: string[]; values: unknown[] }]];
+    expect(statement.sql.join('?')).toBe('ANALYZE ?, ?');
+    jest.clearAllMocks();
+
+    await run();
+
+    for (const write of [db.insert, db.update, db.delete, db.execute, db.transaction]) {
+      expect(write).not.toHaveBeenCalled();
+    }
+  });
+
+  it('logs the run failure, not the ANALYZE failure that follows it', async () => {
+    table = rows(1001);
+    pins = { 5000: album() };
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(() => Promise.reject(new Error('socket hang up')));
+    (db.execute as jest.Mock).mockImplementation(() => Promise.reject(new Error('analyze refused')));
+
+    await run();
+
+    expect(line('analyze_failed')?.message).toMatch(/analyze refused/);
+    expect(line('failed')?.message).toMatch(/socket hang up/);
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('library-track-index gates', () => {
+  it.each<[string | undefined, string[]]>(
+    [undefined, '', 'false', 'TRUE', '1'].flatMap((value): [string | undefined, string[]][] => [
+      [value, []],
+      [value, ['--dry-run']],
+    ])
+  )('does nothing and exits 0 when the enable flag is %j, with arguments %j', async (value, args) => {
+    table = rows(3);
+    if (value === undefined) {
+      delete process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED;
+    } else {
+      process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED = value;
+    }
+
+    await main(args);
+
+    expect(line('disabled')?.message).toMatch(/LIBRARY_TRACK_INDEX_REFRESH_ENABLED.*nothing was read or written/);
+    expect(db.select).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(0);
+  });
+
+  it.each([[['--execute']], [['--dryrun']], [['--dry-run', '--execute']], [['']]])(
     'refuses %j, saying that nothing was written',
     async (args) => {
       table = rows(3);
 
       await main(args);
 
-      expect(line('failed')?.message).toMatch(/no write mode.*nothing was written/);
+      expect(line('failed')?.message).toMatch(/nothing was written/);
       expect(db.select).not.toHaveBeenCalled();
       expect(fetchMock).not.toHaveBeenCalled();
       expect(process.exitCode).toBe(1);

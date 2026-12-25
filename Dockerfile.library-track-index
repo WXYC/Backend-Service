@@ -24,6 +24,8 @@ COPY --link --from=builder /shared/lml-client/dist ./shared/lml-client/dist
 COPY --link --from=builder /shared/observability/dist ./shared/observability/dist
 
 ENV DB_APPLICATION_NAME=wxyc-library-track-index
+# A page of up to 1,000 rows, with its GIN index upkeep, can pass the 5s default.
+ENV DB_STATEMENT_TIMEOUT_MS=300000
 
 # ENTRYPOINT + empty CMD so `docker run <image> --dry-run` passes the flag to the job.
 ENTRYPOINT ["node", "/library-track-index/jobs/library-track-index/dist/job.js"]
