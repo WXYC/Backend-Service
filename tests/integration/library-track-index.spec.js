@@ -40,6 +40,8 @@ describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => 
     return row;
   };
 
+  const pair = (legacyReleaseId) => rows.find((r) => r.legacy_release_id === legacyReleaseId);
+
   beforeAll(async () => {
     sql = getTestDb();
     unavailableBefore = await countDiscogsUnavailable();
@@ -54,19 +56,20 @@ describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => 
     await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(rows.map((r) => r.id))}`;
   });
 
-  it('returns legacy_release_id values in their own order, without discogs_unavailable rows', async () => {
-    expect(await loadLegacyIdPage(BASE, 1000)).toEqual([BASE + 1, BASE + 3, BASE + 4]);
+  it('returns each id pair in legacy id order, without discogs_unavailable rows', async () => {
+    expect(await loadLegacyIdPage(BASE, 1000)).toEqual([pair(BASE + 1), pair(BASE + 3), pair(BASE + 4)]);
   });
 
   it('pages by keyset: the limit holds and the cursor is exclusive', async () => {
-    expect(await loadLegacyIdPage(BASE, 2)).toEqual([BASE + 1, BASE + 3]);
-    expect(await loadLegacyIdPage(BASE + 3, 2)).toEqual([BASE + 4]);
+    expect(await loadLegacyIdPage(BASE, 2)).toEqual([pair(BASE + 1), pair(BASE + 3)]);
+    expect(await loadLegacyIdPage(BASE + 3, 2)).toEqual([pair(BASE + 4)]);
     expect(await loadLegacyIdPage(BASE + 4, 2)).toEqual([]);
   });
 
   it('starts at the lowest legacy id when there is no cursor', async () => {
-    const [{ lowest }] = await sql`
-      SELECT min(legacy_release_id) AS lowest FROM ${sql(SCHEMA)}.library WHERE discogs_unavailable = false
+    const [lowest] = await sql`
+      SELECT id, legacy_release_id FROM ${sql(SCHEMA)}.library
+      WHERE discogs_unavailable = false ORDER BY legacy_release_id LIMIT 1
     `;
     expect(await loadLegacyIdPage(null, 1)).toEqual([lowest]);
   });

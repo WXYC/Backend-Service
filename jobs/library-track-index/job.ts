@@ -16,13 +16,13 @@
 
 import { closeDatabaseConnection } from '@wxyc/database';
 import { PINNED_TRACKLISTS_BATCH_CAP, getPinnedTracklists, type PinnedTracklistsResult } from '@wxyc/lml-client';
-import { createJobLogger } from '@wxyc/observability/job-logger';
+import { createJobLogger, errorMessageWithCause as errorMessage } from '@wxyc/observability/job-logger';
 import { countDiscogsUnavailable, loadLegacyIdPage } from './query.js';
 
 const JOB_NAME = 'library-track-index' as const;
 export const ENABLED_ENV = 'LIBRARY_TRACK_INDEX_REFRESH_ENABLED';
 
-const { initLogger, log, captureError, closeLogger, errorMessage } = createJobLogger({ jobName: JOB_NAME });
+const { initLogger, log, captureError, closeLogger } = createJobLogger({ jobName: JOB_NAME });
 
 const emptyCounts = () => ({
   ids_sent: 0,
@@ -65,10 +65,13 @@ const runDryRun = async (): Promise<Counts> => {
   counts.skipped_discogs_unavailable = await countDiscogsUnavailable();
   let after: number | null = null;
   for (;;) {
-    const ids = await loadLegacyIdPage(after, PINNED_TRACKLISTS_BATCH_CAP);
-    if (ids.length === 0) {
+    const page = await loadLegacyIdPage(after, PINNED_TRACKLISTS_BATCH_CAP);
+    if (page.length === 0) {
       return counts;
     }
+    // LML sees legacy ids only. The client rejects a response that is not index-aligned
+    // with the request, so result i belongs to the record page[i].id.
+    const ids = page.map((record) => record.legacy_release_id);
     tally(counts, await getPinnedTracklists(ids, { caller: JOB_NAME }));
     log('info', 'page', `page ${counts.pages} read`, { ids_sent: counts.ids_sent });
     after = ids[ids.length - 1];

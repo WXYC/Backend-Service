@@ -14,6 +14,7 @@ import { resolve } from 'node:path';
 import { db, closeDatabaseConnection } from '@wxyc/database';
 import * as lmlClient from '@wxyc/lml-client';
 import { main } from '../../../../jobs/library-track-index/job';
+import { loadLegacyIdPage } from '../../../../jobs/library-track-index/query';
 
 interface Row {
   id: number;
@@ -145,6 +146,16 @@ describe('library-track-index --dry-run', () => {
     expect(sentIds()).toEqual([[12, 40]]);
   });
 
+  // Each record's legacy id is the other's library.id, so a swap in either direction changes a pair or the request.
+  it('pairs each legacy id with its own record library.id', async () => {
+    table = [row(12, 7), row(7, 12)];
+
+    expect(await loadLegacyIdPage(null, 1000)).toEqual([
+      { id: 12, legacy_release_id: 7 },
+      { id: 7, legacy_release_id: 12 },
+    ]);
+  });
+
   it('leaves out discogs_unavailable records and counts them', async () => {
     table = [row(1, 101), row(2, 102, true), row(3, 1_000_003)];
 
@@ -238,14 +249,14 @@ describe('library-track-index --dry-run', () => {
     expect(closeDatabaseConnection).toHaveBeenCalled();
   });
 
-  it('ends the run with exit 1 when the database read fails', async () => {
+  it('ends the run with exit 1 when the database read fails, logging the cause', async () => {
     (db.select as jest.Mock).mockImplementation(() => {
-      throw new Error('connection refused');
+      throw new Error('Failed query: select', { cause: new Error('connection refused') });
     });
 
     await main(['--dry-run']);
 
-    expect(line('failed')?.message).toMatch(/connection refused/);
+    expect(line('failed')?.message).toMatch(/Failed query: select \[cause: connection refused\]/);
     expect(process.exitCode).toBe(1);
   });
 });
