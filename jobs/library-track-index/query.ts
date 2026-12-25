@@ -1,6 +1,6 @@
 /**
- * The id set for jobs/library-track-index (BS#3752): every `library` record not
- * flagged `discogs_unavailable`, by `legacy_release_id`.
+ * The statements of jobs/library-track-index, and the walk over its id set:
+ * every `library` record not flagged `discogs_unavailable`, by `legacy_release_id`.
  *
  * LML's override table is keyed on `library.legacy_release_id`, NOT
  * `library.id`. Sending `library.id` does not fail: it attaches another
@@ -8,8 +8,9 @@
  * and no id can repeat within or across pages.
  */
 
-import { and, asc, eq, gt, sql } from 'drizzle-orm';
-import { db, library } from '@wxyc/database';
+import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { db, library, library_track_data, library_track_index } from '@wxyc/database';
+import type { PinnedTrack, PinnedTracklistsResult } from '@wxyc/lml-client';
 
 /**
  * A record's two ids. LML speaks `legacy_release_id`; our own tables key on `id`
@@ -38,4 +39,88 @@ export const countDiscogsUnavailable = async (): Promise<number> => {
     .from(library)
     .where(eq(library.discogs_unavailable, true));
   return row.total;
+};
+
+export type PinnedLookup = (legacyReleaseIds: number[]) => Promise<PinnedTracklistsResult[]>;
+
+/**
+ * Walk the whole id set through `lookup`, one page at a time. LML sees legacy ids
+ * only. The client rejects a response that is not index-aligned with the request,
+ * so `results[i]` belongs to the record `records[i].id`.
+ */
+export async function* pinnedPages(lookup: PinnedLookup, pageSize: number) {
+  let after: number | null = null;
+  for (;;) {
+    const records = await loadLegacyIdPage(after, pageSize);
+    if (records.length === 0) {
+      return;
+    }
+    const ids = records.map((record) => record.legacy_release_id);
+    yield { records, results: await lookup(ids) };
+    after = ids[ids.length - 1];
+  }
+}
+
+/** One record's row of `library_track_data`, as the job writes it. */
+export interface TrackRow {
+  library_id: number;
+  source: 'override';
+  source_batch: string;
+  discogs_release_id: number;
+  tracks: Omit<PinnedTrack, 'sequence'>[];
+  fingerprint: string;
+}
+
+/** What is already stored for these records, without the tracks themselves. */
+export const loadStoredRows = async (libraryIds: number[]) =>
+  db
+    .select({
+      library_id: library_track_data.library_id,
+      source: library_track_data.source,
+      source_batch: library_track_data.source_batch,
+      discogs_release_id: library_track_data.discogs_release_id,
+      fingerprint: library_track_data.fingerprint,
+    })
+    .from(library_track_data)
+    .where(inArray(library_track_data.library_id, libraryIds));
+
+/**
+ * Upsert `rows` into `library_track_data`, and the `retracked` ones (new, or with
+ * changed tracks) into `library_track_index` too, in one transaction: a record has
+ * a row in both tables or in neither.
+ */
+export const writeTrackRows = async (rows: TrackRow[], retracked: TrackRow[]): Promise<void> => {
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(library_track_data)
+      .values(rows.map((row) => ({ ...row, refreshed_at: sql`now()` })))
+      .onConflictDoUpdate({
+        target: library_track_data.library_id,
+        set: {
+          source: sql`excluded.source`,
+          source_batch: sql`excluded.source_batch`,
+          discogs_release_id: sql`excluded.discogs_release_id`,
+          tracks: sql`excluded.tracks`,
+          fingerprint: sql`excluded.fingerprint`,
+          refreshed_at: sql`excluded.refreshed_at`,
+        },
+      });
+    if (retracked.length === 0) {
+      return;
+    }
+    await tx
+      .insert(library_track_index)
+      .values(
+        retracked.map(({ library_id, tracks }) => {
+          const text = tracks.flatMap((track) => [track.title, ...track.artist_credits]).join(' ');
+          return { library_id, search_doc: sql`to_tsvector('simple', ${text})` };
+        })
+      )
+      .onConflictDoUpdate({ target: library_track_index.library_id, set: { search_doc: sql`excluded.search_doc` } });
+  });
+};
+
+/** ANALYZE after a run that wrote, aborts included, per `docs/bulk-update-playbook.md`. */
+export const analyzeTrackTables = async (): Promise<void> => {
+  await db.execute(sql`ANALYZE ${library_track_data}, ${library_track_index}`);
 };

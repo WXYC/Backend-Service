@@ -5758,7 +5758,7 @@ export const getDeletedArchivePage = async (
       })),
       // Computed from the kinds this batch actually holds, not a constant:
       // a release and an artist lose entirely different dependents, and
-      // handing an artist batch the release list would name five tables the
+      // handing an artist batch the release list would name tables the
       // delete never touched while staying silent about the five it did.
       unrecoverable: unrecoverableDependentsForKinds(ordered.map((row) => row.entity_kind)),
       // Two conservative-default corrections over the original `ordered.every(...)`
@@ -6680,14 +6680,14 @@ const reattachDeferredReferences = async (
  * so probing first would report the restored card as its own collision and
  * offer to relocate it.
  *
- * **The five excluded dependents are not synthesized.** `album_metadata`,
- * `library_identity`, `library_identity_source` and
- * `uncovered_release_search_markers` are derived and their own jobs rebuild
- * them; `album_review_submissions` is `ON DELETE SET NULL`, so the submission
+ * **The excluded dependents are not synthesized.** `album_metadata`,
+ * `library_identity`, `library_identity_source`,
+ * `uncovered_release_search_markers`, `library_track_index` and
+ * `library_track_data` are derived and their own jobs rebuild them; `album_review_submissions` is `ON DELETE SET NULL`, so the submission
  * survived the delete with a NULL `album_id` and there is nothing to replay.
  * They are absent from {@link RESTORE_PLAN} for that reason.
  * `unrecoverableDependentsForKinds` (`@wxyc/database`) is what names this
- * five-table list on a `library` batch's listing; it dispatches a disjoint
+ * list on a `library` batch's listing; it dispatches a disjoint
  * five-table list for an `artist` batch instead, keyed on `entity_kind` — not
  * this list, and {@link RESTORE_PLAN} has no `artist` entry, so an artist
  * batch is never restored here. Nothing here reads

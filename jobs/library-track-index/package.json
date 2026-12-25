@@ -2,7 +2,7 @@
   "name": "@wxyc/library-track-index",
   "job-type": "one-shot",
   "version": "1.0.0",
-  "description": "WXYC one-shot dry run (BS#3752): reads each library record's pinned Discogs tracklist from LML and reports counts; writes nothing.",
+  "description": "WXYC one-shot (BS#3752, BS#3753): reads each library record's pinned Discogs tracklist from LML and fills the track search tables; --dry-run only counts.",
   "type": "module",
   "main": "./dist/job.js",
   "scripts": {

@@ -226,6 +226,8 @@ export const UNRECOVERABLE_DEPENDENTS = [
   'library_identity_source',
   'uncovered_release_search_markers',
   'album_review_submissions',
+  'library_track_index',
+  'library_track_data',
 ];
 export const UNRECOVERABLE_ARTIST_DEPENDENTS = [
   'artist_search_alias',
