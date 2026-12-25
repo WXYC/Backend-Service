@@ -160,6 +160,16 @@ export const library = {
   // over that predicate compares real sentinels rather than three `undefined`s,
   // which would match a genre-blind predicate just as happily.
   genre_id: 'library.genre_id',
+  // BS#3741: the shared catalog matcher filters, sorts and counts on `library`
+  // itself, so the columns it matches and sorts by are present rather than
+  // reading as `undefined` and rendering as nothing.
+  format_id: 'library.format_id',
+  album_title: 'library.album_title',
+  label: 'library.label',
+  alternate_artist_name: 'library.alternate_artist_name',
+  add_date: 'library.add_date',
+  date_lost: 'library.date_lost',
+  date_found: 'library.date_found',
   code_number: 'library.code_number',
   code_volume_letters: 'library.code_volume_letters',
   legacy_release_id: 'library.legacy_release_id',
@@ -356,6 +366,11 @@ export const library_identity_source = {
   external_id: 'library_identity_source.external_id',
 };
 export const library_artist_view = {
+  // BS#3741: the matcher's flag-off test reads the all-field predicate's columns.
+  id: 'library_artist_view.id',
+  artist_name: 'library_artist_view.artist_name',
+  album_title: 'library_artist_view.album_title',
+  label: 'library_artist_view.label',
   on_streaming: 'library_artist_view.on_streaming',
   artist_id: 'library_artist_view.artist_id',
   code_volume_letters: 'library_artist_view.code_volume_letters',
