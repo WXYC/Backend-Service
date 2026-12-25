@@ -1,8 +1,10 @@
 {
   "name": "@wxyc/library-track-index",
-  "job-type": "one-shot",
+  "job-type": "cron",
+  "cron-schedule": "37 13 * * *",
+  "cron-memory": "512m",
   "version": "1.0.0",
-  "description": "WXYC one-shot (BS#3752, BS#3753): reads each library record's pinned Discogs tracklist from LML and fills the track search tables; --dry-run only counts.",
+  "description": "WXYC nightly cron: reads each library record's pinned Discogs tracklist from LML, fills the track search tables and deletes the rows of removed pins; --dry-run only counts.",
   "type": "module",
   "main": "./dist/job.js",
   "scripts": {

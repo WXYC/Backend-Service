@@ -6,7 +6,8 @@
  * and `write.cjs`) through `@wxyc/database`'s postgres-js driver. The unit suite
  * backs `db` with in-memory tables; only a real planner shows that the generated
  * SQL reads `legacy_release_id`, filters, orders and pages as intended, that the
- * upserts and `to_tsvector` run, and that a second run leaves every row alone.
+ * upserts, deletes, row locks and `to_tsvector` run, and that a second run
+ * leaves every row alone.
  *
  * Rebuild after editing either file (`npm run build --workspace=@wxyc/library-track-index`).
  */
@@ -24,6 +25,8 @@ const { runWritePass } = require(path.join(distDir, 'write.cjs'));
 const { writeTrackRows } = require(path.join(distDir, 'query.cjs'));
 
 const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
+/** A counting pass that passes both floors against the handful of rows a test stores. */
+const HEALTHY = { pins: 100, pins_with_tracks: 100, pins_outside_cache: 0 };
 /** Above every seeded and minted legacy id, so the cursor isolates this spec's rows. */
 const BASE = 1_900_000_000;
 
@@ -135,8 +138,8 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
       [BASE_WRITE + 1, pin('la paradoja', ['Juana Molina'])],
       [BASE_WRITE + 2, pin(null)],
     ]);
-    first = { counts: await runWritePass(lookup, 500, log), rows: await snapshot([tracked, empty]) };
-    second = { counts: await runWritePass(lookup, 500, log), rows: await snapshot([tracked, empty]) };
+    first = { counts: await runWritePass(lookup, 500, log, HEALTHY), rows: await snapshot([tracked, empty]) };
+    second = { counts: await runWritePass(lookup, 500, log, HEALTHY), rows: await snapshot([tracked, empty]) };
   });
 
   afterAll(async () => {
@@ -161,14 +164,25 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
   });
 
   it('writes nothing on the second run', () => {
-    expect(second.counts).toEqual({ written: 0, data_only: 0, unchanged: 2, kept: 0 });
+    expect(second.counts).toEqual({
+      written: 0,
+      data_only: 0,
+      unchanged: 2,
+      kept: 0,
+      deleted: 0,
+      held: 0,
+      record_gone: 0,
+    });
     expect(second.rows).toEqual(first.rows);
   });
 
   it('updates only library_track_data when the batch moves, and keeps a row LML returns nothing for', async () => {
-    pins = new Map([[BASE_WRITE + 1, { ...pin('la paradoja', ['Juana Molina']), source: 'md-user-1' }]]);
+    pins = new Map([
+      [BASE_WRITE + 1, { ...pin('la paradoja', ['Juana Molina']), source: 'md-user-1' }],
+      [BASE_WRITE + 2, { ...pin(null), in_cache: false }],
+    ]);
 
-    const counts = await runWritePass(lookup, 500, log);
+    const counts = await runWritePass(lookup, 500, log, HEALTHY);
     const rows = await snapshot([tracked, empty]);
 
     expect(counts).toMatchObject({ written: 0, data_only: 1 });
@@ -180,7 +194,7 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
   it('writes both rows again for a data row with no index row', async () => {
     await sql`DELETE FROM ${sql(SCHEMA)}.library_track_index WHERE library_id = ${tracked}`;
 
-    const counts = await runWritePass(lookup, 500, log);
+    const counts = await runWritePass(lookup, 500, log, HEALTHY);
     const rows = await snapshot([tracked]);
 
     expect(counts).toMatchObject({ written: 1 });
@@ -195,5 +209,168 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
     await writeTrackRows([], [{ ...row, source_batch: 'md-user-2' }]);
 
     expect(await snapshot([tracked])).toMatchObject({ data: [], index: [] });
+  });
+});
+
+describe('BS#3754 library-track-index floors and deletes (REAL statements, real PG)', () => {
+  const BASE_DELETE = BASE + 20_000;
+  let sql;
+  let ids;
+  let pins;
+  let lines;
+
+  const pin = (title, artistCredits = []) => ({
+    discogs_release_id: 55,
+    source: 'alex-l-2026',
+    in_cache: true,
+    tracks: [{ sequence: 1, position: 'A1', title, artist_credits: artistCredits }],
+  });
+  const answer = (legacyIds) => legacyIds.map((id) => ({ legacy_release_id: id, pin: pins.get(id) ?? null }));
+  const lookup = async (legacyIds) => answer(legacyIds);
+  const log = (level, step, message, extra) => lines.push({ step, ...extra });
+  const run = (counts = HEALTHY, using = lookup, pageSize = 500) => runWritePass(using, pageSize, log, counts);
+
+  const stored = async () => ({
+    data: await sql`
+      SELECT library_id, discogs_release_id, tracks, xmin::text AS xmin
+      FROM ${sql(SCHEMA)}.library_track_data WHERE library_id IN ${sql(ids)} ORDER BY library_id
+    `,
+    index: await sql`
+      SELECT library_id, search_doc::text AS search_doc, xmin::text AS xmin
+      FROM ${sql(SCHEMA)}.library_track_index WHERE library_id IN ${sql(ids)} ORDER BY library_id
+    `,
+  });
+  const storedIds = async () => {
+    const { data, index } = await stored();
+    return { data: data.map((r) => r.library_id), index: index.map((r) => r.library_id) };
+  };
+  const both = (...expected) => ({ data: expected, index: expected });
+
+  beforeAll(() => {
+    sql = getTestDb();
+  });
+
+  /** Three indexed records, each with its own pin. */
+  beforeEach(async () => {
+    lines = [];
+    ids = [];
+    pins = new Map();
+    for (const [i, title] of ['la paradoja', 'Back, Baby', 'eras'].entries()) {
+      const legacyReleaseId = BASE_DELETE + i + 1;
+      const [row] = await sql`
+        INSERT INTO ${sql(SCHEMA)}.library
+          (artist_id, genre_id, format_id, album_title, code_number, legacy_release_id)
+        VALUES (1, 11, 1, ${'b3754-track-index-' + legacyReleaseId}, 9999, ${legacyReleaseId})
+        RETURNING id
+      `;
+      ids.push(row.id);
+      pins.set(legacyReleaseId, pin(title));
+    }
+    await run();
+    lines = [];
+  });
+
+  afterEach(async () => {
+    await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(ids)}`;
+  });
+
+  it('deletes both rows of a record whose pin is gone, and leaves the others alone', async () => {
+    const before = await stored();
+    pins.delete(BASE_DELETE + 2);
+
+    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 });
+    expect(await stored()).toEqual({
+      data: [before.data[0], before.data[2]],
+      index: [before.index[0], before.index[2]],
+    });
+  });
+
+  it('writes and deletes nothing below the pass floor', async () => {
+    const before = await stored();
+    pins.delete(BASE_DELETE + 2);
+    pins.set(BASE_DELETE + 3, pin('retitled'));
+
+    await expect(run({ pins: 100, pins_with_tracks: 98, pins_outside_cache: 0 })).rejects.toThrow(/pass floor/);
+    expect(await stored()).toEqual(before);
+  });
+
+  it('writes but deletes nothing below the count floor', async () => {
+    pins.delete(BASE_DELETE + 2);
+    pins.set(BASE_DELETE + 3, pin('retitled'));
+
+    await expect(run({ pins: 2, pins_with_tracks: 2, pins_outside_cache: 0 })).rejects.toThrow(
+      /count floor held 1 delete.*2 pins.*previous 3/
+    );
+    expect(await storedIds()).toEqual(both(...ids));
+    expect((await stored()).index[2].search_doc).toBe("'retitled':1");
+  });
+
+  it('holds the deletes when no row named a release before the run', async () => {
+    await sql`UPDATE ${sql(SCHEMA)}.library_track_data SET discogs_release_id = NULL WHERE library_id IN ${sql(ids)}`;
+    pins.clear();
+
+    expect(await run()).toMatchObject({ deleted: 0, held: 3 });
+    expect(await storedIds()).toEqual(both(...ids));
+  });
+
+  it('keeps a record that got a pin during the run', async () => {
+    const legacyReleaseId = BASE_DELETE + 2;
+    pins.delete(legacyReleaseId);
+    let asked = 0;
+    const pinnedAgain = async (legacyIds) => {
+      if (legacyIds.includes(legacyReleaseId) && ++asked === 2) {
+        pins.set(legacyReleaseId, pin('Back, Baby'));
+      }
+      return answer(legacyIds);
+    };
+
+    expect(await run(HEALTHY, pinnedAgain)).toMatchObject({ deleted: 0, kept: 1 });
+    expect(asked).toBe(2);
+    expect(await storedIds()).toEqual(both(...ids));
+  });
+
+  it('skips and counts a library record deleted between the read and the write', async () => {
+    pins.set(BASE_DELETE + 1, pin('retitled'));
+    pins.set(BASE_DELETE + 2, pin('retitled'));
+    const deletedMidRun = async (legacyIds) => {
+      if (legacyIds.includes(BASE_DELETE + 2)) {
+        await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id = ${ids[1]}`;
+      }
+      return answer(legacyIds);
+    };
+
+    expect(await run(HEALTHY, deletedMidRun)).toMatchObject({ written: 1, record_gone: 1 });
+    expect(await storedIds()).toEqual(both(ids[0], ids[2]));
+  });
+
+  it('deletes nothing when a late page fails', async () => {
+    pins.delete(BASE_DELETE + 1);
+    // A page size that ends the first page on the second record, so the third is on a later one.
+    const [{ pageSize }] = await sql`
+      SELECT count(*)::int AS "pageSize" FROM ${sql(SCHEMA)}.library
+      WHERE discogs_unavailable = false AND legacy_release_id <= ${BASE_DELETE + 2}
+    `;
+    const failsLate = async (legacyIds) => {
+      if (legacyIds.includes(BASE_DELETE + 3)) {
+        throw new Error('socket hang up');
+      }
+      return answer(legacyIds);
+    };
+
+    await expect(run(HEALTHY, failsLate, pageSize)).rejects.toThrow('socket hang up');
+    expect(await storedIds()).toEqual(both(...ids));
+  });
+
+  it('indexes a record whose text is over the tsvector limit, and names it in the log', async () => {
+    const credit = Array.from({ length: 200_000 }, (_, i) => `w${i}`).join(' ');
+    // The statement the cap protects: uncapped, this text is refused.
+    await expect(sql`SELECT to_tsvector('simple', ${credit})`).rejects.toMatchObject({ code: '54000' });
+    pins.set(BASE_DELETE + 1, pin('eras', [credit]));
+
+    expect(await run()).toMatchObject({ written: 1 });
+    expect(lines).toContainEqual({ step: 'text_capped', library_id: ids[0], legacy_release_id: BASE_DELETE + 1 });
+    const { data, index } = await stored();
+    expect(data[0].tracks[0].artist_credits[0]).toHaveLength(credit.length);
+    expect(index[0].search_doc).toContain("'w100'");
   });
 });
