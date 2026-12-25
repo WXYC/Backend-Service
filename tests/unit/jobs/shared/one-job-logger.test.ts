@@ -109,6 +109,7 @@ const BATCH_1_JOBS = [
   'concerts-artist-resolver',
   'flowsheet-no-match-recheck',
   'flowsheet-metadata-backfill',
+  'library-track-index',
 ];
 
 describe('no direct Sentry captures in the migrated jobs', () => {
