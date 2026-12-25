@@ -377,6 +377,7 @@ export const library_artist_view = {
   artist_id: 'library_artist_view.artist_id',
   code_volume_letters: 'library_artist_view.code_volume_letters',
   code_comp_letter: 'library_artist_view.code_comp_letter',
+  rotation_bin: 'library_artist_view.rotation_bin',
   genre_id: 'library_artist_view.genre_id',
   card_id: 'library_artist_view.card_id',
   card_bin: 'library_artist_view.card_bin',

@@ -4,14 +4,14 @@
  * The flag is a process-wide env var, and turning it on for the CI backend would change every other catalog spec, so
  * the spec runs the real `searchLibrary` here against the same database instead.
  *
- * Usage: `tsx run-shared-matcher-search.ts <JSON array of { q, page?, limit? }>`. Prints one
+ * Usage: `tsx run-shared-matcher-search.ts <JSON array of { q, and any other `searchLibrary` params }>`. Prints one
  * `SEARCH_RESULT:[{ total, rows: [{ id, rotation_bin }] }]` line, one entry per query.
  */
 
 import { closeDatabaseConnection } from '@wxyc/database';
 import { searchLibrary } from '../../apps/backend/services/library-search.service.js';
 
-type Query = { q: string; page?: number; limit?: number };
+type Query = Partial<Parameters<typeof searchLibrary>[0]> & { q: string };
 
 const main = async (): Promise<void> => {
   const queries = JSON.parse(process.argv[2]) as Query[];

@@ -38,6 +38,12 @@ async function statementsFor(q: string, overrides: Partial<Parameters<typeof sea
   return execute.mock.calls.map((call) => renderSql(call[0]));
 }
 
+/** Answers `validateEnumFilters`' read of the known genre and format names. */
+const knownEnums = () =>
+  db.select.mockReturnValue({
+    from: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([{ name: 'Rock' }, { name: 'cd' }]),
+  });
+
 describe('shared catalog matcher', () => {
   const originalFlag = process.env.CATALOG_SHARED_MATCHER_ENABLED;
   const originalAlias = process.env.CATALOG_SEARCH_ALIAS_ENABLED;
@@ -168,52 +174,12 @@ describe('shared catalog matcher', () => {
       expect(data).toMatch(/ORDER BY id ASC, CASE[^]*rotation_bin[^]*END ASC/);
     });
 
-    it('orders by level, then album order', async () => {
-      const [data] = await statementsFor('Juana Molina');
-
-      expect(data).toContain(
-        'ORDER BY matched.level ASC, library.album_title ASC, library.artist_name ASC, library.id ASC'
-      );
-      expect(data).toContain('ORDER BY page_level ASC, page_album ASC, page_artist ASC, id ASC');
-    });
-
     it('counts and pages only records that hold the genre membership the view joins', async () => {
       const statements = await statementsFor('Juana Molina');
 
       for (const sql of statements.slice(0, 2)) {
         expect(sql).toContain('genre_artist_crossreference.genre_id = library.genre_id');
       }
-    });
-
-    it.each([
-      ['sort=artist', { sort: 'artist' }],
-      ['sort=plays', { sort: 'plays' }],
-      ['sort=date', { sort: 'date' }],
-      ['order=desc', { order: 'desc' }],
-      ['on_streaming', { on_streaming: true }],
-      ['missing=false', { missing: false }],
-      ['missing=true', { missing: true }],
-      ['genres', { genres: ['Rock'] }],
-      ['formats', { formats: ['cd'] }],
-      ['rotation_bins', { rotation_bins: ['H'] }],
-    ] as const)('keeps a request with %s on the view query, unchanged', async (_label, overrides) => {
-      // `validateEnumFilters` reads the known genre and format names.
-      db.select.mockReturnValue({
-        from: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([{ name: 'Rock' }, { name: 'cd' }]),
-      });
-      // Compares the unrendered statements: the drizzle mock's `inArray` has no SQL text.
-      const callsFor = async () => {
-        execute.mockReset();
-        execute.mockResolvedValue([]);
-        await searchLibrary({ ...BASE, q: 'Juana Molina', ...(overrides as object) });
-        return JSON.stringify(execute.mock.calls);
-      };
-      const flagOn = await callsFor();
-      delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
-      resetSharedMatcherConfig();
-
-      expect(flagOn).toBe(await callsFor());
-      expect(flagOn).not.toContain('MATERIALIZED');
     });
 
     it('falls through to the unchanged query path when the match finds nothing', async () => {
@@ -229,13 +195,103 @@ describe('shared catalog matcher', () => {
       expect(statements.slice(2)).toEqual(flagOff);
     });
 
-    it('does not route an empty query through the matcher', async () => {
-      const flagOn = await statementsFor('');
+    it.each<[string, Partial<Parameters<typeof searchLibrary>[0]>]>([
+      ['no filter', {}],
+      ['on_streaming', { on_streaming: true }],
+      ['missing', { missing: true }],
+      ['genres', { genres: ['Rock'] }],
+      ['formats', { formats: ['cd'] }],
+      ['rotation_bins', { rotation_bins: ['H'] }],
+    ])('does not route an empty query with %s through the matcher', async (_label, overrides) => {
+      knownEnums();
+      const calls = async () => {
+        execute.mockReset();
+        execute.mockResolvedValue([]);
+        await searchLibrary({ ...BASE, q: '', ...overrides });
+        return JSON.stringify(execute.mock.calls);
+      };
+      const flagOn = await calls();
       delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
       resetSharedMatcherConfig();
 
-      expect(flagOn).toEqual(await statementsFor(''));
-      expect(flagOn.join('\n')).not.toContain('MATERIALIZED');
+      expect(flagOn).toBe(await calls());
+      expect(flagOn).not.toContain('MATERIALIZED');
+    });
+  });
+
+  describe('flag on, filters and sorts', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+      knownEnums();
+    });
+
+    // The matcher's data and count statements only: the fallback view query's `inArray` has no SQL text in the mock.
+    const flat = async (overrides: object, q = 'Juana') => {
+      execute.mockReset();
+      execute.mockResolvedValue([]);
+      await searchLibrary({ ...BASE, q, ...overrides });
+      return execute.mock.calls.slice(0, 2).map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
+    };
+    const missing =
+      'library.date_lost IS NOT NULL AND (library.date_found IS NULL OR library.date_found < library.date_lost)';
+    const active = '(rotation.kill_date IS NULL OR rotation.kill_date > CURRENT_DATE)';
+
+    it.each([
+      [{ on_streaming: true }, 'library.on_streaming = true'],
+      [{ on_streaming: false }, 'library.on_streaming = false'],
+      [{ missing: true }, `AND ${missing}`],
+      [{ missing: false }, `NOT (${missing})`],
+      [{ genres: ['Rock'] }, 'library.genre_id IN (SELECT genres.id FROM WHERE genres.genre_name IN (Rock))'],
+      [{ formats: ['cd'] }, 'library.format_id IN (SELECT format.id FROM WHERE format.format_name IN (cd))'],
+      [
+        { rotation_bins: ['H', 'S'] },
+        `EXISTS (SELECT 1 FROM WHERE rotation.album_id = library.id AND rotation.rotation_bin IN (H, S) AND ${active})`,
+      ],
+    ])('%j bounds the page and the count with %s', async (overrides, predicate) => {
+      for (const q of ['Juana', 'artist:Juana', 'NOT artist:Juana']) {
+        const [data, count] = await flat(overrides, q);
+
+        expect(data.slice(0, data.indexOf('LIMIT'))).toContain(predicate);
+        expect(count).toContain(predicate);
+        // outside the match, which is what NOT-only and field-only queries are
+        expect(count.indexOf(predicate)).toBeGreaterThan(count.indexOf('SELECT COUNT(*)'));
+      }
+    });
+
+    it('re-applies rotation_bins to the page join, before DISTINCT ON collapses the bins', async () => {
+      const [data] = await flat({ rotation_bins: ['S'] });
+      const [unfiltered] = await flat({});
+
+      expect(data).toContain('WHERE library_artist_view.rotation_bin IN (S) ) AS raw ORDER BY id ASC');
+      expect(unfiltered).not.toContain('library_artist_view.rotation_bin IN');
+    });
+
+    const artistName =
+      'COALESCE(library.artist_name, (SELECT artists.artist_name FROM WHERE artists.id = library.artist_id))';
+    const plays = 'COALESCE(album_plays.plays, 0)';
+
+    it.each([
+      ['artist', 'asc', artistName, 'library.album_title'],
+      ['artist', 'desc', artistName, 'library.album_title'],
+      ['album', 'asc', 'library.album_title', artistName],
+      ['album', 'desc', 'library.album_title', artistName],
+      ['plays', 'asc', plays, artistName],
+      ['plays', 'desc', plays, artistName],
+      ['date', 'asc', 'library.add_date', artistName],
+      ['date', 'desc', 'library.add_date', artistName],
+    ])('sort=%s order=%s orders within a level, on both sides of the page', async (sort, order, primary, secondary) => {
+      const [data, count] = await flat({ sort, order });
+      const direction = order.toUpperCase();
+
+      expect(data).toContain(`${primary} AS page_primary, ${secondary} AS page_secondary`);
+      expect(data).toContain(
+        `ORDER BY page_level ASC, page_primary ${direction}, page_secondary ASC, page_id ASC LIMIT`
+      );
+      expect(data).toContain(`ORDER BY page_level ASC, page_primary ${direction}, page_secondary ASC, id ASC`);
+      const join = 'LEFT JOIN ON album_plays.album_id = library.id';
+      expect(data.includes(join)).toBe(sort === 'plays');
+      expect(count).not.toContain('album_plays');
     });
   });
 
