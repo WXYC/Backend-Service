@@ -63,6 +63,16 @@ const SYNTAX_CASES = [
   ['a negated word does not affect rank', 'stereo NOT loops', ['total', 'transient', 'back']],
   ['a field term does not affect rank', 'stereo NOT artist:"Stereo Total"', ['dots', 'transient', 'back']],
   ['a word and its negation', 'eureka NOT eureka', []],
+  [
+    'NOT inside one OR branch does not exclude from another',
+    'stereo OR juana NOT loops',
+    ['doga', 'total', 'son', 'dots', 'transient', 'back'],
+  ],
+  [
+    'a NOT-only branch beside a word branch',
+    'transient OR NOT artist:Stereolab',
+    ['back', 'doga', 'eureka', 'moon', 'total', 'love', 'son', 'transient', 'drift'],
+  ],
   ['a branch of ignored words is removed', 'Stereolab OR &', ['dots', 'transient']],
   ['only NOT terms', 'NOT artist:Stereolab', ['back', 'doga', 'eureka', 'moon', 'total', 'love', 'son', 'drift']],
   [
@@ -180,6 +190,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       const off = probeKeys(syntaxOff[index]);
 
       expect(on).toEqual(expected);
+      for (const answer of [syntaxOn[index], syntaxOff[index]]) expect(answer.total).toBe(answer.rows.length);
       expect({
         onlyOn: on.filter((key) => !off.includes(key)).sort(),
         onlyOff: off.filter((key) => !on.includes(key)).sort(),

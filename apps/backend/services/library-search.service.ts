@@ -245,14 +245,10 @@ const SECONDARY_SORT_UNQUALIFIED: Record<CatalogSort, SQL> = {
 export const MIN_CASCADE_QUERY_LENGTH = 4;
 export const MAX_CASCADE_CONDITIONS = 6;
 
-/** Only unqualified, unquoted, AND-ed words: no field term, quote, `NOT` or `OR`. */
-function isBareWordQuery(conditions: SearchCondition<CatalogField>[]): boolean {
-  if (conditions.length === 0) return false;
-  return conditions.every((c) => c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND');
-}
-
+/** At most {@link MAX_CASCADE_CONDITIONS} unqualified, unquoted, AND-ed words: no field term, quote, `NOT` or `OR`. */
 export function isPlainTextQuery(conditions: SearchCondition<CatalogField>[]): boolean {
-  return conditions.length <= MAX_CASCADE_CONDITIONS && isBareWordQuery(conditions);
+  if (conditions.length === 0 || conditions.length > MAX_CASCADE_CONDITIONS) return false;
+  return conditions.every((c) => c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND');
 }
 
 export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<CatalogField>[]): boolean {

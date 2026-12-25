@@ -75,7 +75,9 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
     if (condition.operator === 'OR') groups.push([]);
     groups[groups.length - 1].push(condition);
   }
-  const isWord = (c: SearchCondition<CatalogField>) => c.field === 'all' && !c.exact;
+  // A negated value holding a tab or no-break space stays one term: split, it would exclude each word on its own.
+  const isWord = (c: SearchCondition<CatalogField>) =>
+    c.field === 'all' && !c.exact && !(c.negated && /\s/.test(c.value.trim()));
   return groups
     .map((group) => {
       const words = (negated: boolean) =>
