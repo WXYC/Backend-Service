@@ -3133,7 +3133,8 @@ paths:
       parameters:
         - name: q
           in: query
-          description: 'Search query; supports artist:/album:/label: prefixes, quoted exact match, and NOT'
+          description: >-
+            Search query; supports artist:/album:/label: prefixes, quoted exact match, and NOT. While CATALOG_SHARED_MATCHER_ENABLED is on it is limited to 16 terms, added up over its OR branches, not counting ignored words or repeated bare words within a branch: a query of only bare words keeps its latest 16, and one with NOT, OR, a field or a quoted term over the limit is a 400.
           schema:
             type: string
         - name: page
@@ -3216,7 +3217,16 @@ paths:
                   totalPages:
                     type: integer
         '400':
-          description: Invalid query parameter
+          description: >-
+            Invalid query parameter, or, while CATALOG_SHARED_MATCHER_ENABLED is on, a q with NOT, OR, a field or a quoted term that holds more than 16 terms.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: A search can have at most 16 words or terms. Shorten it and try again.
 
   /library/{id}:
     patch:
