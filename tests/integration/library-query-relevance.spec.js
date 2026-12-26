@@ -1,5 +1,6 @@
 /**
- * What `sort=relevance` returns, against Postgres: level first, then exact-word rank, word-start rank, plays and id.
+ * What `sort=relevance` returns, against Postgres: level first, then names equal to a query of bare words, exact-word
+ * rank, word-start rank, plays and id.
  * The SQL it emits is pinned in tests/unit/services/library-shared-matcher.test.ts.
  */
 const { getTestDb } = require('../utils/db');
@@ -27,12 +28,17 @@ const PROBES = [
 ];
 
 // `prattle` ties `pitch` on the exact-word rank and beats it on the word-start rank; `crowd` beats `pitch` on the
-// word-start rank and loses to it on the exact-word one.
+// word-start rank and loses to it on the exact-word one. `crowd` and `title` are albums named exactly `Pratt`.
 const PRATT = ['prattle', 'pitch', 'signs', 'back', 'crowd', 'title', 'start', 'middle'];
+const NAMED_PRATT_FIRST = ['crowd', 'title', 'prattle', 'pitch', 'signs', 'back', 'start', 'middle'];
 
 // [rule, query, expected probes in result order]
 const CASES = [
-  ['exact name, then start of word, then mid-word; scores beat plays, plays then id break ties', 'pratt', PRATT],
+  [
+    'exact name, then start of word, then mid-word; scores beat plays, plays then id break ties',
+    'pratt',
+    NAMED_PRATT_FIRST,
+  ],
   ['a level-3 record scores 0 even when some words are whole', 'juana molina doga', ['neither', 'partial']],
   ['an OR query takes the highest score over its branches', 'stereolab OR cat', ['both', 'dots', 'second']],
   ['a field-only query orders by plays, then id', 'artist:"Jessica Pratt"', ['pitch', 'signs', 'prattle', 'back']],

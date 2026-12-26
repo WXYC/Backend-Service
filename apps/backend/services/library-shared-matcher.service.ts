@@ -8,7 +8,8 @@
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1.
  *   2. Filter, order, page and count on `library`. A sort reorders records within a level, never across levels.
- *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}).
+ *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}), and for a query of bare words
+ *      it first puts level 1 names equal to the whole query (see {@link nameGroup}).
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
@@ -190,6 +191,23 @@ function branchScores(words: string[], level: SQL): SQL {
   return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
 }
 
+/** A name or query with its case and punctuation removed, or NULL when nothing is left, so that two never equal. */
+const withoutPunctuation = (text: SQL): SQL =>
+  sql`NULLIF(btrim(regexp_replace(regexp_replace(lower(${text}), '[[:punct:]]+', '', 'g'), '[[:space:]]{2,}', ' ', 'g')), '')`;
+
+/**
+ * Where a level 1 record sorts under `relevance`, ahead of the scores: 1 when its artist name, album title or
+ * alternate artist name equals the whole query ignoring case, 2 when it does so once punctuation is ignored on both
+ * sides, 3 otherwise, as is every later level. SQL does both sides of each comparison, so they cannot disagree.
+ */
+function nameGroup(wholeQuery: string): SQL {
+  const query = sql`${wholeQuery}::text`;
+  const names = [library.artist_name, library.album_title, library.alternate_artist_name].map((name) => sql`${name}`);
+  const equalsName = (normalize: (text: SQL) => SQL) =>
+    sql`${normalize(query)} IN (${sql.join(names.map(normalize), sql`, `)})`;
+  return sql`CASE WHEN matched.level > 1 THEN 3 WHEN ${equalsName((text) => sql`lower(${text})`)} THEN 1 WHEN ${equalsName(withoutPunctuation)} THEN 2 ELSE 3 END`;
+}
+
 /**
  * The `matched(id, level)` CTE chain. `MATERIALIZED`, or Postgres may inline it into the view join. `scored` adds
  * `exact_score` and `album_score`, each the highest over the branches the record matches.
@@ -275,6 +293,13 @@ export async function searchFlatFirst(
   if (sort === 'relevance') {
     columns = sql`matched.exact_score AS page_exact, matched.album_score AS page_album, ${PLAYS_KEY} AS page_plays`;
     keys = sql`page_exact DESC, page_album DESC, page_plays DESC`;
+    // Names are compared with the query as typed, and only for bare words: field, quoted and negated terms never
+    // affect rank, and neither side of an `OR` is the whole query.
+    const [first, ...others] = branches;
+    if (others.length === 0 && first.predicates.length === 0 && first.excluded.length === 0) {
+      columns = sql`${nameGroup(params.q.trim())} AS page_name_group, ${columns}`;
+      keys = sql`page_name_group ASC, ${keys}`;
+    }
   } else {
     const [primary, secondary] = SORT_KEYS[sort];
     columns = sql`${primary} AS page_primary, ${secondary} AS page_secondary`;

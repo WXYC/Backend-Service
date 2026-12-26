@@ -445,4 +445,134 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
     expect([first.total, second.total, beyond.total]).toEqual([all.total, all.total, all.total]);
     expect(beyond.rows).toEqual([]);
   });
+
+  // Declared last: these records would otherwise turn up in the tables above.
+  describe('relevance puts names equal to the whole query first on the top level', () => {
+    // [key, artist, album, alternate artist name, plays]. Each well-played record would lead on plays alone.
+    const RECORDS = [
+      ['tunes', 'Stereolab', 'Aluminum Tunes', null, 0],
+      ['tunesMore', 'Stereolab', 'Aluminum Tunes Revisited', null, 6],
+      ['gutierrez', 'Hermanos Gutiérrez', 'El Bueno y el Malo', null, 1],
+      ['gutierrezPlayed', 'Hermanos Gutiérrez', 'Sonido Cósmico', null, 2],
+      ['gutierrezBand', 'Hermanos Gutiérrez Band', 'Hoy Como Ayer', null, 6],
+      ['yanya', 'Cat Power', 'Speed Trials', 'Nilüfer Yanya', 0],
+      ['yanyaBand', 'Cat Power', 'Speed Trials Live', 'Nilüfer Yanya Band', 6],
+      ['tPlusPlus', 'T++', 'Wireless', null, 0],
+      ['justT', 'Jessica Pratt', 'T', null, 2],
+      ['tBird', 'Jessica Pratt', 'T Bird', null, 6],
+      ['hotBare', 'Juana Molina', 'Hot', null, 0],
+      ['hotBang', 'Juana Molina', 'Hot!', null, 1],
+      ['hotRats', 'Juana Molina', 'Hot Rats', null, 6],
+      ['filed', 'Godspeed You Black Emperor!', 'Yanqui U.X.O.', null, 1],
+      ['titled', 'Stereo Total', 'Godspeed You! Black Emperor', null, 0],
+      ['tribute', 'Stereo Total', 'Tribute to Godspeed You Black Emperor', null, 6],
+      ['mount', 'Cat Power', 'Mount Eerie - & - Friends', null, 0],
+      ['mountMore', 'Cat Power', 'Mount Eerie Friends Again', null, 6],
+      ['bangs', '!!!', '!!!', null, 0],
+      ['questions', '???', '???', null, 6],
+    ];
+
+    // [rule, query, the keys that lead the results, in order]
+    const RELEVANCE = [
+      ['an album title', 'aluminum tunes', ['tunes', 'tunesMore']],
+      [
+        'an artist name, in any case, then the present keys',
+        'HERMANOS GUTIÉRREZ',
+        ['gutierrezPlayed', 'gutierrez', 'gutierrezBand'],
+      ],
+      ['an alternate artist name', 'nilüfer yanya', ['yanya', 'yanyaBand']],
+      ['a name with punctuation, then the same name without it', 'T++', ['tPlusPlus', 'justT']],
+      ['exact, then equal without punctuation, then the rest', 'hot', ['hotBare', 'hotBang', 'hotRats']],
+      ['punctuation in the query counts for the first group', 'hot!', ['hotBang', 'hotBare', 'hotRats']],
+      ['punctuation in different places', 'Godspeed You! Black Emperor', ['titled', 'filed', 'tribute']],
+      ['spaces left by removed punctuation collapse', 'mount eerie friends', ['mount', 'mountMore']],
+      ['a NOT term leaves the present keys alone', 'hot NOT zzz', ['hotRats', 'hotBang', 'hotBare']],
+      ['a field term leaves the present keys alone', 'hot artist:Juana', ['hotRats', 'hotBang', 'hotBare']],
+      ['an OR query leaves the present keys alone', 'hot OR zzz', ['hotRats', 'hotBang', 'hotBare']],
+    ];
+
+    const names = {};
+    const namedKeys = (answer) => {
+      const byId = new Map(Object.entries(names).map(([key, id]) => [id, key]));
+      return answer.rows.map((row) => byId.get(row.id)).filter(Boolean);
+    };
+    let relevance;
+    let byPlays;
+    let empty;
+
+    beforeAll(async () => {
+      let playOrder = 9500;
+      for (const [index, [key, artist, album, alternate, plays]] of RECORDS.entries()) {
+        if (!artistIds[artist]) {
+          const [row] = await sql.unsafe(
+            `INSERT INTO "${SCHEMA}".artists (artist_name, alphabetical_name, code_letters)
+             VALUES ($1, $1, 'ZQ') RETURNING id`,
+            [artist]
+          );
+          artistIds[artist] = row.id;
+          await sql.unsafe(
+            `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+             VALUES ($1, $2, $3)`,
+            [row.id, ROCK, 800 + index]
+          );
+        }
+        names[key] = await insertRecord(artist, ROCK, album, null, alternate, 100 + index);
+        ids[`named:${key}`] = names[key];
+        for (let play = 0; play < plays; play++) {
+          await sql.unsafe(
+            `INSERT INTO "${SCHEMA}".flowsheet (album_id, entry_type, play_order, artist_name, album_title, track_title)
+             VALUES ($1, 'track', $2, 'Juana Molina', 'probe', 'probe')`,
+            [names[key], playOrder++]
+          );
+        }
+      }
+      await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
+
+      const queries = [...RELEVANCE.map(([, q]) => q), '!!!'].map((q) => ({ q, sort: 'relevance' }));
+      relevance = search(queries, 'true');
+      byPlays = search(
+        RELEVANCE.map(([, q]) => ({ q, sort: 'plays', order: 'desc' })),
+        'true'
+      );
+      empty = search(
+        [
+          { q: '', sort: 'relevance' },
+          { q: 'hot', sort: 'relevance', limit: 1 },
+          { q: 'hot', sort: 'relevance', limit: 1, page: 1 },
+        ],
+        'true'
+      );
+    }, 300000);
+
+    test.each(RELEVANCE.map(([rule, q, expected], index) => [rule, q, expected, index]))(
+      '%s: %j -> %j',
+      (_rule, _q, expected, index) => {
+        expect(namedKeys(relevance[index]).slice(0, expected.length)).toEqual(expected);
+      }
+    );
+
+    test('the name groups change neither the records nor the total', () => {
+      for (const [index] of RELEVANCE.entries()) {
+        expect(namedKeys(relevance[index]).sort()).toEqual(namedKeys(byPlays[index]).sort());
+        expect(relevance[index].total).toBe(byPlays[index].total);
+      }
+    });
+
+    test('a column sort ignores the name groups', () => {
+      const hot = RELEVANCE.findIndex(([, q]) => q === 'hot!');
+
+      expect(namedKeys(byPlays[hot])).toEqual(['hotRats', 'hotBang', 'hotBare']);
+    });
+
+    test('pages are consecutive slices of the grouped order', () => {
+      const all = relevance[RELEVANCE.findIndex(([, q]) => q === 'hot')];
+      const [, first, second] = empty;
+
+      expect([...first.rows, ...second.rows]).toEqual(all.rows.slice(0, 2));
+    });
+
+    test('a query with no letter or digit compares no name', () => {
+      expect(relevance[RELEVANCE.length]).toEqual(empty[0]);
+    });
+  });
 });
