@@ -40,6 +40,7 @@ import {
 } from '../services/library-filing.service.js';
 import type { LibraryFilingRequestBody, NewArtistRequest } from '../services/library-filing.service.js';
 import * as librarySearchService from '../services/library-search.service.js';
+import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
 import type { CatalogSort, CatalogOrder } from '../services/library-search.service.js';
 import { checkStreamingAvailability, isLmlConfigured } from '@wxyc/lml-client';
 import { lmlLookupCoordinator } from '../services/lml/index.js';
@@ -3896,7 +3897,7 @@ type LibraryQueryParams = {
   rotation_bins?: string;
 };
 
-const VALID_CATALOG_SORTS: CatalogSort[] = ['artist', 'album', 'plays', 'date'];
+const VALID_CATALOG_SORTS: CatalogSort[] = ['artist', 'album', 'plays', 'date', 'relevance'];
 const VALID_CATALOG_ORDERS: CatalogOrder[] = ['asc', 'desc'];
 // Also reused by `getArtistReleases` (BS#2156) above -- module-level consts
 // are in scope regardless of declaration order, and the two endpoints share
@@ -3956,7 +3957,8 @@ export const ARTWORK_WARM_MAX_ROWS = 5;
  * /library/` and `GET /library/search` use. Offset-paginated
  * (`page`/`limit`, default limit 50, max 100 — see `DEFAULT_LIMIT` /
  * `MAX_LIMIT` above); sortable by `artist` | `album` | `plays` | `date` in
- * either `order`; filterable by `on_streaming`, `missing`,
+ * either `order`, or by `relevance`, which ignores `order` and is the default
+ * while `CATALOG_SHARED_MATCHER_ENABLED` is on (`album` otherwise); filterable by `on_streaming`, `missing`,
  * `genres`/`genre`, `formats`/`format`, and `rotation_bins`.
  *
  * Ranking/filter semantics live in `librarySearchService.searchLibrary`
@@ -4012,7 +4014,7 @@ export const searchLibraryQueryEndpoint: RequestHandler<object, unknown, unknown
     throw new WxycError(`limit must not exceed ${MAX_LIMIT}`, 400);
   }
 
-  let sort: CatalogSort = 'album';
+  let sort: CatalogSort = getCatalogSharedMatcherConfig().enabled ? 'relevance' : 'album';
   if (req.query.sort !== undefined) {
     if (!VALID_CATALOG_SORTS.includes(req.query.sort as CatalogSort)) {
       throw new WxycError(`sort must be one of: ${VALID_CATALOG_SORTS.join(', ')}`, 400);

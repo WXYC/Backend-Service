@@ -32,6 +32,7 @@ jest.mock('@sentry/node', () => ({
 
 import { searchLibrary } from '../../../apps/backend/services/library-search.service';
 import { resetConfig as resetCatalogSearchAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
+import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 
 const PARAMS = {
   q: 'Thee Oh Sees',
@@ -366,5 +367,43 @@ describe('searchLibrary — alias-only rows sort after real matches in the merge
     const { results } = await searchLibrary(PARAMS);
 
     expect(results.map((r) => r.id)).toEqual([98, 99]);
+  });
+});
+
+describe('searchLibrary — sort=relevance over fallback rows', () => {
+  const originalMatcher = process.env.CATALOG_SHARED_MATCHER_ENABLED;
+  const originalAlias = process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+    delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+    resetSharedMatcherConfig();
+    resetCatalogSearchAliasConfig();
+    db.execute.mockReset();
+    (db.execute as unknown as jest.Mock<() => Promise<unknown[]>>).mockResolvedValue([]);
+  });
+
+  afterAll(() => {
+    if (originalMatcher === undefined) delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+    else process.env.CATALOG_SHARED_MATCHER_ENABLED = originalMatcher;
+    if (originalAlias === undefined) delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+    else process.env.CATALOG_SEARCH_ALIAS_ENABLED = originalAlias;
+    resetSharedMatcherConfig();
+    resetCatalogSearchAliasConfig();
+  });
+
+  it.each(['asc', 'desc'] as const)('sorts by plays, highest first, then id, with order=%s', async (order) => {
+    mockRunCatalogTrackSearchCascade.mockResolvedValue([
+      cascadeRow({ id: 5, plays: null, album_title: 'Aluminum Tunes' }),
+      cascadeRow({ id: 4, plays: 0, album_title: 'Dots and Loops' }),
+      cascadeRow({ id: 3, plays: 2, album_title: 'Peng!' }),
+      cascadeRow({ id: 2, plays: 9, album_title: 'Sound-Dust' }),
+      cascadeRow({ id: 1, plays: 2, album_title: 'Margerine Eclipse' }),
+    ]);
+
+    const { results } = await searchLibrary({ ...PARAMS, sort: 'relevance', order });
+
+    expect(results.map((r) => r.id)).toEqual([2, 1, 3, 4, 5]);
   });
 });
