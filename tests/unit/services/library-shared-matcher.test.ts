@@ -562,7 +562,14 @@ describe('shared catalog matcher', () => {
       ['OR', (count) => `${phrase(count - 1)} OR Stereolab`],
       ['a field', (count) => `${phrase(count - 1)} artist:Stereolab`],
       ['a quoted', (count) => `${phrase(count - 1)} "Cat Power"`],
-      ['a repeated field', (count) => Array<string>(count).fill('artist:Stereolab').join(' ')],
+      [
+        'only field',
+        (count) =>
+          words
+            .slice(0, count)
+            .map((w) => `artist:${w}`)
+            .join(' '),
+      ],
     ];
 
     it.each(uncuttable)('accepts 16 terms that include %s term', async (_label, q) => {
@@ -585,6 +592,56 @@ describe('shared catalog matcher', () => {
       ['repeats and ignored words inside a branch', `${theOr(15)} OR Cat cat & NOT - NOT &`],
     ])('accepts %s', async (_label, q) => {
       await expect(statementsFor(q)).resolves.not.toHaveLength(0);
+    });
+
+    it.each([
+      ['a field term repeated in another case', 'artist:Cat artist:CAT'],
+      ['a quoted term repeated in another case', '"Cat Power" "cat power"'],
+      ['a negated field term repeated', 'NOT label:Sonamos NOT label:sonamos'],
+    ])('counts %s once within a branch', async (_label, repeated) => {
+      const [data] = await statementsFor(`${phrase(15)} ${repeated}`);
+      const [once] = await statementsFor(`${phrase(15)} ${repeated.slice(0, repeated.length / 2).trim()}`);
+
+      expect(data).toBe(once);
+    });
+
+    it.each([
+      ['another field', 'artist:Cat album:Cat'],
+      ['another quoting', 'artist:Cat artist:"Cat"'],
+      ['another negation', 'artist:Cat NOT artist:Cat'],
+      ['a word both required and negated', 'Cat NOT Cat'],
+    ])('keeps two terms apart by %s', async (_label, pair) => {
+      await expect(statementsFor(`${phrase(15)} ${pair}`)).rejects.toMatchObject(refusal);
+    });
+
+    it('accepts a long title typed into one field row, whose repeated words count once', async () => {
+      const title = 'The Album of the Soundtrack of the Trailer of the Film of Monty Python and the Holy Grail';
+      const [data] = await statementsFor(
+        title
+          .split(' ')
+          .map((word) => `album:${word}`)
+          .join(' ')
+      );
+
+      // 18 words, 11 distinct
+      expect(occurrences(data.slice(0, data.indexOf('LIMIT')), 'library.album_title ILIKE')).toBe(11);
+    });
+
+    // A cut query must not be joined to text and parsed again: these words would turn into syntax.
+    it.each([
+      ['an operator', 'stereolab\u00a0OR\u00a0dots', 'OR'],
+      ['a field prefix', 'stereolab\tartist:dots', 'artist:dots'],
+      ['an open quote', 'stereolab\u00a0"dots', '"dots'],
+    ])('keeps a word that reads as %s a word after the cut', async (_label, joined, word) => {
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+      resetAliasConfig();
+
+      const statements = await statementsFor(`${phrase(15)} ${joined}`);
+
+      expect(statements.length).toBeGreaterThan(2);
+      expect(statements[0]).not.toContain('AS branches');
+      expect(statements[2]).toContain(`library_artist_view.artist_name ILIKE %${word}% ESCAPE`);
+      expect(statements[2]).toContain('library_artist_view.artist_name ILIKE %stereolab% ESCAPE');
     });
 
     it('refuses before any database work, and as a client error that is not reported', async () => {

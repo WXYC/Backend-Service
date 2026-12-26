@@ -3134,7 +3134,7 @@ paths:
         - name: q
           in: query
           description: >-
-            Search query; supports artist:/album:/label: prefixes, quoted exact match, and NOT. While CATALOG_SHARED_MATCHER_ENABLED is on it is limited to 16 terms, added up over its OR branches, not counting ignored words or repeated bare words within a branch: a query of only bare words keeps its latest 16, and one with NOT, OR, a field or a quoted term over the limit is a 400.
+            Search query; supports artist:/album:/label: prefixes, quoted exact match, and NOT. While CATALOG_SHARED_MATCHER_ENABLED is on it is limited to 16 terms, added up over its OR branches, not counting ignored words or terms repeated within a branch: a query of only bare words keeps its latest 16, and one with NOT, OR, a field or a quoted term over the limit is a 400.
           schema:
             type: string
         - name: page
