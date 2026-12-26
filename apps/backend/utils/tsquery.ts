@@ -108,8 +108,10 @@ const TSQUERY_METACHARACTERS = /[&|!()<>:*\\"]/g;
  * A 1,500-part chain costs about 0.8 s on the 64,193-row clone, comparable to
  * `websearch_to_tsquery` on the same string, so the exposure predates this
  * builder. 16 tokens is generous for any real search phrase.
+ *
+ * Also the shared catalog matcher's term limit (`library-shared-matcher.service.ts`).
  */
-const MAX_OPERANDS = 16;
+export const MAX_OPERANDS = 16;
 
 /**
  * The two tsqueries {@link buildPrefixTsquery} derives from one tokenization.

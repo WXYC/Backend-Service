@@ -11,6 +11,8 @@
  *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}).
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
+ * A query is limited to `MAX_OPERANDS` terms (see {@link planBranches}), because each one costs a match or a scan.
+ *
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
  * 3 names substring (those three plus label). Track levels 4 and 5 are WXYC/Backend-Service#3758.
  */
@@ -32,6 +34,8 @@ import type { CatalogField, SearchCondition } from './search-parser.service.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 import { missingSql } from '../utils/library-missing.js';
+import { MAX_OPERANDS } from '../utils/tsquery.js';
+import WxycError from '../utils/error.js';
 
 /** Words with fewer letters and digits than this never match inside a word (level 3). */
 const MIN_SUBSTRING_LENGTH = 3;
@@ -59,6 +63,8 @@ export type FlatBranch = {
   excluded: string[];
   /** Field and quoted terms, negated or not, as predicates on `library`. */
   predicates: SQL[];
+  /** Set when the term limit cut a bare-word query: the caller must search `words` everywhere, fallbacks included. */
+  cut?: true;
 };
 
 const FLAT_COLUMNS: Record<CatalogField, Column> = {
@@ -81,6 +87,12 @@ function termPredicate({ field, value, exact, negated }: SearchCondition<Catalog
  * Parsed conditions as `OR` branches (`AND` binds tighter). Ignored and repeated words are dropped per branch and
  * polarity (see {@link normalizeQueryWords}), and a branch with nothing left is removed rather than matching every
  * record. An empty result means the query behaves as an empty one.
+ *
+ * A query of bare words joined by `AND` keeps its latest `MAX_OPERANDS` words, marked `cut`. Any other query is never
+ * cut, since dropping a term would change which records it means: the terms of all its branches are added up, so a
+ * word in two branches counts twice.
+ *
+ * @throws {WxycError} 400 when a query with `NOT`, `OR`, a field or a quoted term holds more than `MAX_OPERANDS` terms.
  */
 export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatBranch[] {
   const groups: SearchCondition<CatalogField>[][] = [[]];
@@ -91,7 +103,7 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
   // A negated value holding a tab or no-break space stays one term: split, it would exclude each word on its own.
   const isWord = (c: SearchCondition<CatalogField>) =>
     c.field === 'all' && !c.exact && !(c.negated && /\s/.test(c.value.trim()));
-  return groups
+  const branches: FlatBranch[] = groups
     .map((group) => {
       const words = (negated: boolean) =>
         normalizeQueryWords(
@@ -107,6 +119,21 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
       };
     })
     .filter((b) => b.words.length + b.excluded.length + b.predicates.length > 0);
+  return limitTerms(branches, conditions.length);
+}
+
+function limitTerms(branches: FlatBranch[], conditionCount: number): FlatBranch[] {
+  const [first, ...others] = branches;
+  if (first && others.length === 0 && first.excluded.length + first.predicates.length === 0) {
+    // Repeated and ignored words count toward a cut too: the fallback query would otherwise scan once for each.
+    if (Math.max(first.words.length, conditionCount) <= MAX_OPERANDS) return branches;
+    return [{ ...first, words: first.words.slice(-MAX_OPERANDS), cut: true }];
+  }
+  const terms = branches.reduce((sum, b) => sum + b.words.length + b.excluded.length + b.predicates.length, 0);
+  if (terms > MAX_OPERANDS) {
+    throw new WxycError(`A search can have at most ${MAX_OPERANDS} words or terms. Shorten it and try again.`, 400);
+  }
+  return branches;
 }
 
 // A row whose flat name is not denormalized yet sorts by the artist's name, as the view query does.
