@@ -2,7 +2,7 @@
  * library-track-index (BS#3752, BS#3753, tracker BS#3738): fills
  * `library_track_data` and `library_track_index` under `library.id` from each
  * record's compilation rows, else its pinned Discogs tracklist, which LML serves
- * by legacy id.
+ * by legacy id, else its album metadata tracklist.
  *
  * With no arguments, which is how the nightly cron runs it, it makes two passes
  * over the whole catalog: a read-only counting pass, then the write pass

@@ -10,7 +10,14 @@
  */
 
 import { asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
-import { compilation_track_artist, db, library, library_track_data, library_track_index } from '@wxyc/database';
+import {
+  album_metadata,
+  compilation_track_artist,
+  db,
+  library,
+  library_track_data,
+  library_track_index,
+} from '@wxyc/database';
 import type { PinnedTrack, PinnedTracklist, PinnedTracklistsResult } from '@wxyc/lml-client';
 
 /**
@@ -71,7 +78,7 @@ export async function* pinnedPages(lookup: PinnedLookup, pageSize: number) {
 /** One record's row of `library_track_data`, as the job writes it. */
 export interface TrackRow {
   library_id: number;
-  source: 'compilation' | 'override';
+  source: 'compilation' | 'override' | 'album_metadata';
   /** The override batch, on `override` rows only. */
   source_batch: string | null;
   /** The pinned release, or null when the record has none. The count floor counts these. */
@@ -95,6 +102,13 @@ export const loadCompilationRows = async (libraryIds: number[], from: Executor =
     })
     .from(compilation_track_artist)
     .where(inArray(compilation_track_artist.library_id, libraryIds));
+
+/** The album metadata tracklists of these records. */
+export const loadAlbumTracklists = async (libraryIds: number[], from: Executor = db) =>
+  from
+    .select({ library_id: album_metadata.album_id, tracklist: album_metadata.tracklist })
+    .from(album_metadata)
+    .where(inArray(album_metadata.album_id, libraryIds));
 
 /**
  * What is already stored for these records, without the tracks themselves.

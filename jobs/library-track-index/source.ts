@@ -1,7 +1,8 @@
 /**
  * The rules of jobs/library-track-index, as pure functions: how each source's
  * data becomes tracks, and which row one record should hold. A record's source
- * is its compilation rows, else its pinned Discogs tracklist.
+ * is, in order, its compilation rows, its pinned Discogs tracklist and its
+ * `album_metadata` tracklist.
  */
 
 import { createHash } from 'node:crypto';
@@ -71,14 +72,29 @@ export const compilationTracks = (rows: CompilationRow[]): Map<number, Tracks> =
   return records;
 };
 
+/** An `album_metadata.tracklist` as tracks. Anything malformed is left out, and `duration` is not read. */
+export const albumTracks = (tracklist: unknown): Tracks =>
+  (Array.isArray(tracklist) ? tracklist : []).flatMap((element: unknown) => {
+    const { title, position, artists } = (element ?? {}) as Record<string, unknown>;
+    const name = text(title);
+    const credits = Array.isArray(artists) ? artists.filter((artist) => text(artist) !== null) : [];
+    return name === null ? [] : [toTrack(name, text(position), credits as string[])];
+  });
+
 /** Everything known about one record. `pin` is null for a flagged record, which is not asked about. */
 export interface Known {
   library_id: number;
   flagged: boolean;
   pin: PinnedTracklist | null;
   compilation: Tracks;
+  /** Empty unless `usesAlbum`: no other record's tracklist is read. */
+  album: Tracks;
   stored?: Pick<StoredRow, 'source' | 'discogs_release_id' | 'fingerprint'>;
 }
+
+/** The record's album metadata tracklist is its source: no compilation rows, no pin, no flag. */
+export const usesAlbum = ({ flagged, pin, compilation }: Pick<Known, 'flagged' | 'pin' | 'compilation'>): boolean =>
+  !flagged && !pin && compilation.length === 0;
 
 /** The stored row rests on a pin that LML no longer returns. */
 export const pinLost = ({ flagged, pin, stored }: Known): boolean =>
@@ -95,7 +111,7 @@ export interface Verdict {
 
 /** The row one record should hold. `mayDropPin` is true once the floors allow acting on a lost pin. */
 export const decide = (known: Known, mayDropPin: boolean): Verdict => {
-  const { library_id, flagged, pin, compilation, stored } = known;
+  const { library_id, flagged, pin, compilation, album, stored } = known;
   const later = pinLost(known) && !mayDropPin ? true : undefined;
   const cached = pin?.in_cache ? pin : null;
   const storedRelease = stored?.discogs_release_id ?? null;
@@ -119,12 +135,12 @@ export const decide = (known: Known, mayDropPin: boolean): Verdict => {
     return { later, row: row('compilation', compilation, release) };
   }
   if (later) {
-    // Removed compilation tracks go at once; the release stays until the pin may be dropped.
+    // Removed compilation tracks go at the second visit; the release stays until the pin may be dropped.
     return { later, row: stored?.source === 'compilation' ? row('override', [], storedRelease) : undefined };
   }
   // A flagged record ends here too: it is never asked about, so it has no pin.
   if (!pin) {
-    return { row: null };
+    return { row: usesAlbum(known) && album.length > 0 ? row('album_metadata', album) : null };
   }
   const tracks = (cached?.tracks ?? []).map((t) => toTrack(t.title, t.position, t.artist_credits));
   if (stored?.source === 'override') {

@@ -65,8 +65,9 @@ let table: Row[] = [];
 type Stored = Record<string, unknown>;
 type TableName = 'library_track_data' | 'library_track_index';
 
-/** `compilation_track_artist`, which the job reads and never writes. */
+/** The two source tables, which the job reads and never writes. */
 let compilationRows: Stored[] = [];
+let albumRows: Stored[] = [];
 /** Pages of `library` read in the current test. */
 let pageReads = 0;
 
@@ -157,11 +158,17 @@ const select = (fields: Record<string, string>) => {
       })
     );
   const chain = {
-    from: (source: { library_id?: string }) => {
-      if (source.library_id === 'compilation_track_artist.library_id') {
+    from: (source: { library_id?: string; album_id?: string }) => {
+      const read =
+        source.library_id === 'compilation_track_artist.library_id'
+          ? compilationRows
+          : source.album_id === 'album_metadata.album_id'
+            ? albumRows
+            : undefined;
+      if (read) {
         return {
           where: (condition: Condition) =>
-            Promise.resolve(compilationRows.filter((r) => matches(r as unknown as Row, condition)).map(project)),
+            Promise.resolve(read.filter((r) => matches(r as unknown as Row, condition)).map((r) => project(r))),
         };
       }
       if (source.library_id === 'library_track_data.library_id') {
@@ -253,6 +260,7 @@ beforeEach(() => {
   writes = [];
   deletes = [];
   compilationRows = [];
+  albumRows = [];
   pageReads = 0;
   process.env.LIBRARY_METADATA_URL = 'http://lml.test:8000';
   process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED = 'true';
@@ -1097,6 +1105,35 @@ const uncompile = (library_id: number) => {
   compilationRows = compilationRows.filter((r) => r.library_id !== library_id);
 };
 
+const undescribe = (album_id: number) => {
+  albumRows = albumRows.filter((r) => r.album_id !== album_id);
+};
+
+const describeAlbum = (album_id: number, ...titles: string[]) => {
+  undescribe(album_id);
+  albumRows.push({ album_id, tracklist: titles.map((title) => ({ title, position: 'A1', duration: '4:02' })) });
+};
+
+/** The `library.id`s asked for by each read of album metadata tracklists. */
+const tracklistReads = () => {
+  const reads: unknown[][] = [];
+  (db.select as jest.Mock).mockImplementation((fields: Record<string, string>) => {
+    const chain = select(fields);
+    if (!Object.values(fields).includes('album_metadata.tracklist')) {
+      return chain;
+    }
+    return {
+      from: (source: { album_id: string }) => ({
+        where: (condition: Condition) => {
+          reads.push(condition.inArray?.[1] ?? []);
+          return (chain.from(source) as { where: (c: Condition) => unknown }).where(condition);
+        },
+      }),
+    };
+  });
+  return reads;
+};
+
 const titles = (id: number) => (data(id)?.tracks as { title: string }[] | undefined)?.map((t) => t.title);
 
 const provenance = (id: number) => {
@@ -1133,8 +1170,11 @@ describe('library-track-index track sources', () => {
     await firstRun();
   };
 
-  it('gives a record compilation rows, then its pin, then nothing, as each is removed', async () => {
-    await catalog(() => cta(1, 'Cybele', 'A1'));
+  it('gives a record compilation rows, then its pin, then album metadata, then nothing', async () => {
+    await catalog(() => {
+      cta(1, 'Cybele', 'A1');
+      describeAlbum(1, 'Back, Baby');
+    });
     expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele']]);
     expect(searchDoc(1)).toBe('Cybele Stereolab');
 
@@ -1144,6 +1184,12 @@ describe('library-track-index track sources', () => {
     expect(searchDoc(1)).toBe('la paradoja eras');
 
     delete pins[5000];
+    await run();
+    expect(provenance(1)).toEqual(['album_metadata', null, null, ['Back, Baby']]);
+    expect(searchDoc(1)).toBe('Back, Baby');
+    expect(line('finished')).toMatchObject({ written: 1, deleted: 0, held: 0 });
+
+    undescribe(1);
     await run();
     expect(data(1)).toBeUndefined();
     expect(stored.library_track_index.has(1)).toBe(false);
@@ -1187,6 +1233,8 @@ describe('library-track-index track sources', () => {
   it('gives a flagged record its compilation rows and nothing from Discogs', async () => {
     table = [row(1, 5000, true), row(2, 5001, true), row(3, 5002)];
     cta(1, 'Cybele');
+    describeAlbum(1, 'eras');
+    describeAlbum(2, 'eras');
     pins = { 5000: album(), 5001: album(), 5002: album() };
 
     await run();
@@ -1268,6 +1316,179 @@ describe('library-track-index track sources', () => {
     await run();
 
     expect(provenance(201)).toEqual(['compilation', null, null, ['Cybele', 'eras']]);
+  });
+
+  it.each<[string, () => void]>([
+    ['is removed', () => undescribe(201)],
+    ['loses its titles', () => describeAlbum(201)],
+    ['belongs to a newly flagged record', () => flag(201)],
+    [
+      'belongs to a record that gains a pin outside the cache',
+      () => (pins[5200] = album({ in_cache: false, tracks: [] })),
+    ],
+  ])('deletes an album metadata row whose tracklist %s, although the count floor refuses', async (_name, change) => {
+    await catalog(() => describeAlbum(201, 'eras'));
+    expect(provenance(201)).toEqual(['album_metadata', null, null, ['eras']]);
+    change();
+    unpin(0, 11);
+
+    await run();
+
+    expect(data(201)).toBeUndefined();
+    expect(stored.library_track_index.has(201)).toBe(false);
+    expect(line('held')).toMatchObject({ deleted: 1, held: 11 });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('writes a changed tracklist, although the count floor refuses', async () => {
+    await catalog(() => describeAlbum(201, 'eras'));
+    describeAlbum(201, 'Cybele');
+    unpin(0, 11);
+
+    await run();
+
+    expect(provenance(201)).toEqual(['album_metadata', null, null, ['Cybele']]);
+    expect(searchDoc(201)).toBe('Cybele');
+  });
+
+  it('writes and deletes album metadata rows on a first run, and counts none towards the floor', async () => {
+    describeAlbum(1, 'eras');
+    stored.library_track_data.set(2, { library_id: 2, source: 'album_metadata', fingerprint: 'x' });
+    pins = { 5002: album() };
+
+    await pass();
+
+    expect(provenance(1)).toEqual(['album_metadata', null, null, ['eras']]);
+    expect(data(2)).toBeUndefined();
+    expect(releases()).toEqual([3]);
+    expect(line('finished')).toMatchObject({ deleted: 1, held: 0 });
+  });
+
+  it.each<[string, () => void]>([
+    ['the counting pass', () => unpin(0, 11)],
+    ['the write pass', () => betweenPasses(() => unpin(0, 11))],
+  ])('leaves a lost pin off album metadata when %s refuses, night after night', async (_name, damage) => {
+    // The pinned records that will lose their pin have album metadata, and record 201's row already comes from it.
+    // Record 2 is also a compilation whose rows are then removed.
+    await catalog(() => {
+      describeAlbum(201, 'eras');
+      for (let id = 1; id <= 11; id++) {
+        describeAlbum(id, 'Back, Baby');
+      }
+      cta(2, 'Cybele');
+    });
+    const baseline = releases();
+    uncompile(2);
+    damage();
+
+    for (const night of [1, 2]) {
+      await run();
+
+      expect([night, releases()]).toEqual([night, baseline]);
+      expect(line('held')).toMatchObject({ held: 11, deleted: 0 });
+      expect(provenance(1)).toEqual(['override', 'alex-l-2026', 55, ['la paradoja', 'eras']]);
+      expect(provenance(2)).toEqual(['override', null, 55, []]);
+      expect(provenance(201)).toEqual(['album_metadata', null, null, ['eras']]);
+      expect(process.exitCode).toBe(1);
+    }
+  });
+
+  it('keeps the pin of a record with album metadata that gets its pin back during the run', async () => {
+    await catalog(() => describeAlbum(1, 'eras'));
+    delete pins[5000];
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce((url, init) => {
+        pins[5000] = album();
+        return answer(url, init);
+      });
+
+    await run();
+
+    expect(provenance(1)).toEqual(['override', 'alex-l-2026', 55, ['la paradoja', 'eras']]);
+    expect(line('finished')).toMatchObject({ kept: 1, held: 0, deleted: 0, written: 0 });
+  });
+
+  it('counts a lost pin that album metadata would replace in --dry-run, but not as a delete', async () => {
+    await catalog(() => {
+      describeAlbum(1, 'eras');
+      describeAlbum(201, 'eras');
+    });
+    undescribe(201);
+    unpin(0, 2);
+
+    await run(['--dry-run']);
+
+    expect(line('finished')).toMatchObject({ removed_pins: 2, would_delete: 1 + 1, held: 0 });
+  });
+
+  /** Fails the second write page, after two counting pages and the first write page. */
+  const failLatePage = () =>
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(() => Promise.reject(new Error('socket hang up')));
+
+  it('keeps album metadata tracks in place when a later page fails, the record gaining an empty tracklist', async () => {
+    table = rows(1001);
+    pins = Object.fromEntries(table.slice(1, 200).map((r) => [r.legacy_release_id, album()]));
+    describeAlbum(1, 'eras');
+    await firstRun();
+    pins[5000] = album({ tracks: [] });
+    failLatePage();
+
+    await run();
+
+    expect(process.exitCode).toBe(1);
+    expect(provenance(1)).toEqual(['album_metadata', null, null, ['eras']]);
+
+    await run();
+
+    expect(provenance(1)).toEqual(['override', 'alex-l-2026', 55, []]);
+    expect(searchDoc(1)).toBe('');
+  });
+
+  it('deletes an album metadata row only after the last page when the record gains a pin outside the cache', async () => {
+    table = rows(1001);
+    pins = Object.fromEntries(table.slice(1, 200).map((r) => [r.legacy_release_id, album()]));
+    describeAlbum(1, 'eras');
+    await firstRun();
+    pins[5000] = album({ in_cache: false, tracks: [] });
+    failLatePage();
+
+    await run();
+
+    expect(provenance(1)).toEqual(['album_metadata', null, null, ['eras']]);
+
+    await run();
+
+    expect(data(1)).toBeUndefined();
+    expect(stored.library_track_index.has(1)).toBe(false);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ['the write pass', () => pass()],
+    ['--dry-run', () => run(['--dry-run'])],
+  ])('reads no tracklists for a page where every record has a pin, in %s', async (_name, go) => {
+    pins = { 5000: album(), 5001: album({ tracks: [] }), 5002: album({ in_cache: false, tracks: [] }) };
+    const reads = tracklistReads();
+
+    await go();
+
+    expect(reads).toEqual([]);
+  });
+
+  it('reads the tracklists only of records that can use one, once per page', async () => {
+    table = [row(1, 5000), row(2, 5001, true), row(3, 5002), row(4, 5003), row(5, 5004)];
+    cta(3, 'Cybele');
+    pins = { 5000: album() };
+    const reads = tracklistReads();
+
+    await pass();
+
+    expect(reads).toEqual([[4, 5]]);
   });
 
   it('keeps the release of a compilation row whose pin left the cache', async () => {
@@ -1515,6 +1736,35 @@ describe('library-track-index track sources', () => {
 
     expect(titles(1)).toEqual(['eras']);
     expect(line('finished')).toMatchObject({ written: 1, deleted: 0 });
+  });
+
+  it('reads the tracklist again inside the transaction that would delete', async () => {
+    describeAlbum(1, 'eras');
+    pins = { 5001: album() };
+    await firstRun();
+    undescribe(1);
+    atSecondVisit(() => describeAlbum(1, 'Cybele'));
+
+    await pass();
+
+    expect(titles(1)).toEqual(['Cybele']);
+    expect(line('finished')).toMatchObject({ written: 1, deleted: 0 });
+  });
+
+  it('reads the tracklist on the transaction it was given, not on the pool', async () => {
+    describeAlbum(1, 'eras');
+    pins = { 5001: album() };
+    await firstRun();
+    undescribe(1);
+    const inTransaction = jest.fn(select);
+    (db.transaction as jest.Mock).mockImplementationOnce((run_) =>
+      (run_ as (tx: unknown) => Promise<unknown>)({ ...db, select: inTransaction, transaction })
+    );
+
+    await pass();
+
+    expect(inTransaction.mock.calls.filter(([fields]) => 'tracklist' in fields)).toHaveLength(1);
+    expect(data(1)).toBeUndefined();
   });
 
   it('counts a record deleted from the library before the second visit, and writes nothing for it', async () => {
