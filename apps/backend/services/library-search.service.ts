@@ -279,13 +279,15 @@ export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<
 export async function searchLibrary(
   params: LibraryQueryParams
 ): Promise<{ results: AlbumSearchResultRow[]; total: number }> {
-  await validateEnumFilters(params.genres, params.formats);
-
   const sharedMatcher = getCatalogSharedMatcherConfig().enabled;
   if (params.sort === 'relevance' && !sharedMatcher) {
     params = { ...params, sort: 'album', order: 'asc' };
   }
   const conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
+  // Planned before any database work, so a query over the term limit is refused without costing any.
+  const branches = sharedMatcher ? planBranches(conditions) : [];
+  if (branches[0]?.cut) return searchLibrary({ ...params, q: branches[0].words.join(' ') });
+  await validateEnumFilters(params.genres, params.formats);
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation
   // mid-call doesn't give the SELECT projection and the WHERE predicate
@@ -321,7 +323,6 @@ export async function searchLibrary(
   // BS#3741: the flat-first path. An empty result that the alias or track fallback could still fill continues into
   // the view query below. Any other empty result is final.
   if (sharedMatcher && conditions.length > 0) {
-    const branches = planBranches(conditions);
     if (branches.length === 0) return searchLibrary({ ...params, q: '' });
     const flat = await searchFlatFirst(branches, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
     if (flat.total > 0 || !(aliasActive || isPlainTextQuery(conditions))) {

@@ -25,6 +25,7 @@ import { searchLibrary } from '../../../apps/backend/services/library-search.ser
 import { normalizeQueryWords } from '../../../apps/backend/services/library-shared-matcher.service';
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
+import { shouldCaptureExpressError } from '../../../apps/backend/middleware/sentryErrorFilter';
 
 const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<unknown[]>>;
 const BASE = { page: 0, limit: 20, sort: 'album', order: 'asc' } as const;
@@ -518,6 +519,100 @@ describe('shared catalog matcher', () => {
       const statements = await run('Juana Molina');
 
       expect(statements[2]).toContain('ORDER BY (alias_max_sim IS NOT NULL) ASC, plays DESC, id ASC LIMIT');
+    });
+  });
+
+  describe('term limit', () => {
+    const words = Array.from({ length: 17 }, (_, i) => `word${i + 1}`);
+    const phrase = (count: number) => words.slice(0, count).join(' ');
+    const theOr = (count: number) => Array<string>(count).fill('the').join(' OR ');
+    const flagOn = () => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+    };
+    const refusal = {
+      statusCode: 400,
+      message: 'A search can have at most 16 words or terms. Shorten it and try again.',
+    };
+
+    beforeEach(flagOn);
+
+    it.each([
+      ['17 plain words', phrase(17), words.slice(1).join(' ')],
+      ['17 plain words with AND', words.join(' AND '), words.slice(1).join(' ')],
+      ['16 words beside repeats and ignored words', `${phrase(16)} & ${phrase(16)} -`, phrase(16)],
+      ['one word typed 17 times', Array<string>(17).fill('Stereolab').join(' '), 'Stereolab'],
+    ])('%s search as their latest 16 distinct words, fallbacks included', async (_label, q, equivalent) => {
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+      resetAliasConfig();
+
+      expect(await statementsFor(q)).toEqual(await statementsFor(equivalent));
+    });
+
+    it('keeps every word of a 16-word query', async () => {
+      const [data] = await statementsFor(phrase(16));
+
+      expect(data).toContain('ILIKE %word1% ESCAPE');
+      expect(data).toContain('ILIKE %word16% ESCAPE');
+    });
+
+    // Each row: a kind of term that must not be dropped, and a query holding it plus `count - 1` plain words.
+    const uncuttable: [string, (count: number) => string][] = [
+      ['NOT', (count) => `${phrase(count - 1)} NOT Stereolab`],
+      ['OR', (count) => `${phrase(count - 1)} OR Stereolab`],
+      ['a field', (count) => `${phrase(count - 1)} artist:Stereolab`],
+      ['a quoted', (count) => `${phrase(count - 1)} "Cat Power"`],
+      ['a repeated field', (count) => Array<string>(count).fill('artist:Stereolab').join(' ')],
+    ];
+
+    it.each(uncuttable)('accepts 16 terms that include %s term', async (_label, q) => {
+      await expect(statementsFor(q(16))).resolves.not.toHaveLength(0);
+    });
+
+    it.each(uncuttable)('refuses 17 terms that include %s term', async (_label, q) => {
+      await expect(statementsFor(q(17))).rejects.toMatchObject(refusal);
+    });
+
+    it.each([
+      ['`the` joined by OR 17 times', theOr(17)],
+      ['a word counted once in each of two branches', `${phrase(8)} NOT Cat OR ${phrase(8)}`],
+    ])('refuses %s', async (_label, q) => {
+      await expect(statementsFor(q)).rejects.toMatchObject(refusal);
+    });
+
+    it.each([
+      ['`the` joined by OR 16 times', theOr(16)],
+      ['repeats and ignored words inside a branch', `${theOr(15)} OR Cat cat & NOT - NOT &`],
+    ])('accepts %s', async (_label, q) => {
+      await expect(statementsFor(q)).resolves.not.toHaveLength(0);
+    });
+
+    it('refuses before any database work, and as a client error that is not reported', async () => {
+      execute.mockReset();
+      db.select.mockClear();
+
+      const error = await searchLibrary({ ...BASE, q: theOr(17), genres: ['Rock'] }).catch((e: Error) => e);
+
+      expect(error).toMatchObject(refusal);
+      expect(shouldCaptureExpressError(error as Error)).toBe(false);
+      expect(db.select).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['17 plain words', phrase(17), 'word1'],
+      ['17 terms with NOT', `${phrase(16)} NOT Stereolab`, 'word1'],
+      ['`the` joined by OR 17 times', theOr(17), 'the'],
+    ])('does nothing with the flag off: %s', async (_label, q, first) => {
+      delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+      resetSharedMatcherConfig();
+      const [data] = await statementsFor(q);
+
+      expect(data).toContain(`ILIKE %${first}% ESCAPE`);
+      expect(data).not.toContain('MATERIALIZED');
+      expect(occurrences(data, 'library_artist_view.artist_name ILIKE')).toBe(
+        q.match(/word\d+|the|Stereolab/g)?.length
+      );
     });
   });
 
