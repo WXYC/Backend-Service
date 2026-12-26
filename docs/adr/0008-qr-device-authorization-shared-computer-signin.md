@@ -22,3 +22,9 @@ Canonical source: [`wxyc-dj-tool-ios/docs/cross-repo-adrs.md` ADR 0007](https://
 ## Related work tickets
 
 [`wxyc-dj-tool-ios/docs/bs-work-inventory.md`](https://github.com/WXYC/wxyc-dj-tool-ios/blob/main/docs/bs-work-inventory.md) sub-tickets BS-26 (plugin register), BS-27 (verify hook), BS-28 (rate-limit paths), BS-29 (OpenAPI documentation) — all S-sized, all in one PR.
+
+## Amendment (2026-12-22): QR sessions are capped at DJ
+
+Opening `dj.wxyc.org/device-auth` links from the phone's camera ([WXYC/wxyc-dj-ios#253](https://github.com/WXYC/wxyc-dj-ios/issues/253)) exposes this flow to the remote phishing attack in [RFC 8628 §5.4](https://www.rfc-editor.org/rfc/rfc8628#section-5.4): an attacker starts a device flow on their own computer and gets the victim to approve it. The station's decision is that a QR sign-in by a station manager or music director is **capped at DJ permissions, not refused**, and that the cap is stamped on every QR session, regular DJs included (`min(dj, dj)` leaves them unaffected, and a DJ promoted during a 12-hour session stays at DJ in that browser). The cap is to be liftable in the same browser by completing a password or emailed-code sign-in.
+
+The first step ([WXYC/Backend-Service#3857](https://github.com/WXYC/Backend-Service/issues/3857)) is only the marker: `auth_session.role_ceiling`, stamped `'dj'` when `/device/token` creates the session and enforced by nothing yet. See [Session role ceiling](../authentication.md#session-role-ceiling-bs3857).
