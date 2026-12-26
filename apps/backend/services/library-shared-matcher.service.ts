@@ -230,14 +230,14 @@ function branchScores(words: string[], level: SQL): SQL {
   return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
 }
 
-/** A name or query with its case and punctuation removed, or NULL when nothing is left, so that two never equal. */
+/** A name or query with its case, punctuation and spaces removed, or NULL when nothing is left, so no two are equal. */
 const withoutPunctuation = (text: SQL): SQL =>
-  sql`NULLIF(btrim(regexp_replace(regexp_replace(lower(${text}), '[[:punct:]]+', '', 'g'), '[[:space:]]{2,}', ' ', 'g')), '')`;
+  sql`NULLIF(regexp_replace(lower(${text}), '[[:punct:][:space:]]+', '', 'g'), '')`;
 
 /**
  * Where a level 1 record sorts under `relevance`, ahead of the scores: 1 when its artist name, album title or
- * alternate artist name equals the whole query ignoring case, 2 when it does so once punctuation is ignored on both
- * sides, 3 otherwise, as is every later level. SQL does both sides of each comparison, so they cannot disagree.
+ * alternate artist name equals the whole query ignoring case, 2 when it does so once punctuation and spaces are
+ * ignored on both sides, 3 otherwise, as is every later level. SQL does both sides of each comparison, so they cannot disagree.
  */
 function nameGroup(wholeQuery: string): SQL {
   const query = sql`${wholeQuery}::text`;
