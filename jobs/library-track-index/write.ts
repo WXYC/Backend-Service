@@ -1,8 +1,8 @@
 /**
  * The write pass of jobs/library-track-index: gives each record the row that
  * `source.ts` decides on, under `library.id`, a page at a time, then visits again
- * the records whose rows are to be removed or whose pin is gone. The floors that
- * stop a damaged source from doing harm live here too.
+ * the records whose rows or compilation tracks are to be removed, or whose pin is
+ * gone. The floors that stop a damaged source from doing harm live here too.
  */
 
 import { errorMessageWithCause, type createJobLogger } from '@wxyc/observability/job-logger';
@@ -39,8 +39,9 @@ const meetsCountFloor = (pinsInCache: number, previous: number) => pinsInCache *
 /**
  * Pass floor: at least 99% of pins are in the discogs-cache with a track, or the
  * run writes and deletes nothing. Count floor: the pins in the cache are at least
- * 95% of the rows that named a release before this run, or its deletes are held.
- * With no such row yet (a first run) there is nothing to compare, so they are held.
+ * 95% of the rows that named a release before this run, or lost pins are held;
+ * other removals do not rest on it. With no such row yet (a first run) there is
+ * nothing to compare, so they are held.
  */
 export const checkFloors = async ({ pins, pins_with_tracks, pins_outside_cache }: PinCounts) => {
   const pins_in_cache = pins - pins_outside_cache;
@@ -118,7 +119,7 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
     kept: 0,
     /** Records whose rows were deleted. */
     deleted: 0,
-    /** Records whose pin is gone, left as they are by the count floor or on a first run. */
+    /** Records whose pin is gone and not dropped: the count floor, a first run, or a pin gone mid-run. */
     held: 0,
     /** Records deleted from `library` between being read and being written. */
     record_gone: 0,
@@ -128,11 +129,17 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       counts[key as keyof typeof counts] += n;
     }
   };
-  const keep = (record: PinnedRecord, reason: string, stored?: StoredRow) => {
+  /** `stored` is the row only when the run leaves it as it is, so that a missing index row is named. */
+  const keep = (record: PinnedRecord, reason: string, stored?: StoredRow, message = 'kept the stored tracks') => {
     const { id: library_id, legacy_release_id } = record;
     const noIndex = stored?.indexed_id === null && { indexed: false };
-    log('warn', 'kept', 'kept the stored tracks', { library_id, legacy_release_id, reason, ...noIndex });
+    log('warn', 'kept', message, { library_id, legacy_release_id, reason, ...noIndex });
     counts.kept += 1;
+  };
+  /** A lost pin the run may not drop. A record it wrote a `row` for, emptied or not, kept its release only. */
+  const hold = (record: PinnedRecord, row?: TrackRow | null, stored?: StoredRow) => {
+    counts.held += 1;
+    keep(record, 'no_pin', row ? undefined : stored, row ? 'kept the stored release' : undefined);
   };
   /** Adds the row a verdict asks for to `batch`. Deletes are the caller's to place. */
   const take = (
@@ -164,8 +171,12 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       await analyzeTrackTables();
     }
   };
-  /** Records whose pin is gone, and records that are to hold no row. */
-  const lost: { record: PinnedRecord; stored?: StoredRow }[] = [];
+  /**
+   * Records whose pin is gone, and records that are to lose their rows or compilation
+   * tracks. `empties` marks compilation tracks with nothing to replace them, which
+   * stay until the second visit whatever the floors say.
+   */
+  const lost: { record: PinnedRecord; stored?: StoredRow; row?: TrackRow | null; empties: boolean }[] = [];
   const doomed: typeof lost = [];
   /** `pins - pins_outside_cache`, as this pass sees it. */
   let pinsInCache = 0;
@@ -178,32 +189,39 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       for (const known of await gather(records)) {
         const verdict = decide(known, false);
         const { record, stored } = known;
+        const empties = stored?.source === 'compilation' && verdict.row?.tracks.length === 0;
+        const visit = { record, stored, row: verdict.row, empties };
         if (verdict.later) {
-          lost.push({ record, stored });
+          lost.push(visit);
+        } else if (empties || (verdict.row === null && stored)) {
+          doomed.push(visit);
         }
-        if (verdict.row === null && stored) {
-          doomed.push({ record, stored });
+        if (!empties) {
+          take(known, verdict, batch);
         }
-        take(known, verdict, batch);
       }
       if (batch.retracked.length + batch.moved.length > 0) {
         add(await writeTrackRows(batch.retracked, batch.moved));
       }
       log('info', 'write_page', 'page written', { ...counts });
     }
-    // Deletes wait for the last page: a page that fails must leave every row in place.
+    // Removals wait for the last page: a page that fails must leave every row and track in place.
     // The count floor again, on what this pass saw: pins can be lost after the counting pass.
     if (!short && lost.length > 0 && !meetsCountFloor(pinsInCache, floors.previous_pins_in_cache)) {
       short = { pins: pinsInCache, pass: 'write' };
     }
     const allowed = floors.deletes_allowed && !short;
     if (!allowed) {
-      for (const { record, stored } of lost) {
-        keep(record, 'no_pin', stored);
+      // One with compilation tracks to remove is logged by the second visit, once they are gone.
+      for (const { record, stored, row, empties } of lost) {
+        if (!empties) {
+          hold(record, row, stored);
+        }
       }
-      counts.held = lost.length;
     }
-    const again = allowed ? [...doomed, ...lost] : doomed;
+    const again = [...doomed, ...lost.filter(({ empties }) => allowed || empties)];
+    /** The pins this visit may drop: those the floors were checked against. */
+    const droppable = new Set(allowed ? lost.map(({ record }) => record.id) : []);
     for (let i = 0; i < again.length; i += pageSize) {
       const before = again.slice(i, i + pageSize).map(({ record }) => record);
       // Asked again: a pin can be set while the run is in progress.
@@ -215,6 +233,7 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
           still.delete(record.id);
         }
       }
+      const held: { record: PinnedRecord; row?: TrackRow | null }[] = [];
       add(
         await settleTrackRows([...still.keys()], async (tx, live) => {
           // A record whose flag changed during the run was asked about wrongly, so the next run takes it.
@@ -224,7 +243,10 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
           });
           const batch = emptyBatch();
           for (const known of await gather(same, tx)) {
-            const verdict = decide(known, allowed);
+            const verdict = decide(known, droppable.has(known.library_id));
+            if (verdict.later) {
+              held.push({ record: known.record, row: verdict.row });
+            }
             if (verdict.row === null && known.stored) {
               batch.gone.push(known.library_id);
             }
@@ -233,6 +255,7 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
           return batch;
         })
       );
+      held.forEach(({ record, row }) => hold(record, row));
       log('info', 'delete_batch', 'batch visited again', { ...counts });
     }
   } catch (err) {

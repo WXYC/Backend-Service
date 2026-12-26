@@ -42,9 +42,9 @@ A record flagged `discogs_unavailable` is not sent to LML and takes no pinned tr
 
 ## Deletes and lost pins
 
-A record with no source left loses both rows. A record whose pin is gone moves to its next source, or loses its rows. Both happen after the last page has been written, so a run that fails on any page deletes nothing. Each batch of records is asked about once more, then judged again and written inside one transaction: one that has a pin again is kept (`pin_added`), and one whose flag changed during the run is left for the next run.
+A record with no source left loses both rows. A record whose pin is gone moves to its next source, or loses its rows. A record whose compilation rows were removed, with no tracklist to replace them, is emptied. All of these happen after the last page has been written, so a run that fails on any page deletes and empties nothing. Each batch of records is asked about once more, then judged again and written inside one transaction: one that has a pin again is kept (`pin_added`), and one whose flag changed during the run is left for the next run.
 
-A lost pin waits for the floors below. Until they allow it, the stored release number stays: an `override` row is left as it is, a `compilation` row keeps its number, and a record whose compilation rows were removed is emptied but keeps it. Such a record is counted in `held` and logged (`kept`, reason `no_pin`).
+A lost pin waits for the floors below. Until they allow it, the stored release number stays: an `override` row is left as it is, a `compilation` row keeps its number, and a record whose compilation rows were removed is emptied but keeps it. Such a record is counted in `held` and logged (`kept`, reason `no_pin`), with a message that says whether the run left its stored tracks alone or, having rewritten or emptied them, kept only the release number. Only a pin already gone when its page was read can be dropped in that run: one that goes between the page and the second visit is held too.
 
 Changes that do not depend on the discogs-cache do not wait for the count floor or a first run: compilation rows added, edited or removed, and dropping the Discogs rows of a flagged record.
 
