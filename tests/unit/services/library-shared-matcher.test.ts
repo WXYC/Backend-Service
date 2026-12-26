@@ -515,8 +515,7 @@ describe('shared catalog matcher', () => {
 
     describe('names equal to the whole query', () => {
       const group = 'page_level ASC, page_name_group ASC, page_exact DESC';
-      const loose = (text: string) =>
-        `NULLIF(btrim(regexp_replace(regexp_replace(lower(${text}), '[[:punct:]]+', '', 'g'), '[[:space:]]{2,}', ' ', 'g')), '')`;
+      const loose = (text: string) => `NULLIF(regexp_replace(lower(${text}), '[[:punct:][:space:]]+', '', 'g'), '')`;
       const names = ['library.artist_name', 'library.album_title', 'library.alternate_artist_name'];
 
       it('groups level 1 by the stored names against the whole query, ahead of the scores on both sides of the page', async () => {
