@@ -445,7 +445,7 @@ describe('shared catalog matcher', () => {
 
     it('orders by level, exact score, text score, plays and id, with the same keys on both sides of the page', async () => {
       const [data] = await run('Juana Molina');
-      const keys = 'ORDER BY page_level ASC, page_exact DESC, page_album DESC, page_plays DESC';
+      const keys = 'ORDER BY page_level ASC, page_name_group ASC, page_exact DESC, page_album DESC, page_plays DESC';
 
       expect(data).toContain(
         'matched.exact_score AS page_exact, matched.album_score AS page_album, COALESCE(album_plays.plays, 0) AS page_plays'
@@ -510,6 +510,60 @@ describe('shared catalog matcher', () => {
         expect(data).not.toContain('MATERIALIZED');
         expect(count).not.toContain('MATERIALIZED');
       }
+    });
+
+    describe('names equal to the whole query', () => {
+      const group = 'page_level ASC, page_name_group ASC, page_exact DESC';
+      const loose = (text: string) =>
+        `NULLIF(btrim(regexp_replace(regexp_replace(lower(${text}), '[[:punct:]]+', '', 'g'), '[[:space:]]{2,}', ' ', 'g')), '')`;
+      const names = ['library.artist_name', 'library.album_title', 'library.alternate_artist_name'];
+
+      it('groups level 1 by the stored names against the whole query, ahead of the scores on both sides of the page', async () => {
+        const [data] = await run('  Hall & Oates ');
+        const query = 'Hall & Oates::text';
+
+        expect(data).toContain(
+          `CASE WHEN matched.level > 1 THEN 3 WHEN lower(${query}) IN (${names.map((n) => `lower(${n})`).join(', ')}) THEN 1 ` +
+            `WHEN ${loose(query)} IN (${names.map(loose).join(', ')}) THEN 2 ELSE 3 END AS page_name_group`
+        );
+        expect(occurrences(data, group)).toBe(2);
+      });
+
+      it('binds the query text rather than splicing it into the statement', async () => {
+        execute.mockReset();
+        execute.mockResolvedValue([]);
+        await searchLibrary({ ...BASE, q: "Jim O'Rourke", sort: 'relevance' });
+
+        const bound = JSON.stringify(execute.mock.calls[0]);
+        expect(bound).toContain(`"values":["Jim O'Rourke"]`);
+      });
+
+      it.each(['Juana AND Molina', 'Juana Molina &'])('%j is bare words, so its whole text is compared', async (q) => {
+        const [data] = await run(q);
+
+        expect(data).toContain(`lower(${q}::text)`);
+        expect(data).toContain(group);
+      });
+
+      it.each(['artist:stereolab', '"Juana Molina"', 'Juana label:Sonamos', 'Juana NOT Son', 'Juana OR Stereolab'])(
+        '%j is more than bare words, so no name is compared',
+        async (q) => {
+          const [data] = await run(q);
+
+          expect(data).not.toContain('page_name_group');
+          expect(data).not.toContain('regexp_replace');
+        }
+      );
+
+      it('compares names for the page only, not for the count or a column sort', async () => {
+        const [, count] = await run('Juana Molina');
+        const sorted = await statementsFor('Juana Molina', { sort: 'album' });
+
+        for (const sql of [count, ...sorted]) {
+          expect(sql).not.toContain('page_name_group');
+          expect(sql).not.toContain('regexp_replace');
+        }
+      });
     });
 
     it('orders the fallback view query by the alias tier, then plays, then id', async () => {
