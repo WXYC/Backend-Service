@@ -8,6 +8,7 @@
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1.
  *   2. Filter, order, page and count on `library`. A sort reorders records within a level, never across levels.
+ *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}).
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
@@ -26,7 +27,7 @@ import {
   rotationActiveSql,
   album_plays,
 } from '@wxyc/database';
-import type { CatalogSort, LibraryQueryParams } from './library-search.service.js';
+import type { ColumnSort, LibraryQueryParams } from './library-search.service.js';
 import type { CatalogField, SearchCondition } from './search-parser.service.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
@@ -111,12 +112,13 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
 // A row whose flat name is not denormalized yet sorts by the artist's name, as the view query does.
 const ARTIST_KEY = sql`COALESCE(${library.artist_name}, (SELECT ${artists.artist_name} FROM ${artists} WHERE ${artists.id} = ${library.artist_id}))`;
 const ALBUM_KEY = sql`${library.album_title}`;
+const PLAYS_KEY = sql`COALESCE(${album_plays.plays}, 0)`;
 
 /** Each sort's primary and secondary key on `library`. `plays` needs the `album_plays` join. */
-const SORT_KEYS: Record<CatalogSort, [primary: SQL, secondary: SQL]> = {
+const SORT_KEYS: Record<ColumnSort, [primary: SQL, secondary: SQL]> = {
   artist: [ARTIST_KEY, ALBUM_KEY],
   album: [ALBUM_KEY, ARTIST_KEY],
-  plays: [sql`COALESCE(${album_plays.plays}, 0)`, ARTIST_KEY],
+  plays: [PLAYS_KEY, ARTIST_KEY],
   date: [sql`${library.add_date}`, ARTIST_KEY],
 };
 
@@ -152,10 +154,12 @@ function filterPredicates(params: LibraryQueryParams): SQL[] {
   return parts;
 }
 
+/** A quoted tsquery lexeme, so that `'`, `\`, `&` and the like are text rather than query syntax. */
+const toLexeme = (word: string): string => `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+
 /** One word's `(id, level)` rows: the best level at which each `library` record holds it. */
 function wordMatches(word: string): SQL {
-  // A quoted tsquery lexeme, so that `'`, `\`, `&` and the like are text rather than query syntax.
-  const lexeme = `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  const lexeme = toLexeme(word);
   const term = (level: number, predicate: SQL) =>
     sql`SELECT ${library.id}, ${sql.raw(String(level))} AS level FROM ${library} WHERE ${predicate}`;
 
@@ -174,8 +178,24 @@ function wordMatches(word: string): SQL {
   return sql`SELECT id, MIN(level) AS level FROM (${sql.join(terms, sql` UNION ALL `)}) AS terms GROUP BY id`;
 }
 
-/** The `matched(id, level)` CTE chain. `MATERIALIZED`, or Postgres may inline it into the view join. */
-function matchedCte(branches: FlatBranch[]): SQL {
+/**
+ * One branch's `relevance` scores: `ts_rank` of all its words as whole words and as word starts. A substring match
+ * (level 3, or any later level) and a branch with no word score 0; `ts_rank` alone can give a partial match a tiny positive.
+ */
+function branchScores(words: string[], level: SQL): SQL {
+  if (words.length === 0) return sql`, 0 AS exact_score, 0 AS album_score`;
+  const rank = (suffix: string) => {
+    const query = words.map((word) => toLexeme(word) + suffix).join(' & ');
+    return sql`CASE WHEN ${level} < 3 THEN ts_rank(${library.search_doc}, to_tsquery('simple', ${query})) ELSE 0 END`;
+  };
+  return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
+}
+
+/**
+ * The `matched(id, level)` CTE chain. `MATERIALIZED`, or Postgres may inline it into the view join. `scored` adds
+ * `exact_score` and `album_score`, each the highest over the branches the record matches.
+ */
+function matchedCte(branches: FlatBranch[], scored = false): SQL {
   // One CTE per distinct word, shared by every branch and polarity that names it.
   const wordCtes = new Map<string, { name: SQL; word: string }>();
   const cteFor = (word: string): SQL => {
@@ -192,7 +212,10 @@ function matchedCte(branches: FlatBranch[]): SQL {
       ...excluded.map(cteFor).map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`),
     ];
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
-    if (names.length === 0) return sql`SELECT ${library.id}, 1 AS level FROM ${library}${where}`;
+    if (names.length === 0) {
+      const scores = scored ? branchScores(words, sql``) : sql``;
+      return sql`SELECT ${library.id}, 1 AS level${scores} FROM ${library}${where}`;
+    }
 
     const levels = sql.join(
       names.map((name) => sql`${name}.level`),
@@ -202,15 +225,18 @@ function matchedCte(branches: FlatBranch[]): SQL {
       names.slice(1).map((name) => sql` INNER JOIN ${name} USING (id)`),
       sql``
     );
+    const level = sql`GREATEST(${levels})`;
     const onLibrary =
-      conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${names[0]}.id${where}` : sql``;
-    return sql`SELECT ${names[0]}.id, GREATEST(${levels}) AS level FROM ${names[0]}${joins}${onLibrary}`;
+      scored || conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${names[0]}.id${where}` : sql``;
+    const scores = scored ? branchScores(words, level) : sql``;
+    return sql`SELECT ${names[0]}.id, ${level} AS level${scores} FROM ${names[0]}${joins}${onLibrary}`;
   });
 
+  const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
   const matched =
     selects.length === 1
       ? selects[0]
-      : sql`SELECT id, MIN(level) AS level FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
+      : sql`SELECT id, MIN(level) AS level${bestScores} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
   const ctes = [...wordCtes.values()].map(({ name, word }) => sql`${name} AS MATERIALIZED (${wordMatches(word)}), `);
   return sql`WITH ${sql.join(ctes, sql``)}matched AS MATERIALIZED (${matched})`;
 }
@@ -228,7 +254,6 @@ export async function searchFlatFirst(
   params: LibraryQueryParams,
   view: { projection: SQL; joins: SQL }
 ): Promise<{ rows: unknown[]; total: number }> {
-  const cte = matchedCte(branches);
   // The view inner-joins this membership, so it must bound the page and the count too, as the filters do.
   const predicates = [
     sql`EXISTS (SELECT 1 FROM ${genre_artist_crossreference}
@@ -239,20 +264,33 @@ export async function searchFlatFirst(
   const from = (sortJoin: SQL) => sql`FROM matched INNER JOIN ${library} ON ${library.id} = matched.id ${sortJoin}
     WHERE ${sql.join(predicates, sql` AND `)}`;
 
-  const [primary, secondary] = SORT_KEYS[params.sort];
+  const { sort } = params;
   const playsJoin =
-    params.sort === 'plays' ? sql`LEFT JOIN ${album_plays} ON ${album_plays.album_id} = ${library.id}` : sql``;
-  // `desc` inverts the primary key only. The page and the rows projected from it order the same way.
-  const order = sql`page_level ASC, page_primary ${sql.raw(params.order === 'asc' ? 'ASC' : 'DESC')}, page_secondary ASC`;
+    sort === 'plays' || sort === 'relevance'
+      ? sql`LEFT JOIN ${album_plays} ON ${album_plays.album_id} = ${library.id}`
+      : sql``;
+  // The page's sort columns, and the keys after the level. `desc` inverts a column sort's primary key only;
+  // `relevance` ignores `order`. The page and the rows projected from it order the same way.
+  let columns: SQL;
+  let keys: SQL;
+  if (sort === 'relevance') {
+    columns = sql`matched.exact_score AS page_exact, matched.album_score AS page_album, ${PLAYS_KEY} AS page_plays`;
+    keys = sql`page_exact DESC, page_album DESC, page_plays DESC`;
+  } else {
+    const [primary, secondary] = SORT_KEYS[sort];
+    columns = sql`${primary} AS page_primary, ${secondary} AS page_secondary`;
+    keys = sql`page_primary ${sql.raw(params.order === 'asc' ? 'ASC' : 'DESC')}, page_secondary ASC`;
+  }
+  const order = sql`page_level ASC, ${keys}`;
   // A record on several active bins must show one the caller filtered by.
   const shownBins = params.rotation_bins?.length
     ? sql`WHERE ${library_artist_view.rotation_bin} IN (${valueList(params.rotation_bins)})`
     : sql``;
 
   const dataQuery = sql`
-    ${cte}, page AS (
+    ${matchedCte(branches, sort === 'relevance')}, page AS (
       SELECT ${library.id} AS page_id, matched.level AS page_level,
-             ${primary} AS page_primary, ${secondary} AS page_secondary
+             ${columns}
       ${from(playsJoin)}
       ORDER BY ${order}, page_id ASC
       LIMIT ${params.limit} OFFSET ${params.page * params.limit}
@@ -267,7 +305,7 @@ export async function searchFlatFirst(
     ) AS deduped
     ORDER BY ${order}, id ASC
   `;
-  const countQuery = sql`${cte} SELECT COUNT(*)::int AS total ${from(sql``)}`;
+  const countQuery = sql`${matchedCte(branches)} SELECT COUNT(*)::int AS total ${from(sql``)}`;
 
   const [rows, countRows] = await Promise.all([db.execute(dataQuery), db.execute(countQuery)]);
   const total = (countRows as unknown as { total: number }[])[0]?.total ?? 0;

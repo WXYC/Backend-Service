@@ -425,7 +425,114 @@ describe('shared catalog matcher', () => {
     });
   });
 
+  describe('flag on, sort=relevance', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+    });
+
+    const run = async (q: string, order: 'asc' | 'desc' = 'asc') =>
+      (await statementsFor(q, { sort: 'relevance', order })).map((s) => s.replace(/\s+/g, ' '));
+    const score = (query: string) =>
+      `CASE WHEN GREATEST(w0.level, w1.level) < 3 THEN ts_rank(library.search_doc, to_tsquery('simple', ${query})) ELSE 0 END`;
+
+    it("ranks all of a branch's words as whole words and as word starts, and scores level 3 zero", async () => {
+      const [data] = await run('Juana Molina');
+
+      expect(data).toContain(`${score("'Juana' & 'Molina'")} AS exact_score`);
+      expect(data).toContain(`${score("'Juana':* & 'Molina':*")} AS album_score`);
+    });
+
+    it('orders by level, exact score, text score, plays and id, with the same keys on both sides of the page', async () => {
+      const [data] = await run('Juana Molina');
+      const keys = 'ORDER BY page_level ASC, page_exact DESC, page_album DESC, page_plays DESC';
+
+      expect(data).toContain(
+        'matched.exact_score AS page_exact, matched.album_score AS page_album, COALESCE(album_plays.plays, 0) AS page_plays'
+      );
+      expect(data).toContain(`${keys}, page_id ASC LIMIT`);
+      expect(data).toContain(`${keys}, id ASC`);
+      expect(data).toContain('LEFT JOIN ON album_plays.album_id = library.id');
+    });
+
+    it('ignores order', async () => {
+      expect(await run('Juana Molina', 'desc')).toEqual(await run('Juana Molina', 'asc'));
+    });
+
+    it('computes no score for the count', async () => {
+      const [, count] = await run('Juana Molina');
+
+      expect(count).not.toContain('ts_rank');
+      expect(count).not.toContain('album_plays');
+    });
+
+    it.each(['artist', 'album', 'plays', 'date'] as const)('computes no score for sort=%s', async (sort) => {
+      for (const sql of await statementsFor('Juana Molina', { sort })) {
+        expect(sql).not.toContain('ts_rank');
+        expect(sql).not.toContain('exact_score');
+      }
+    });
+
+    it("takes a record's highest score over the OR branches it matches", async () => {
+      const [data] = await run('Stereolab OR Juana Molina');
+
+      expect(data).toContain(
+        'SELECT id, MIN(level) AS level, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score FROM ('
+      );
+      expect(data).toContain("to_tsquery('simple', 'Stereolab')");
+      expect(data).toContain("to_tsquery('simple', 'Juana' & 'Molina')");
+    });
+
+    it.each(['artist:stereolab', '"Juana Molina"', 'NOT artist:stereolab'])(
+      '%j has no bare word, so every record scores 0',
+      async (q) => {
+        const [data] = await run(q);
+
+        expect(data).toContain('SELECT library.id, 1 AS level, 0 AS exact_score, 0 AS album_score FROM');
+        expect(data).not.toContain('ts_rank');
+      }
+    );
+
+    it('leaves field, quoted and negated terms out of the scores', async () => {
+      const [data] = await run('Pratt NOT love label:Drag "Back Baby"');
+
+      expect(data.match(/to_tsquery\('simple', [^)]*\)\) ELSE/g)).toEqual([
+        "to_tsquery('simple', 'Pratt')) ELSE",
+        "to_tsquery('simple', 'Pratt':*)) ELSE",
+      ]);
+    });
+
+    it.each(['', '& -', 'NOT &'])('%j takes the view query, by plays then id, for either order', async (q) => {
+      for (const order of ['asc', 'desc'] as const) {
+        const [data, count] = await run(q, order);
+
+        expect(data).toContain('AS deduped ORDER BY plays DESC, id ASC LIMIT');
+        expect(data).not.toContain('MATERIALIZED');
+        expect(count).not.toContain('MATERIALIZED');
+      }
+    });
+
+    it('orders the fallback view query by the alias tier, then plays, then id', async () => {
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+      resetAliasConfig();
+      const statements = await run('Juana Molina');
+
+      expect(statements[2]).toContain('ORDER BY (alias_max_sim IS NOT NULL) ASC, plays DESC, id ASC LIMIT');
+    });
+  });
+
   describe('flag off', () => {
+    it.each(
+      ['', 'Juana Molina', 'artist:Stereolab'].flatMap((q) => [
+        [q, 'asc' as const],
+        [q, 'desc' as const],
+      ])
+    )('sort=relevance with q=%j order=%s is exactly album asc', async (q, order) => {
+      expect(await statementsFor(q, { sort: 'relevance', order })).toEqual(
+        await statementsFor(q, { sort: 'album', order: 'asc' })
+      );
+    });
+
     it('keeps the pre-#3741 single SELECT over library_artist_view for a bare-word query', async () => {
       const [data, count, ...rest] = await statementsFor('Juana Molina');
 

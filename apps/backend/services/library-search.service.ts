@@ -36,7 +36,10 @@ import {
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 import { rawProjection } from '../utils/sql-projection.js';
 
-export type CatalogSort = 'artist' | 'album' | 'plays' | 'date';
+/** `relevance` is the shared matcher's ranking; with the matcher off it is exactly `album asc`. */
+export type CatalogSort = 'artist' | 'album' | 'plays' | 'date' | 'relevance';
+/** The sorts that order by catalog columns, in the requested {@link CatalogOrder}. */
+export type ColumnSort = Exclude<CatalogSort, 'relevance'>;
 export type CatalogOrder = 'asc' | 'desc';
 
 /**
@@ -211,14 +214,14 @@ const CATALOG_ROW_PROJECTION_COLUMNS = {
 /** Raw SQL projection emitted from {@link CATALOG_ROW_PROJECTION_COLUMNS}. */
 const CATALOG_ROW_PROJECTION = rawProjection(CATALOG_ROW_PROJECTION_COLUMNS);
 
-const SORT_COLUMNS: Record<CatalogSort, SQL> = {
+const SORT_COLUMNS: Record<ColumnSort, SQL> = {
   artist: sql`${library_artist_view.artist_name}`,
   album: sql`${library_artist_view.album_title}`,
   plays: playsColumn,
   date: sql`${library_artist_view.add_date}`,
 };
 
-const SECONDARY_SORT: Record<CatalogSort, SQL> = {
+const SECONDARY_SORT: Record<ColumnSort, SQL> = {
   artist: sql`${library_artist_view.album_title}`,
   album: sql`${library_artist_view.artist_name}`,
   plays: sql`${library_artist_view.artist_name}`,
@@ -229,14 +232,14 @@ const SECONDARY_SORT: Record<CatalogSort, SQL> = {
 // the union closes, the outer query sees the combined column set by SELECT
 // alias, not by underlying table. The qualified `library_artist_view.col`
 // reference in SORT_COLUMNS / SECONDARY_SORT wouldn't resolve at that level.
-const SORT_COLUMNS_UNQUALIFIED: Record<CatalogSort, SQL> = {
+const SORT_COLUMNS_UNQUALIFIED: Record<ColumnSort, SQL> = {
   artist: sql`artist_name`,
   album: sql`album_title`,
   plays: sql`plays`,
   date: sql`add_date`,
 };
 
-const SECONDARY_SORT_UNQUALIFIED: Record<CatalogSort, SQL> = {
+const SECONDARY_SORT_UNQUALIFIED: Record<ColumnSort, SQL> = {
   artist: sql`album_title`,
   album: sql`artist_name`,
   plays: sql`artist_name`,
@@ -266,12 +269,20 @@ export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<
  * title, plays, addition date — and the secondary `artist_name` tiebreaker
  * makes paginated results deterministic without a cursor). When `q` is
  * empty, the call degenerates to a sorted page over the filter intersection.
+ *
+ * `sort=relevance` ignores `order`. With the shared matcher on, matched records
+ * are ordered by level, exact-word rank, word-start rank, plays, then `id`; a
+ * query with no text, or only ignored words, has no ranks and is ordered by
+ * plays (highest first), then `id`, with no recency special case. With the
+ * matcher off it is `album asc`.
  */
 export async function searchLibrary(
   params: LibraryQueryParams
 ): Promise<{ results: AlbumSearchResultRow[]; total: number }> {
   await validateEnumFilters(params.genres, params.formats);
 
+  const sharedMatcher = getCatalogSharedMatcherConfig().enabled;
+  if (params.sort === 'relevance' && !sharedMatcher) params = { ...params, sort: 'album', order: 'asc' };
   const conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation
@@ -307,7 +318,7 @@ export async function searchLibrary(
   const aliasActive = aliasConfig.enabled && params.q.trim().length > 0 && hasExpandableAllField;
   // BS#3741: the flat-first path. An empty result that the alias or track fallback could still fill continues into
   // the view query below. Any other empty result is final.
-  if (getCatalogSharedMatcherConfig().enabled && conditions.length > 0) {
+  if (sharedMatcher && conditions.length > 0) {
     const branches = planBranches(conditions);
     if (branches.length === 0) return searchLibrary({ ...params, q: '' });
     const flat = await searchFlatFirst(branches, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
@@ -318,6 +329,11 @@ export async function searchLibrary(
   const filterWhere = buildFilterClause(params);
 
   const orderDirection = params.order === 'asc' ? sql`ASC` : sql`DESC`;
+  // Rows from the view query carry no text rank, so `relevance` orders them by plays.
+  const sortOrder =
+    params.sort === 'relevance'
+      ? sql`plays DESC`
+      : sql`${SORT_COLUMNS_UNQUALIFIED[params.sort]} ${orderDirection}, ${SECONDARY_SORT_UNQUALIFIED[params.sort]} ASC`;
   const offset = params.page * params.limit;
 
   let dataQuery: SQL;
@@ -370,7 +386,7 @@ export async function searchLibrary(
     // it among the real matches — an exact-variant artist with 30
     // early-alphabet albums would take page 0 outright. The narrowing is
     // justified there by the absence of an OFFSET, which this path has.
-    const orderBy = sql`${buildAliasOnlyTier()}, ${SORT_COLUMNS_UNQUALIFIED[params.sort]} ${orderDirection}, ${SECONDARY_SORT_UNQUALIFIED[params.sort]} ASC, id ASC`;
+    const orderBy = sql`${buildAliasOnlyTier()}, ${sortOrder}, id ASC`;
 
     // BS#2018 Fix 2 (the `similarity(...) >= floor` post-filter) lives inside
     // the shared builder in `utils/alias-hits.ts`, so this path and the two in
@@ -431,7 +447,7 @@ export async function searchLibrary(
     const fromClause = where
       ? sql`FROM ${library_artist_view} ${albumPlaysJoin} WHERE ${where}`
       : sql`FROM ${library_artist_view} ${albumPlaysJoin}`;
-    const orderBy = sql`${SORT_COLUMNS_UNQUALIFIED[params.sort]} ${orderDirection}, ${SECONDARY_SORT_UNQUALIFIED[params.sort]} ASC, id ASC`;
+    const orderBy = sql`${sortOrder}, id ASC`;
     const innerSelect = sql`
       SELECT ${CATALOG_ROW_PROJECTION}
       ${fromClause}
@@ -575,41 +591,46 @@ async function runCascade(params: LibraryQueryParams, q: string): Promise<AlbumS
  * shape alone. Both call sites know exactly which rows came from where, so
  * they say so. Defaults to "nothing is alias-only", which is correct for the
  * pure-cascade path.
+ *
+ * `relevance` rows here carry no text rank: plays, highest first (`null` counts
+ * as 0), then `id`, whatever `order` says.
  */
 function sortAlbumRows(
   rows: AlbumSearchResultRow[],
   params: Pick<LibraryQueryParams, 'sort' | 'order'>,
   isAliasOnly: (row: AlbumSearchResultRow) => boolean = () => false
 ): AlbumSearchResultRow[] {
-  const direction = params.order === 'asc' ? 1 : -1;
-  const primaryKey = SORT_KEYS[params.sort];
-  const secondaryKey = SECONDARY_SORT_KEYS[params.sort];
+  const { sort, order } = params;
+  const direction = order === 'asc' ? 1 : -1;
+  const compare = (a: AlbumSearchResultRow, b: AlbumSearchResultRow): number => {
+    if (sort === 'relevance') return (b.plays ?? 0) - (a.plays ?? 0);
+    const primaryKey = SORT_KEYS[sort];
+    const secondaryKey = SECONDARY_SORT_KEYS[sort];
+    return (
+      compareSortable(a[primaryKey], b[primaryKey]) * direction || compareSortable(a[secondaryKey], b[secondaryKey])
+    );
+  };
   const sorted = [...rows];
   sorted.sort((a, b) => {
     // Tier first, and independent of `order` — `desc` reverses the ranking
     // within each tier, never the tiers themselves. Fuzzy alias noise stays
     // below real matches in both directions.
     const tier = Number(isAliasOnly(a)) - Number(isAliasOnly(b));
-    if (tier !== 0) return tier;
-    const primary = compareSortable(a[primaryKey], b[primaryKey]) * direction;
-    if (primary !== 0) return primary;
-    const secondary = compareSortable(a[secondaryKey], b[secondaryKey]);
-    if (secondary !== 0) return secondary;
-    return a.id - b.id;
+    return tier || compare(a, b) || a.id - b.id;
   });
   return sorted;
 }
 
 type SortableKey = 'artist_name' | 'album_title' | 'plays' | 'add_date';
 
-const SORT_KEYS: Record<CatalogSort, SortableKey> = {
+const SORT_KEYS: Record<ColumnSort, SortableKey> = {
   artist: 'artist_name',
   album: 'album_title',
   plays: 'plays',
   date: 'add_date',
 };
 
-const SECONDARY_SORT_KEYS: Record<CatalogSort, SortableKey> = {
+const SECONDARY_SORT_KEYS: Record<ColumnSort, SortableKey> = {
   artist: 'album_title',
   album: 'artist_name',
   plays: 'artist_name',

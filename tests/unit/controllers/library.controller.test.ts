@@ -363,6 +363,7 @@ import {
 // stand-in class — the same object the controller's instanceof arm sees.
 import { RotationCardBinMismatchError } from '../../../apps/backend/services/library.service';
 import WxycError from '../../../apps/backend/utils/error';
+import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 
 function mockResponse(): Response {
   const res = {} as Response;
@@ -4410,6 +4411,43 @@ describe('library.controller', () => {
       jest.clearAllMocks();
       mockSearchLibrary.mockResolvedValue({ results: [], total: 0 });
       mockEnrichWithArtwork.mockResolvedValue([]);
+    });
+
+    describe('sort', () => {
+      const original = process.env.CATALOG_SHARED_MATCHER_ENABLED;
+      const setFlag = (value: string | undefined) => {
+        if (value === undefined) delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+        else process.env.CATALOG_SHARED_MATCHER_ENABLED = value;
+        resetSharedMatcherConfig();
+      };
+      afterAll(() => setFlag(original));
+
+      it.each([
+        [undefined, 'album'],
+        ['false', 'album'],
+        ['true', 'relevance'],
+      ])('with the flag %s defaults to %s', async (flag, sort) => {
+        setFlag(flag);
+        await searchLibraryQueryEndpoint({ query: {} } as unknown as Request, mockResponse(), next);
+
+        expect(mockSearchLibrary).toHaveBeenCalledWith(expect.objectContaining({ sort }));
+      });
+
+      it.each(['false', 'true'])('with the flag %s accepts relevance', async (flag) => {
+        setFlag(flag);
+        const req = { query: { sort: 'relevance' } } as unknown as Request;
+        await searchLibraryQueryEndpoint(req, mockResponse(), next);
+
+        expect(mockSearchLibrary).toHaveBeenCalledWith(expect.objectContaining({ sort: 'relevance' }));
+      });
+
+      it('names every sort in the 400', async () => {
+        const req = { query: { sort: 'rank' } } as unknown as Request;
+
+        await expect(searchLibraryQueryEndpoint(req, mockResponse(), next)).rejects.toThrow(
+          'sort must be one of: artist, album, plays, date, relevance'
+        );
+      });
     });
 
     it('returns 400 when the page key is repeated (Express yields string[]) (#1553)', async () => {

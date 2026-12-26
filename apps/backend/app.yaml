@@ -3151,12 +3151,14 @@ paths:
             default: 50
         - name: sort
           in: query
+          description: >-
+            Default: relevance while CATALOG_SHARED_MATCHER_ENABLED is on, album otherwise. relevance orders by match level, then exact-word rank, word-start rank, plays and id; an empty query has no ranks and orders by plays, then id. With the flag off it is album asc.
           schema:
             type: string
-            enum: [artist, album, plays, date]
-            default: album
+            enum: [artist, album, plays, date, relevance]
         - name: order
           in: query
+          description: Ignored when sort is relevance
           schema:
             type: string
             enum: [asc, desc]
