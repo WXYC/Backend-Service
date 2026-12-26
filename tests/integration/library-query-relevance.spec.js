@@ -196,6 +196,7 @@ describe('GET /library/query sort=relevance', () => {
       ['title', 'S', 0],
       ['prattle', 'M', null],
     ];
+    let whole;
     let filtered;
 
     beforeAll(async () => {
@@ -222,14 +223,14 @@ describe('GET /library/query sort=relevance', () => {
         );
         await sql.unsafe(`UPDATE "${SCHEMA}".library SET genre_id = $2 WHERE id = $1`, [ids[key], JAZZ]);
       }
-      const batch = FILTERS.flatMap(([, filters, expected]) =>
-        [0, 1].map((page) => ({
-          q: 'pratt',
-          sort: 'relevance',
-          limit: Math.ceil(expected.length / 2),
-          page,
-          ...filters,
-        }))
+      // Other records may match `pratt` too, so the pages are sized and checked against the whole filtered list.
+      const relevance = (extra) => ({ q: 'pratt', sort: 'relevance', limit: 100000, ...extra });
+      whole = search(
+        FILTERS.map(([, filters]) => relevance(filters)),
+        'true'
+      );
+      const batch = FILTERS.flatMap(([, filters], index) =>
+        [0, 1].map((page) => relevance({ limit: Math.ceil(whole[index].total / 2), page, ...filters }))
       );
       filtered = search(batch, 'true');
     }, 200000);
@@ -239,10 +240,16 @@ describe('GET /library/query sort=relevance', () => {
     });
 
     test.each(FILTERS.map(([rule, , expected], index) => [rule, expected, index]))('%s', (_rule, expected, index) => {
+      const all = whole[index];
       const answered = filtered.slice(index * 2, index * 2 + 2);
 
-      expect(answered.flatMap(probeKeys)).toEqual(expected);
-      expect(answered.map((page) => page.total)).toEqual([expected.length, expected.length]);
+      expect(probeKeys(all)).toEqual(expected);
+      expect(answered.flatMap((page) => page.rows)).toEqual(all.rows);
+      expect([all, ...answered].map((page) => page.total)).toEqual(Array(3).fill(all.rows.length));
+    });
+
+    test('the record on two bins shows the heavier one', () => {
+      expect(whole[0].rows.filter((row) => row.id === ids.pitch)).toEqual([{ id: ids.pitch, rotation_bin: 'H' }]);
     });
   });
 
