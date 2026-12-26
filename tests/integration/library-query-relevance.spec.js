@@ -8,6 +8,7 @@ const { runTsxDriver } = require('../utils/run-tsx-driver');
 const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 const ROCK = 11;
 const CD = 1;
+const JAZZ = 7;
 
 // [key, artist, album, plays]. Insertion order is id order.
 const PROBES = [
@@ -175,6 +176,73 @@ describe('GET /library/query sort=relevance', () => {
 
     test.each([0, 1])('keep that order ahead of the alias-only rows in the merge (order %#)', (index) => {
       expect(probeKeys(merged[index])).toEqual([...BY_PLAYS, 'second', 'partial']);
+    });
+  });
+
+  describe('with filters, over two pages', () => {
+    // [rule, filters, expected `pratt` results, in relevance order]
+    const FILTERS = [
+      ['rotation_bins, one record on two of them', { rotation_bins: ['S', 'H'] }, ['pitch', 'crowd', 'middle']],
+      ['missing=true', { missing: true }, ['prattle', 'title', 'middle']],
+      ['missing=false', { missing: false }, ['pitch', 'signs', 'back', 'crowd', 'start']],
+      ['a genre', { genres: ['Jazz'] }, ['back', 'title', 'middle']],
+    ];
+    // `[key, rotation_bin, days from today to kill_date]`; `title` is killed today, so it is no longer in rotation.
+    const BINS = [
+      ['pitch', 'S', null],
+      ['pitch', 'H', null],
+      ['crowd', 'S', 1000],
+      ['middle', 'H', null],
+      ['title', 'S', 0],
+      ['prattle', 'M', null],
+    ];
+    let filtered;
+
+    beforeAll(async () => {
+      for (const [key, bin, days] of BINS) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".rotation (album_id, rotation_bin, kill_date)
+           VALUES ($1, $2, CURRENT_DATE + $3::int)`,
+          [ids[key], bin, days]
+        );
+      }
+      // `signs` was lost and then found, so it is not missing.
+      for (const key of ['prattle', 'title', 'middle', 'signs']) {
+        await sql.unsafe(`UPDATE "${SCHEMA}".library SET date_lost = '2021-01-01', date_found = $2 WHERE id = $1`, [
+          ids[key],
+          key === 'signs' ? '2022-01-01' : null,
+        ]);
+      }
+      for (const [index, key] of ['back', 'title', 'middle'].entries()) {
+        const artistId = artistIds[PROBES.find((p) => p[0] === key)[1]];
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+           VALUES ($1, $2, $3)`,
+          [artistId, JAZZ, 861 + index]
+        );
+        await sql.unsafe(`UPDATE "${SCHEMA}".library SET genre_id = $2 WHERE id = $1`, [ids[key], JAZZ]);
+      }
+      const batch = FILTERS.flatMap(([, filters, expected]) =>
+        [0, 1].map((page) => ({
+          q: 'pratt',
+          sort: 'relevance',
+          limit: Math.ceil(expected.length / 2),
+          page,
+          ...filters,
+        }))
+      );
+      filtered = search(batch, 'true');
+    }, 200000);
+
+    afterAll(async () => {
+      await sql`DELETE FROM ${sql(SCHEMA)}.rotation WHERE album_id IN ${sql(Object.values(ids))}`;
+    });
+
+    test.each(FILTERS.map(([rule, , expected], index) => [rule, expected, index]))('%s', (_rule, expected, index) => {
+      const answered = filtered.slice(index * 2, index * 2 + 2);
+
+      expect(answered.flatMap(probeKeys)).toEqual(expected);
+      expect(answered.map((page) => page.total)).toEqual([expected.length, expected.length]);
     });
   });
 

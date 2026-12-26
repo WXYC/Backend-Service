@@ -64,7 +64,7 @@ const CASES = [
   ['albums order records within a level', 'drag city', ['3:eureka', '3:love']],
   ['repeated words and punctuation are ignored', 'juana & DOGA Juana', ['1:doga']],
   ['an apostrophe is text', "o'rourke", ['1:eureka']],
-  ['a backslash and tsquery operators are text', 'eureka\\ (eureka|', ['3:eureka']],
+  ['a backslash and tsquery operators are text', 'eureka\\ (eureka|', ['1:eureka']],
   ['a hyphenated word', 'random-noise', ['1:transient']],
 ];
 
@@ -321,7 +321,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
     await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
     const queries = [
-      ...CASES.map(([, q]) => ({ q })),
+      ...CASES.map(([, q]) => ({ q, levels: true })),
       { q: 'stereo', limit: 2 },
       { q: 'stereo', limit: 2, page: 1 },
       { q: 'stereo', limit: 2, page: 500 },
@@ -354,7 +354,9 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
   test.each(CASES.map(([rule, q, expected], index) => [rule, q, expected, index]))(
     '%s: %j -> %j',
     (_rule, _q, expected, index) => {
-      expect(probeKeys(answers[index])).toEqual(expected.map((entry) => entry.split(':')[1]));
+      const { levels } = answers[index];
+
+      expect(probeKeys(answers[index]).map((key) => `${levels[ids[key]]}:${key}`)).toEqual(expected);
     }
   );
 
