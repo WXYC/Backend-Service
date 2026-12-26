@@ -22,6 +22,7 @@
 // to every `drizzle-orm` require. The compiled bundle needs the real one.
 jest.unmock('drizzle-orm');
 
+const fs = require('fs');
 const path = require('path');
 const { getTestDb } = require('../utils/db');
 
@@ -32,14 +33,32 @@ const SCHEMA = `wxyc_test_lti_${Date.now().toString(36)}_${Math.floor(Math.rando
 process.env.WXYC_SCHEMA_NAME = SCHEMA;
 
 const distDir = path.join(__dirname, '..', '..', 'jobs', 'library-track-index', 'dist');
-const { loadLegacyIdPage } = require(path.join(distDir, 'query.cjs'));
-const { runWritePass } = require(path.join(distDir, 'write.cjs'));
+const { loadLegacyIdPage, askPins } = require(path.join(distDir, 'query.cjs'));
+const { runWritePass, checkFloors, removals } = require(path.join(distDir, 'write.cjs'));
 const { writeTrackRows } = require(path.join(distDir, 'query.cjs'));
 
 /** A counting pass that passes both floors against the handful of rows a test stores. */
 const HEALTHY = { pins: 100, pins_with_tracks: 100, pins_outside_cache: 0 };
 /** Above every seeded and minted legacy id, so the cursor isolates this spec's rows. */
 const BASE = 1_900_000_000;
+
+/**
+ * The statements the job's README gives an operator for removing a batch of pins, read from the README so that
+ * the documented SQL is the tested SQL: every statement of its `sql` blocks that uses `removed_pins`, in order.
+ */
+const readmeStatements = () => {
+  const readme = fs.readFileSync(path.join(distDir, '..', 'README.md'), 'utf8');
+  const section = readme.split('\n## Removing a batch of pins on purpose\n')[1].split('\n## ')[0];
+  return [...section.matchAll(/```sql\n([\s\S]*?)```/g)]
+    .flatMap(([, block]) =>
+      block
+        .split('\n')
+        .filter((line) => !line.trim().startsWith('\\'))
+        .join('\n')
+        .split(';')
+    )
+    .filter((statement) => statement.includes('removed_pins'));
+};
 
 /** The tables that reference `library`, and the column each does it by. */
 const CHILDREN = {
@@ -756,5 +775,110 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
 
     expect(await row(compiled)).toMatchObject({ source: 'compilation', discogs_release_id: 55 });
     expect(await row(emptied)).toMatchObject({ source: 'override', discogs_release_id: 55, titles: [] });
+  });
+
+  it('removes a batch of pins above the count floor by the steps in the README', async () => {
+    const BATCH = 'example-batch-2026';
+    const inBatch = (n, title, over) => pinRecord(n, title, { source: BATCH, ...over });
+    const deleted = await seed(1);
+    const compiled = await seed(2);
+    const described = await seed(3);
+    const repinned = await seed(4);
+    const moved = await seed(5);
+    const emptied = await seed(6);
+    for (const n of [1, 2, 3, 4, 5, 6]) {
+      inBatch(n, 'la paradoja');
+    }
+    await compile(compiled, 'Cybele');
+    await compile(emptied, 'Cybele');
+    await describeAlbum(described, [{ title: 'Back, Baby' }]);
+    await run();
+
+    // Since the last run one pin of the batch moved to another release, and one record's compilation rows went.
+    inBatch(5, 'eras', { discogs_release_id: 66 });
+    await uncompile(emptied);
+    // Step 1, the saved list, and step 2, its removal from LML.
+    const saved = [...pins].filter(([, p]) => p.source === BATCH);
+    for (const [legacyReleaseId] of saved) {
+      pins.delete(legacyReleaseId);
+    }
+    // One record of the list is pinned again, under another batch.
+    pinRecord(4, 'la paradoja', { source: 'md-user-1' });
+
+    await expect(run()).rejects.toThrow(/count floor held 5 delete/);
+
+    const stored = async () =>
+      new Map(
+        (
+          await sql`
+            SELECT d.library_id, d.xmin::text || ':' || i.xmin::text AS xmin
+            FROM ${sql(SCHEMA)}.library_track_data d
+            JOIN ${sql(SCHEMA)}.library_track_index i USING (library_id)
+            WHERE d.library_id IN ${sql(records)}
+          `
+        ).map((r) => [r.library_id, r.xmin])
+      );
+    const changed = (before, after) => records.filter((id) => before.get(id) !== after.get(id));
+    const before = await stored();
+
+    // Steps 3 to 5, on one connection as the README has them in one session.
+    const [create, scope, update, leftover] = readmeStatements().map((statement) =>
+      statement.replaceAll('wxyc_schema.', `"${SCHEMA}".`).replaceAll(":'batch'", `'${BATCH}'`)
+    );
+    let scoped;
+    let updated;
+    let others;
+    await sql.begin(async (tx) => {
+      await tx.unsafe(create);
+      for (const [legacy_release_id, { discogs_release_id }] of saved) {
+        await tx`INSERT INTO removed_pins ${tx({ legacy_release_id, discogs_release_id })}`;
+      }
+      scoped = await tx.unsafe(scope);
+      updated = (await tx.unsafe(update)).count;
+      others = await tx.unsafe(leftover);
+      await tx`DROP TABLE removed_pins`;
+    });
+
+    expect([...scoped]).toEqual([
+      { source: 'compilation', source_batch: null, count: 1 },
+      { source: 'override', source_batch: BATCH, count: 2 },
+      { source: 'override', source_batch: null, count: 1 },
+    ]);
+    expect(updated).toBe(4);
+    const afterUpdate = await stored();
+    expect(changed(before, afterUpdate).filter((id) => ![deleted, compiled, described, emptied].includes(id))).toEqual(
+      []
+    );
+    // Listed records whose row still names a release: the one on an older release, and the re-pinned one.
+    expect([...others]).toEqual([{ count: 2 }]);
+
+    // The dry run's `removed_pins`: the `override` rows of step 3 and the older release, not the re-pinned one.
+    const all = [...pins.values()];
+    expect(await removals(await askPins(lookup, await loadLegacyIdPage(BASE_SOURCE, 1000)))).toMatchObject({
+      removed_pins: 3 + 1,
+    });
+    expect(await checkFloors({ pins: all.length, pins_with_tracks: all.length, pins_outside_cache: 0 })).toMatchObject({
+      pass_floor_holds: true,
+      count_floor_holds: true,
+      deletes_allowed: true,
+    });
+
+    expect(await run()).toMatchObject({ deleted: 3, written: 1, held: 0 });
+    expect([await row(deleted), await row(moved), await row(emptied)]).toEqual([undefined, undefined, undefined]);
+    expect(await row(compiled)).toMatchObject({ source: 'compilation', discogs_release_id: null, titles: ['Cybele'] });
+    expect(await row(described)).toMatchObject({ source: 'album_metadata', titles: ['Back, Baby'] });
+    expect(await row(repinned)).toMatchObject({ source_batch: 'md-user-1', discogs_release_id: 55 });
+    // Only the records the run had to judge were written: not the re-pinned one, and no bystander.
+    expect(changed(afterUpdate, await stored())).toEqual([deleted, described, moved, emptied]);
+
+    // Undo: the pins go back under the same batch, and the next run rebuilds the rows.
+    for (const [legacyReleaseId, p] of saved.filter(([id]) => id !== BASE_SOURCE + 4)) {
+      pins.set(legacyReleaseId, p);
+    }
+    await run();
+    for (const id of [deleted, described, moved, emptied]) {
+      expect(await row(id)).toMatchObject({ source: 'override', source_batch: BATCH });
+    }
+    expect(await row(compiled)).toMatchObject({ source: 'compilation', discogs_release_id: 55 });
   });
 });
