@@ -1308,16 +1308,26 @@ describe('library-track-index track sources', () => {
     });
     const baseline = releases();
     uncompile(2);
+    for (const id of [1, 2, 3]) {
+      stored.library_track_index.delete(id);
+    }
     damage();
 
     await run();
 
     const kept = lines.filter((l) => l.step === 'kept');
-    expect(kept.map((l) => [l.library_id, l.legacy_release_id, l.reason])).toEqual(
-      Array.from({ length: 11 }, (_, i) => [i + 1, 5000 + i, 'no_pin'])
-    );
-    // One call a page in each pass: a held record is not asked about again.
-    expect(sentIds()).toHaveLength(2);
+    const said = (id: number) => ({ ...kept.find((l) => l.library_id === id) });
+    expect(
+      kept.map((l) => [l.library_id, l.legacy_release_id, l.reason] as number[]).sort(([a], [b]) => a - b)
+    ).toEqual(Array.from({ length: 11 }, (_, i) => [i + 1, 5000 + i, 'no_pin']));
+    // Each line says what the run did: the page rebuilt record 1, record 2 was emptied, record 3 was not touched.
+    expect([1, 2, 3].map((id) => [said(id).message, said(id).indexed])).toEqual([
+      ['kept the stored release', undefined],
+      ['kept the stored release', undefined],
+      ['kept the stored tracks', false],
+    ]);
+    // Only the record with compilation tracks to remove is asked about again.
+    expect(sentIds().slice(2)).toEqual([[5001]]);
     expect(line('held')).toMatchObject({ held: 11, kept: 11, deleted: 0 });
     expect(releases()).toEqual(baseline);
     expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele']]);
@@ -1330,6 +1340,68 @@ describe('library-track-index track sources', () => {
     expect(line('held')).toMatchObject({ held: 11, deleted: 0 });
     expect(releases()).toEqual(baseline);
     expect(process.exitCode).toBe(1);
+  });
+
+  it.each<[string, () => void]>([
+    ['gone', () => delete pins[5000]],
+    ['outside the cache', () => (pins[5000] = album({ in_cache: false, tracks: [] }))],
+  ])('keeps removed compilation tracks in place when a later page fails, the pin %s', async (_name, damage) => {
+    table = rows(1001);
+    pins = Object.fromEntries(table.slice(0, 200).map((r) => [r.legacy_release_id, album()]));
+    cta(1, 'Cybele');
+    await firstRun();
+    uncompile(1);
+    damage();
+    // Two counting pages and the first write page answer; the second write page fails.
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(() => Promise.reject(new Error('socket hang up')));
+
+    await run();
+
+    expect(process.exitCode).toBe(1);
+    expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele']]);
+  });
+
+  it('does not ask again about a row that is empty because the pinned tracklist is', async () => {
+    pins = { 5000: album({ tracks: [] }) };
+    await pass();
+    fetchMock.mockClear();
+
+    await pass();
+
+    expect(sentIds()).toHaveLength(1);
+  });
+
+  it('deletes a record with removed compilation rows, a pin outside the cache and no stored release', async () => {
+    cta(1, 'Cybele');
+    await pass();
+    uncompile(1);
+    pins = { 5000: album({ in_cache: false, tracks: [] }) };
+
+    await pass();
+
+    expect(data(1)).toBeUndefined();
+    expect(line('finished')).toMatchObject({ deleted: 1, kept: 0 });
+  });
+
+  it('keeps the release when a pin outside the cache goes between the page and the second visit', async () => {
+    cta(1, 'Cybele');
+    pins = { 5000: album() };
+    await pass();
+    uncompile(1);
+    pins[5000] = album({ in_cache: false, tracks: [] });
+    fetchMock.mockImplementationOnce(answer).mockImplementationOnce((url, init) => {
+      delete pins[5000];
+      return answer(url, init);
+    });
+
+    await pass();
+
+    expect(provenance(1)).toEqual(['override', null, 55, []]);
+    expect(line('finished')).toMatchObject({ held: 1, deleted: 0 });
   });
 
   it('moves every lost pin to its next source when the floors hold', async () => {
@@ -1345,7 +1417,7 @@ describe('library-track-index track sources', () => {
 
     expect(provenance(1)).toEqual(['compilation', null, null, ['Cybele']]);
     expect([data(2), data(3), data(4)]).toEqual([undefined, undefined, undefined]);
-    expect(line('finished')).toMatchObject({ deleted: 3, held: 0, kept: 0, data_only: 1, written: 1 });
+    expect(line('finished')).toMatchObject({ deleted: 3, held: 0, kept: 0, data_only: 1, written: 0 });
     expect(process.exitCode).toBe(0);
   });
 
@@ -1495,6 +1567,8 @@ describe('library-track-index track sources', () => {
     await catalog(() => {
       cta(1, 'Cybele');
       cta(201, 'Cybele');
+      // No pin and no compilation rows: it holds no row, so there is nothing to delete.
+      table.push(row(202, 9999));
     });
     uncompile(201);
     flag(40);

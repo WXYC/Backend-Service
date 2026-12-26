@@ -1,6 +1,6 @@
 /**
  * BS#3752, BS#3753: the statements of `jobs/library-track-index` against the
- * live `library`, `compilation_track_artist`, `library_track_data` and
+ * `library`, `compilation_track_artist`, `library_track_data` and
  * `library_track_index` tables.
  *
  * Runs the REAL compiled statements (`jobs/library-track-index/dist/query.cjs`
@@ -9,6 +9,11 @@
  * SQL reads `legacy_release_id`, filters, orders and pages as intended, that the
  * upserts, deletes, row locks and `to_tsvector` run, and that a second run
  * leaves every row alone.
+ *
+ * The job walks the whole of `library`, so its counts and its deletes reach
+ * every record in the database. It runs here against a schema of this spec's
+ * own: copies of the four tables as the migrations left them, holding only the
+ * rows seeded below.
  *
  * Rebuild after editing either file (`npm run build --workspace=@wxyc/library-track-index`).
  */
@@ -20,24 +25,42 @@ jest.unmock('drizzle-orm');
 const path = require('path');
 const { getTestDb } = require('../utils/db');
 
+/** The schema the migrations filled, which the copies are made from. */
+const SHARED_SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
+const SCHEMA = `wxyc_test_lti_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6)}`;
+// `@wxyc/database` reads this as the bundles below load it. Jest gives each spec file its own `process.env`.
+process.env.WXYC_SCHEMA_NAME = SCHEMA;
+
 const distDir = path.join(__dirname, '..', '..', 'jobs', 'library-track-index', 'dist');
 const { loadLegacyIdPage } = require(path.join(distDir, 'query.cjs'));
 const { runWritePass } = require(path.join(distDir, 'write.cjs'));
 const { writeTrackRows } = require(path.join(distDir, 'query.cjs'));
 
-const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 /** A counting pass that passes both floors against the handful of rows a test stores. */
 const HEALTHY = { pins: 100, pins_with_tracks: 100, pins_outside_cache: 0 };
 /** Above every seeded and minted legacy id, so the cursor isolates this spec's rows. */
 const BASE = 1_900_000_000;
 
-/** Track rows of records other than `ids`: whatever sources the shared database holds, the job indexes too. */
-const othersIndexed = async (sql, ids) => {
-  const [{ n }] = await sql`
-    SELECT count(*)::int AS n FROM ${sql(SCHEMA)}.library_track_data WHERE library_id NOT IN ${sql(ids)}
-  `;
-  return n;
-};
+const CHILDREN = ['compilation_track_artist', 'library_track_data', 'library_track_index'];
+
+beforeAll(async () => {
+  const sql = getTestDb();
+  await sql.unsafe(`CREATE SCHEMA "${SCHEMA}"`);
+  for (const table of ['library', ...CHILDREN]) {
+    await sql.unsafe(`CREATE TABLE "${SCHEMA}".${table} (LIKE "${SHARED_SCHEMA}".${table} INCLUDING ALL)`);
+  }
+  // LIKE copies no foreign keys, and the cascades are what clean up after a deleted record.
+  for (const table of CHILDREN) {
+    await sql.unsafe(`
+      ALTER TABLE "${SCHEMA}".${table}
+      ADD FOREIGN KEY (library_id) REFERENCES "${SCHEMA}".library (id) ON DELETE CASCADE
+    `);
+  }
+});
+
+afterAll(async () => {
+  await getTestDb().unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+});
 
 describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => {
   let sql;
@@ -167,11 +190,10 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
   });
 
   it('writes nothing on the second run', async () => {
-    const others = await othersIndexed(sql, [tracked, empty]);
     expect(second.counts).toEqual({
       written: 0,
       data_only: 0,
-      unchanged: 2 + others,
+      unchanged: 2,
       kept: 0,
       deleted: 0,
       held: 0,
@@ -287,9 +309,7 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
     const before = await stored();
     pins.delete(BASE_DELETE + 2);
 
-    const others = await othersIndexed(sql, [...ids, ...bystanders]);
-
-    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 + BYSTANDERS + others });
+    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 + BYSTANDERS });
     expect(await stored()).toEqual({
       data: [before.data[0], before.data[2]],
       index: [before.index[0], before.index[2]],
@@ -383,6 +403,42 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
     expect(await storedIds()).toEqual(both(ids[0], ids[2]));
   });
 
+  it('reads for a removal on the connection that holds the record against deletion', async () => {
+    const legacyReleaseId = BASE_DELETE + 2;
+    pins.delete(legacyReleaseId);
+    let run_;
+    let settled = false;
+    // A second connection locks `compilation_track_artist` as the second visit asks about the
+    // record, so the run stops on the first read that judges the removal.
+    await sql.begin(async (holder) => {
+      const [{ pid }] = await holder`SELECT pg_backend_pid() AS pid`;
+      let asked = 0;
+      const lockAtSecondVisit = async (legacyIds) => {
+        if (legacyIds.includes(legacyReleaseId) && ++asked === 2) {
+          await holder`LOCK TABLE ${holder(SCHEMA)}.compilation_track_artist IN ACCESS EXCLUSIVE MODE`;
+        }
+        return answer(legacyIds);
+      };
+      run_ = run(HEALTHY, lockAtSecondVisit).finally(() => (settled = true));
+      run_.catch(() => {});
+      let waiting = [];
+      while (waiting.length === 0 && !settled) {
+        waiting = await sql`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_locks l
+            WHERE l.pid = a.pid AND l.granted AND l.mode = 'RowShareLock'
+              AND l.relation = ${`${SCHEMA}.library`}::regclass
+          ) AS holds_records
+          FROM pg_stat_activity a WHERE ${pid}::int = ANY (pg_blocking_pids(a.pid))
+        `;
+      }
+      // Dropping `FOR KEY SHARE`, or reading outside the transaction, leaves the waiting backend without it.
+      expect(waiting).toEqual([{ holds_records: true }]);
+    });
+
+    await expect(run_).resolves.toMatchObject({ deleted: 1 });
+  });
+
   it('holds the deletes when the write pass sees pins the counting pass did not lose', async () => {
     const before = await stored();
     pins.clear();
@@ -393,11 +449,6 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
 
   it('deletes nothing when a late page fails', async () => {
     pins.delete(BASE_DELETE + 1);
-    // A page size that ends the first page on the second record, so the third is on a later one.
-    const [{ pageSize }] = await sql`
-      SELECT count(*)::int AS "pageSize" FROM ${sql(SCHEMA)}.library
-      WHERE legacy_release_id <= ${BASE_DELETE + 2}
-    `;
     const failsLate = async (legacyIds) => {
       if (legacyIds.includes(BASE_DELETE + 3)) {
         throw new Error('socket hang up');
@@ -405,7 +456,8 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
       return answer(legacyIds);
     };
 
-    await expect(run(HEALTHY, failsLate, pageSize)).rejects.toThrow('socket hang up');
+    // A page of two, so the third record is on a later page than the first.
+    await expect(run(HEALTHY, failsLate, 2)).rejects.toThrow('socket hang up');
     expect(await storedIds()).toEqual(both(...ids));
   });
 
