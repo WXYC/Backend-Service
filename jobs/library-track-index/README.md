@@ -78,7 +78,7 @@ Do steps 2 to 6 away from 13:37 UTC (5:37 AM PST, 6:37 AM PDT), and start while 
 
    Stop on any error, and on `COPY 0`: the batch name is wrong, or [the pins are already gone](#if-the-pins-are-already-gone).
 
-2. Remove the saved pins, and only those, still on the discogs-cache. `DELETE` must report the same number as both `COPY` lines, and the count must be 0: `COMMIT` if so, `ROLLBACK` if not.
+2. Remove the saved pins, and only those, still on the discogs-cache. `DELETE` must report the same number as both `COPY` lines, and the count must be 0: `COMMIT` if so, `ROLLBACK` if not. Answer at once: until you do, a music director cannot change the pins of these records.
 
    ```sql
    BEGIN;
@@ -127,21 +127,28 @@ Do steps 2 to 6 away from 13:37 UTC (5:37 AM PST, 6:37 AM PDT), and start while 
    WHERE d.discogs_release_id IS NOT NULL;
    ```
 
-   Go on only if the dry run's `finished` line has `pass_floor_holds`, `count_floor_holds` and `deletes_allowed` true, `held` 0, and `removed_pins` in range. At least: the number of `override` rows in step 3 (both kinds), less any listed records you know were pinned again or flagged `discogs_unavailable` since. 0, or far fewer, means the LML the job asks still has the pins (step 2 was skipped, rolled back or run on another discogs-cache), and the job would write the numbers back: do step 2 on the LML's own discogs-cache, then the dry run again, or start again at step 3 if the job has run since. With no `override` rows in step 3 this cannot tell. At most: that number plus the count above, which is rows from another pin than the saved one (an older release or batch, or a pin set again since). More means that pins outside the batch are missing too: find out why first. `would_delete` can be smaller than `removed_pins`, because some records move to another source.
+   Go on only if the dry run's `finished` line passes all of these:
+
+   - `pass_floor_holds` is true. If not, the pins still in LML are not in the discogs-cache with a track: fix that first.
+   - `count_floor_holds` and `deletes_allowed` are true and `held` is 0. If not, step 4 was not committed, or more pins are missing than are listed.
+   - `removed_pins` is at least the number of `override` rows in step 3 (both kinds), less any listed records you know were pinned again or flagged `discogs_unavailable` since. Fewer, 0 above all, means the LML the job asks still has the pins: do step 2 on its own discogs-cache, then the dry run again (from step 3 if the job has run since). With no `override` rows in step 3 this cannot tell.
+   - `removed_pins` is at most that number of `override` rows plus the count above. More means pins outside the batch are missing: find out why, and put them back, first.
 
 6. Run the job, or leave it to the nightly run if `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` is set for it. Each record moves to its compilation or album metadata tracks, or loses both rows.
 
-To undo, put the pins back from step 1's file, with the same `source`, in `psql` on the discogs-cache. A record pinned again since keeps its newer pin. The next run rebuilds the rows of the pins whose release is in the discogs-cache.
+To undo, put the pins back from the saved file in `psql` on the discogs-cache. A record pinned again since keeps its newer pin. The next run rebuilds the rows of the pins whose release is in the discogs-cache.
 
 ```sql
-CREATE TEMP TABLE restored_pins (LIKE lml_cache.library_release_override);
+CREATE TEMP TABLE restored_pins AS TABLE lml_cache.library_release_override WITH NO DATA;
 \copy restored_pins (library_id, discogs_release_id, source, note, created_at, updated_at) FROM '<file>' CSV
-INSERT INTO lml_cache.library_release_override SELECT * FROM restored_pins ON CONFLICT (library_id) DO NOTHING;
+INSERT INTO lml_cache.library_release_override SELECT * FROM restored_pins WHERE source IS NOT NULL ON CONFLICT (library_id) DO NOTHING;
 ```
+
+A list rebuilt for pins already gone can hold rows with no source, which this leaves out. Put one back only once you know its batch, with `UPDATE restored_pins SET source = '<batch>' WHERE library_id = <id>;` before the `INSERT`.
 
 ### If the pins are already gone
 
-With step 1's file, go on at step 3. With another copy of the pins (a seed file, a database backup), put them back and start at step 1. With neither, build the list from the rows Backend-Service still stores. It takes the rows that name a release, hold this batch or none, and have no pin in LML now. A row with no batch cannot be told from one that another removal left, so the list takes them all. An `override` row of another batch that lost its pin is left out, and stops step 5.
+With step 1's file, go on at step 3. With another copy of the pins (a seed file, a database backup), put them back and start at step 1. With neither, build the list from the rows Backend-Service still stores: those that name a release, hold this batch or none, and have no pin in LML now.
 
 On the discogs-cache, save the ids that still have a pin:
 
@@ -149,18 +156,24 @@ On the discogs-cache, save the ids that still have a pin:
 \copy (SELECT library_id FROM lml_cache.library_release_override) TO 'current.csv' CSV
 ```
 
-On the Backend-Service database, run step 3's `\set` and `CREATE TEMP TABLE`, then this in place of its `\copy`, and go on with step 3's `SELECT`. The saved file is the only record of these pins once the job has run: keep it.
+On the Backend-Service database, run step 3's `\set` and `CREATE TEMP TABLE`, then this in place of its `\copy`:
 
 ```sql
 CREATE TEMP TABLE current_pins (legacy_release_id integer PRIMARY KEY);
 \copy current_pins FROM 'current.csv' CSV
-INSERT INTO removed_pins (legacy_release_id, discogs_release_id)
-SELECT l.legacy_release_id, d.discogs_release_id
+INSERT INTO removed_pins (legacy_release_id, discogs_release_id, source, created_at, updated_at)
+SELECT l.legacy_release_id, d.discogs_release_id, d.source_batch, now(), now()
 FROM wxyc_schema.library l
 JOIN wxyc_schema.library_track_data d ON d.library_id = l.id
 WHERE d.discogs_release_id IS NOT NULL AND (d.source_batch = :'batch' OR d.source_batch IS NULL)
   AND NOT EXISTS (SELECT 1 FROM current_pins c WHERE c.legacy_release_id = l.legacy_release_id);
-\copy (SELECT legacy_release_id, discogs_release_id FROM removed_pins) TO PROGRAM 'set -C && cat > <file>' CSV
+SELECT legacy_release_id, discogs_release_id FROM removed_pins WHERE source IS NULL ORDER BY legacy_release_id;
+```
+
+Judge the rows that last `SELECT` lists. They have no batch, so one may be another batch's lost pin. That record would keep its tracks and lose its release number, which only the saved file would still hold, and no later check shows it. If one is not this batch's, set its pin again in LML and rebuild the list in a new session. Then save the list, which is the only record of these pins once the job has run, and go on with step 3's `SELECT`.
+
+```sql
+\copy (SELECT * FROM removed_pins) TO PROGRAM 'set -C && cat > <file>' CSV
 ```
 
 ## Pins set by a music director
