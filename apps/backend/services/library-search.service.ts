@@ -271,6 +271,8 @@ export async function searchLibrary(
     params = { ...params, sort: 'album', order: 'asc' };
   }
   let conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
+  // A cut below rewrites `params.q`; names are still compared with everything typed.
+  const typedQuery = params.q;
   // Planned before any database work, so a query over the term limit is refused without costing any.
   const branches = sharedMatcher ? planBranches(conditions) : [];
   if (branches[0]?.cut) {
@@ -316,7 +318,12 @@ export async function searchLibrary(
   // the view query below. Any other empty result is final.
   if (sharedMatcher && conditions.length > 0) {
     if (branches.length === 0) return searchLibrary({ ...params, q: '' });
-    const flat = await searchFlatFirst(branches, params, { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin });
+    const flat = await searchFlatFirst(
+      branches,
+      params,
+      { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin },
+      typedQuery
+    );
     if (flat.total > 0 || !(aliasActive || isPlainTextQuery(conditions))) {
       return { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
     }

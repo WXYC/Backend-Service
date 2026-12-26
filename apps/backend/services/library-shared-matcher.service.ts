@@ -304,11 +304,14 @@ function matchedCte(branches: FlatBranch[], scored = false): SQL {
  *
  * @param branches Non-empty output of {@link planBranches}.
  * @param view The caller's view-row projection and the joins it depends on.
+ * @param typedQuery The query as typed, which `relevance` compares names with. It differs from `params.q` when the
+ *   term limit cut the query.
  */
 export async function searchFlatFirst(
   branches: FlatBranch[],
   params: LibraryQueryParams,
-  view: { projection: SQL; joins: SQL }
+  view: { projection: SQL; joins: SQL },
+  typedQuery: string = params.q
 ): Promise<{ rows: unknown[]; total: number }> {
   // The view inner-joins this membership, so it must bound the page and the count too, as the filters do.
   const predicates = [
@@ -336,7 +339,7 @@ export async function searchFlatFirst(
     // affect rank, and neither side of an `OR` is the whole query.
     const [first, ...others] = branches;
     if (others.length === 0 && first.predicates.length === 0 && first.excluded.length === 0) {
-      columns = sql`${nameGroup(params.q.trim())} AS page_name_group, ${columns}`;
+      columns = sql`${nameGroup(typedQuery.trim())} AS page_name_group, ${columns}`;
       keys = sql`page_name_group ASC, ${keys}`;
     }
   } else {
