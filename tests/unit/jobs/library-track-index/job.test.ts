@@ -1751,6 +1751,30 @@ describe('library-track-index track sources', () => {
     expect(line('finished')).toMatchObject({ written: 1, deleted: 0 });
   });
 
+  it.each<[string, Partial<NonNullable<Pin>>]>([
+    ['with an empty tracklist', { tracks: [] }],
+    ['outside the cache', { in_cache: false, tracks: [] }],
+  ])('keeps album metadata rows when a pin %s is gone again by the second visit', async (_name, over) => {
+    describeAlbum(1, 'eras');
+    pins = { 5001: album(), 5002: album() };
+    await pass();
+    const index = stored.library_track_index.get(1);
+    pins[5000] = album(over);
+    fetchMock.mockImplementationOnce(answer).mockImplementationOnce((url, init) => {
+      delete pins[5000];
+      return answer(url, init);
+    });
+    const reads = tracklistReads();
+
+    await pass();
+
+    expect(provenance(1)).toEqual(['album_metadata', null, null, ['eras']]);
+    expect(stored.library_track_index.get(1)).toBe(index);
+    expect([...writes, ...deletes]).toEqual([]);
+    // The page saw a pin, so only the second visit reads the tracklist.
+    expect(reads).toEqual([[1]]);
+  });
+
   it('reads the tracklist on the transaction it was given, not on the pool', async () => {
     describeAlbum(1, 'eras');
     pins = { 5001: album() };
