@@ -545,6 +545,15 @@ describe('shared catalog matcher', () => {
         expect(data).toContain(group);
       });
 
+      it('compares names with all the typed words when the term limit cuts the match to the latest 16', async () => {
+        const typed = Array.from({ length: 17 }, (_, i) => `word${i + 1}`).join(' ');
+        const [data] = await run(typed);
+
+        expect(data).toContain(`lower(${typed}::text)`);
+        expect(data).not.toContain("to_tsquery('simple', 'word1')");
+        expect(data).toContain("to_tsquery('simple', 'word17')");
+      });
+
       it.each(['artist:stereolab', '"Juana Molina"', 'Juana label:Sonamos', 'Juana NOT Son', 'Juana OR Stereolab'])(
         '%j is more than bare words, so no name is compared',
         async (q) => {

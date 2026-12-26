@@ -450,6 +450,9 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
 
   // Declared last: these records would otherwise turn up in the tables above.
   describe('relevance puts names equal to the whole query first on the top level', () => {
+    // Eighteen different words: a search matches on the latest 16 and compares names with all 18.
+    const LONG_TITLE =
+      'Music From The Station Library Collected Over Many Long Nights By Volunteers Who Never Wanted To Stop Listening';
     // [key, artist, album, alternate artist name, plays]. Each well-played record would lead on plays alone.
     const RECORDS = [
       ['tunes', 'Stereolab', 'Aluminum Tunes', null, 0],
@@ -475,6 +478,8 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['lookMore', 'Cat Power', "Don't Look Back Again", null, 6],
       ['mount', 'Cat Power', 'Mount Eerie - & - Friends', null, 0],
       ['mountMore', 'Cat Power', 'Mount Eerie Friends Again', null, 6],
+      ['long', 'Stereolab', LONG_TITLE, null, 0],
+      ['longMore', 'Stereolab', `${LONG_TITLE} Again`, null, 6],
       ['bangs', '!!!', '!!!', null, 0],
       ['questions', '???', '???', null, 6],
     ];
@@ -495,6 +500,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['several punctuation marks and spaces in a row', 'mount eerie friends', ['mount', 'mountMore']],
       ['a hyphen typed as a space', 'ping pong', ['pingPong', 'pingPongMore']],
       ['a curly apostrophe typed straight', "don't look back", ['look', 'lookMore']],
+      ['a name with more words than the term limit', LONG_TITLE, ['long', 'longMore']],
       ['a NOT term leaves the present keys alone', 'hot NOT zzz', ['hotRats', 'hotBang', 'hotBare']],
       ['a field term leaves the present keys alone', 'hot artist:Juana', ['hotRats', 'hotBang', 'hotBare']],
       ['an OR query leaves the present keys alone', 'hot OR zzz', ['hotRats', 'hotBang', 'hotBare']],

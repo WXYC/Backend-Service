@@ -188,10 +188,10 @@ describe('GET /library/query sort=relevance', () => {
   describe('with filters, over two pages', () => {
     // [rule, filters, expected `pratt` results, in relevance order]
     const FILTERS = [
-      ['rotation_bins, one record on two of them', { rotation_bins: ['S', 'H'] }, ['pitch', 'crowd', 'middle']],
-      ['missing=true', { missing: true }, ['prattle', 'title', 'middle']],
-      ['missing=false', { missing: false }, ['pitch', 'signs', 'back', 'crowd', 'start']],
-      ['a genre', { genres: ['Jazz'] }, ['back', 'title', 'middle']],
+      ['rotation_bins, one record on two of them', { rotation_bins: ['S', 'H'] }, ['crowd', 'pitch', 'middle']],
+      ['missing=true', { missing: true }, ['title', 'prattle', 'middle']],
+      ['missing=false', { missing: false }, ['crowd', 'pitch', 'signs', 'back', 'start']],
+      ['a genre', { genres: ['Jazz'] }, ['title', 'back', 'middle']],
     ];
     // `[key, rotation_bin, days from today to kill_date]`; `title` is killed today, so it is no longer in rotation.
     const BINS = [
