@@ -24,7 +24,7 @@ import {
   type StoredRow,
   type TrackRow,
 } from './query.js';
-import { albumTracks, compilationTracks, decide, pinLost, usesAlbum, type Verdict } from './source.js';
+import { albumTracks, compilationTracks, decide, emptiesTracks, pinLost, usesAlbum, type Verdict } from './source.js';
 
 type Log = ReturnType<typeof createJobLogger>['log'];
 
@@ -178,8 +178,8 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
   };
   /**
    * Records whose pin is gone, and records that are to lose their rows or tracks.
-   * `empties` marks compilation or album metadata tracks with nothing to replace them,
-   * which stay until the second visit whatever the floors say.
+   * `empties` marks tracks with nothing to replace them (`emptiesTracks`), which stay
+   * until the second visit whatever the floors say.
    */
   const lost: { record: PinnedRecord; stored?: StoredRow; row?: TrackRow | null; empties: boolean }[] = [];
   const doomed: typeof lost = [];
@@ -194,8 +194,7 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       for (const known of await gather(records)) {
         const verdict = decide(known, false);
         const { record, stored } = known;
-        const empties =
-          (stored?.source === 'compilation' || stored?.source === 'album_metadata') && verdict.row?.tracks.length === 0;
+        const empties = emptiesTracks(known, verdict);
         const visit = { record, stored, row: verdict.row, empties };
         if (verdict.later) {
           lost.push(visit);

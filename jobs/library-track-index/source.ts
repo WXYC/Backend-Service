@@ -109,6 +109,14 @@ export interface Verdict {
   kept?: 'not_in_cache' | 'empty_tracklist';
 }
 
+/**
+ * The stored row has tracks and the new row has none: compilation or album metadata
+ * tracks with nothing to replace them. `decide` never gives an `override` row with
+ * tracks an empty one.
+ */
+export const emptiesTracks = ({ stored }: Known, { row }: Verdict): boolean =>
+  !!stored && stored.fingerprint !== EMPTY_FINGERPRINT && row?.tracks.length === 0;
+
 /** The row one record should hold. `mayDropPin` is true once the floors allow acting on a lost pin. */
 export const decide = (known: Known, mayDropPin: boolean): Verdict => {
   const { library_id, flagged, pin, compilation, album, stored } = known;

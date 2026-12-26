@@ -8,6 +8,7 @@ import {
   albumTracks,
   compilationTracks,
   decide,
+  emptiesTracks,
   fingerprintOf,
   pinLost,
   type Known,
@@ -333,5 +334,44 @@ describe('the row one record should hold', () => {
     }
     // A record waits for the floors exactly when its pin is lost.
     expect(decide(known, false).later ?? false).toBe(pinLost(known));
+  });
+});
+
+describe('a verdict that empties the stored tracks', () => {
+  const judge = (over: Partial<Known>, mayDropPin = false) => {
+    const known: Known = { library_id: 7, flagged: false, pin: null, compilation: [], album: [], ...over };
+    return emptiesTracks(known, decide(known, mayDropPin));
+  };
+
+  it.each<[string, Partial<Known>, boolean]>([
+    ['compilation rows removed, empty pinned tracklist', { pin: EMPTY_PIN, stored: held('compilation', 55) }, true],
+    ['compilation rows removed, pin outside the cache', { pin: UNCACHED, stored: held('compilation', 55) }, true],
+    ['compilation rows removed and the pin held', { stored: held('compilation', 55) }, true],
+    ['album metadata and an empty pinned tracklist', { pin: EMPTY_PIN, stored: held('album_metadata', null) }, true],
+    ['album metadata and a pin outside the cache', { pin: UNCACHED, stored: held('album_metadata', null) }, false],
+    ['compilation rows still there', { compilation: CTA, stored: held('compilation', 55) }, false],
+    ['an override row and an empty pinned tracklist', { pin: EMPTY_PIN, stored: held('override', 55) }, false],
+    ['an empty override row', { pin: EMPTY_PIN, stored: held('override', 55, []) }, false],
+    ['no stored row', { pin: EMPTY_PIN }, false],
+  ])('%s', (_name, over, empties) => {
+    expect(judge(over)).toBe(empties);
+  });
+
+  // `decide` never gives an override row with tracks an empty one, so the rule needs no source.
+  it('is never true of an override row with tracks', () => {
+    for (const pin of [null, PIN, EMPTY_PIN, UNCACHED]) {
+      for (const flagged of [false, true]) {
+        for (const compilation of [[], CTA]) {
+          for (const album of [[], ALBUM]) {
+            for (const mayDropPin of [false, true]) {
+              for (const release of [null, 55]) {
+                const over = { pin, flagged, compilation, album, stored: held('override', release) };
+                expect([over, judge(over, mayDropPin)]).toEqual([over, false]);
+              }
+            }
+          }
+        }
+      }
+    }
   });
 });
