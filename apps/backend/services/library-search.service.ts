@@ -214,24 +214,10 @@ const CATALOG_ROW_PROJECTION_COLUMNS = {
 /** Raw SQL projection emitted from {@link CATALOG_ROW_PROJECTION_COLUMNS}. */
 const CATALOG_ROW_PROJECTION = rawProjection(CATALOG_ROW_PROJECTION_COLUMNS);
 
-const SORT_COLUMNS: Record<ColumnSort, SQL> = {
-  artist: sql`${library_artist_view.artist_name}`,
-  album: sql`${library_artist_view.album_title}`,
-  plays: playsColumn,
-  date: sql`${library_artist_view.add_date}`,
-};
-
-const SECONDARY_SORT: Record<ColumnSort, SQL> = {
-  artist: sql`${library_artist_view.album_title}`,
-  album: sql`${library_artist_view.artist_name}`,
-  plays: sql`${library_artist_view.artist_name}`,
-  date: sql`${library_artist_view.artist_name}`,
-};
-
-// Bare-column variants for use in an outer ORDER BY after a UNION ALL — once
-// the union closes, the outer query sees the combined column set by SELECT
-// alias, not by underlying table. The qualified `library_artist_view.col`
-// reference in SORT_COLUMNS / SECONDARY_SORT wouldn't resolve at that level.
+// Sort keys for an outer ORDER BY after a UNION ALL: once the union closes, the
+// outer query sees the combined column set by SELECT alias, not by underlying
+// table, so these are bare names. A qualified `library_artist_view.col`
+// reference wouldn't resolve at that level.
 const SORT_COLUMNS_UNQUALIFIED: Record<ColumnSort, SQL> = {
   artist: sql`artist_name`,
   album: sql`album_title`,
