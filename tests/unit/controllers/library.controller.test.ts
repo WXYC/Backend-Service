@@ -4416,8 +4416,11 @@ describe('library.controller', () => {
     describe('sort', () => {
       const original = process.env.CATALOG_SHARED_MATCHER_ENABLED;
       const setFlag = (value: string | undefined) => {
-        if (value === undefined) delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
-        else process.env.CATALOG_SHARED_MATCHER_ENABLED = value;
+        if (value === undefined) {
+          delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+        } else {
+          process.env.CATALOG_SHARED_MATCHER_ENABLED = value;
+        }
         resetSharedMatcherConfig();
       };
       afterAll(() => setFlag(original));

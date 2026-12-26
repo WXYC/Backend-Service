@@ -282,7 +282,9 @@ export async function searchLibrary(
   await validateEnumFilters(params.genres, params.formats);
 
   const sharedMatcher = getCatalogSharedMatcherConfig().enabled;
-  if (params.sort === 'relevance' && !sharedMatcher) params = { ...params, sort: 'album', order: 'asc' };
+  if (params.sort === 'relevance' && !sharedMatcher) {
+    params = { ...params, sort: 'album', order: 'asc' };
+  }
   const conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation
@@ -569,7 +571,31 @@ async function runCascade(params: LibraryQueryParams, q: string): Promise<AlbumS
   if (filtered.length === 0) return [];
 
   const projected = filtered.map(taggedRowToAlbumSearchResultRow);
+  // Before the sort: `relevance` orders these rows by plays.
+  if (params.sort === 'relevance') {
+    await readAlbumPlays(projected);
+  }
   return sortAlbumRows(projected, params);
+}
+
+/**
+ * Set each row's `plays` from the `album_plays` MV, 0 for an album with no row there. Cascade rows arrive carrying
+ * `library.plays`, which nothing maintains (BS#2401).
+ */
+async function readAlbumPlays(rows: AlbumSearchResultRow[]): Promise<void> {
+  const counts = await db
+    .select({ album_id: album_plays.album_id, plays: album_plays.plays })
+    .from(album_plays)
+    .where(
+      inArray(
+        album_plays.album_id,
+        rows.map((row) => row.id)
+      )
+    );
+  const playsById = new Map(counts.map((count) => [count.album_id, count.plays]));
+  for (const row of rows) {
+    row.plays = playsById.get(row.id) ?? 0;
+  }
 }
 
 /**
@@ -603,7 +629,9 @@ function sortAlbumRows(
   const { sort, order } = params;
   const direction = order === 'asc' ? 1 : -1;
   const compare = (a: AlbumSearchResultRow, b: AlbumSearchResultRow): number => {
-    if (sort === 'relevance') return (b.plays ?? 0) - (a.plays ?? 0);
+    if (sort === 'relevance') {
+      return (b.plays ?? 0) - (a.plays ?? 0);
+    }
     const primaryKey = SORT_KEYS[sort];
     const secondaryKey = SECONDARY_SORT_KEYS[sort];
     return (

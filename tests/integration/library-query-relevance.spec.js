@@ -49,11 +49,11 @@ describe('GET /library/query sort=relevance', () => {
   let empty;
   let off;
 
-  const search = (batch, flag) =>
+  const search = (batch, flag, env = {}) =>
     runTsxDriver('tests/utils/run-shared-matcher-search.ts', [JSON.stringify(batch)], {
       marker: 'SEARCH_RESULT',
       timeoutMs: 120000,
-      env: { CATALOG_SHARED_MATCHER_ENABLED: flag },
+      env: { CATALOG_SHARED_MATCHER_ENABLED: flag, ...env },
     });
 
   const probeKeys = (answer) => {
@@ -134,6 +134,49 @@ describe('GET /library/query sort=relevance', () => {
       expect(onDesc[index]).toEqual(on[index]);
     }
   );
+
+  describe('track-fallback rows, found only through compilation_track_artist', () => {
+    // In id order.
+    const CREDITED = ['signs', 'pitch', 'title', 'dots'];
+    const BY_PLAYS = ['title', 'dots', 'pitch', 'signs'];
+    const counts = { signs: 0, pitch: 4, title: 9, dots: 5 };
+    let fallback;
+    let merged;
+
+    beforeAll(async () => {
+      for (const key of CREDITED) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".compilation_track_artist (library_id, artist_name, track_title)
+           VALUES ($1, 'Juana Molina', 'Zanzibar Drift')`,
+          [ids[key]]
+        );
+      }
+      const batch = ['asc', 'desc'].map((order) => ({ q: 'zanzibar drift', sort: 'relevance', order }));
+      fallback = search(batch, 'true', { CATALOG_TRACK_SEARCH_CTA_ENABLED: 'true' });
+      await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".artist_search_alias (artist_id, source, variant, method, confidence, last_verified_at)
+         VALUES ($1, 'discogs_name_variation', 'Zanzibar Drift', 'probe', 1, now())`,
+        [artistIds['Juana Molina']]
+      );
+      merged = search(batch, 'true', {
+        CATALOG_TRACK_SEARCH_CTA_ENABLED: 'true',
+        CATALOG_SEARCH_ALIAS_ENABLED: 'true',
+      });
+    }, 300000);
+
+    afterAll(async () => {
+      await sql`DELETE FROM ${sql(SCHEMA)}.artist_search_alias WHERE artist_id = ${artistIds['Juana Molina']}`;
+    });
+
+    test.each([0, 1])('come back by plays, highest first, then id (order %#)', (index) => {
+      expect(probeKeys(fallback[index])).toEqual(BY_PLAYS);
+      expect(fallback[index].rows.map((row) => row.plays)).toEqual(BY_PLAYS.map((key) => counts[key]));
+    });
+
+    test.each([0, 1])('keep that order ahead of the alias-only rows in the merge (order %#)', (index) => {
+      expect(probeKeys(merged[index])).toEqual([...BY_PLAYS, 'second', 'partial']);
+    });
+  });
 
   test('pages are consecutive slices with one total', () => {
     const all = on[0];
