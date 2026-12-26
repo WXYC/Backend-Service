@@ -1,7 +1,7 @@
 /**
  * BS#3752, BS#3753: the statements of `jobs/library-track-index` against the
- * `library`, `compilation_track_artist`, `library_track_data` and
- * `library_track_index` tables.
+ * `library`, `compilation_track_artist`, `album_metadata`, `library_track_data`
+ * and `library_track_index` tables.
  *
  * Runs the REAL compiled statements (`jobs/library-track-index/dist/query.cjs`
  * and `write.cjs`) through `@wxyc/database`'s postgres-js driver. The unit suite
@@ -12,7 +12,7 @@
  *
  * The job walks the whole of `library`, so its counts and its deletes reach
  * every record in the database. It runs here against a schema of this spec's
- * own: copies of the four tables as the migrations left them, holding only the
+ * own: copies of the five tables as the migrations left them, holding only the
  * rows seeded below.
  *
  * Rebuild after editing either file (`npm run build --workspace=@wxyc/library-track-index`).
@@ -41,19 +41,25 @@ const HEALTHY = { pins: 100, pins_with_tracks: 100, pins_outside_cache: 0 };
 /** Above every seeded and minted legacy id, so the cursor isolates this spec's rows. */
 const BASE = 1_900_000_000;
 
-const CHILDREN = ['compilation_track_artist', 'library_track_data', 'library_track_index'];
+/** The tables that reference `library`, and the column each does it by. */
+const CHILDREN = {
+  compilation_track_artist: 'library_id',
+  album_metadata: 'album_id',
+  library_track_data: 'library_id',
+  library_track_index: 'library_id',
+};
 
 beforeAll(async () => {
   const sql = getTestDb();
   await sql.unsafe(`CREATE SCHEMA "${SCHEMA}"`);
-  for (const table of ['library', ...CHILDREN]) {
+  for (const table of ['library', ...Object.keys(CHILDREN)]) {
     await sql.unsafe(`CREATE TABLE "${SCHEMA}".${table} (LIKE "${SHARED_SCHEMA}".${table} INCLUDING ALL)`);
   }
   // LIKE copies no foreign keys, and the cascades are what clean up after a deleted record.
-  for (const table of CHILDREN) {
+  for (const [table, column] of Object.entries(CHILDREN)) {
     await sql.unsafe(`
       ALTER TABLE "${SCHEMA}".${table}
-      ADD FOREIGN KEY (library_id) REFERENCES "${SCHEMA}".library (id) ON DELETE CASCADE
+      ADD FOREIGN KEY (${column}) REFERENCES "${SCHEMA}".library (id) ON DELETE CASCADE
     `);
   }
 });
@@ -525,6 +531,13 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
   };
   const uncompile = (libraryId) =>
     sql`DELETE FROM ${sql(SCHEMA)}.compilation_track_artist WHERE library_id = ${libraryId}`;
+  const describeAlbum = async (libraryId, tracklist) => {
+    await sql`
+      INSERT INTO ${sql(SCHEMA)}.album_metadata (album_id, tracklist) VALUES (${libraryId}, ${sql.json(tracklist)})
+      ON CONFLICT (album_id) DO UPDATE SET tracklist = excluded.tracklist
+    `;
+  };
+  const undescribe = (libraryId) => sql`DELETE FROM ${sql(SCHEMA)}.album_metadata WHERE album_id = ${libraryId}`;
   const flag = (libraryId) => sql`UPDATE ${sql(SCHEMA)}.library SET discogs_unavailable = true WHERE id = ${libraryId}`;
 
   /** The record's row, or undefined; a data row with no index row, or the reverse, fails the test. */
@@ -563,16 +576,17 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
   });
 
   afterEach(async () => {
-    // Cascades to compilation_track_artist and both track tables.
+    // Cascades to compilation_track_artist, album_metadata and both track tables.
     await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(records)}`;
   });
 
-  it('gives a record compilation rows, then its pin, then nothing, as each is removed', async () => {
+  it('gives a record compilation rows, then its pin, then album metadata, then nothing', async () => {
     const id = await seed(1);
     await compile(id, 'Cybele', 'A1');
     await compile(id, 'Cybele', 'A1', 'Cat Power');
     await compile(id, null);
     pinRecord(1, 'la paradoja');
+    await describeAlbum(id, [{ title: 'Back, Baby', position: 'A1', duration: '3:30', artists: ['Jessica Pratt'] }]);
 
     await run();
     expect(await row(id)).toMatchObject({
@@ -588,6 +602,45 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
     expect(await row(id)).toMatchObject({ source: 'override', source_batch: 'alex-l-2026', titles: ['la paradoja'] });
 
     unpinRecord(1);
+    expect(await run()).toMatchObject({ written: 1, deleted: 0, held: 0 });
+    expect(await row(id)).toMatchObject({
+      source: 'album_metadata',
+      source_batch: null,
+      discogs_release_id: null,
+      titles: ['Back, Baby'],
+      search_doc: "'baby':2 'back':1 'jessica':3 'pratt':4",
+    });
+
+    await undescribe(id);
+    expect(await run()).toMatchObject({ deleted: 1, held: 0 });
+    expect(await row(id)).toBeUndefined();
+  });
+
+  it('carries a changed tracklist to the index, and reads a malformed one as none', async () => {
+    const id = await seed(1);
+    await describeAlbum(id, [{ title: 'eras' }]);
+    await run();
+
+    await describeAlbum(id, [null, 'eras', 7, { title: ' ' }, { title: 'Cybele', artists: 'Stereolab' }]);
+    expect(await run()).toMatchObject({ written: 1 });
+    expect(await row(id)).toMatchObject({ titles: ['Cybele'], search_doc: "'cybele':1" });
+
+    for (const unusable of [{ title: 'eras' }, 'eras', [], null]) {
+      await describeAlbum(id, [{ title: 'eras' }]);
+      await run();
+      await describeAlbum(id, unusable);
+      expect(await run()).toMatchObject({ deleted: 1 });
+      expect(await row(id)).toBeUndefined();
+    }
+  });
+
+  it('deletes an album metadata row when the record gains a pin outside the cache', async () => {
+    const id = await seed(1);
+    await describeAlbum(id, [{ title: 'eras' }]);
+    await run();
+
+    pinRecord(1, 'la paradoja', { in_cache: false, tracks: [] });
+
     expect(await run()).toMatchObject({ deleted: 1, held: 0 });
     expect(await row(id)).toBeUndefined();
   });
@@ -623,23 +676,26 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
     const override = await seed(1);
     const empty = await seed(2);
     const compilation = await seed(3);
+    const album = await seed(4);
     pinRecord(1, 'la paradoja');
     pinRecord(2, 'eras', { tracks: [] });
     pinRecord(3, 'la paradoja');
     await compile(compilation, 'Cybele');
+    await describeAlbum(album, [{ title: 'eras' }]);
     await run();
 
     for (const [id, n] of [
       [override, 1],
       [empty, 2],
       [compilation, 3],
+      [album, 4],
     ]) {
       await flag(id);
       unpinRecord(n);
     }
 
-    expect(await run()).toMatchObject({ deleted: 2, held: 0 });
-    expect([await row(override), await row(empty)]).toEqual([undefined, undefined]);
+    expect(await run()).toMatchObject({ deleted: 3, held: 0 });
+    expect([await row(override), await row(empty), await row(album)]).toEqual([undefined, undefined, undefined]);
     expect(await row(compilation)).toMatchObject({ source: 'compilation', discogs_release_id: null });
   });
 
@@ -655,8 +711,13 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
       await compile(id, 'Cybele');
     }
     pinRecord(3, 'eras');
+    const described = await seed(4);
+    for (const id of [pinned, described]) {
+      await describeAlbum(id, [{ title: 'Back, Baby' }]);
+    }
     await run();
     const baseline = await releases();
+    // The album metadata row names no release.
     expect(baseline).toBe(3 + BYSTANDERS);
 
     await uncompile(emptied);
@@ -671,7 +732,8 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
       expect(lines.filter((l) => l.step === 'kept' && l.reason === 'no_pin')).toHaveLength(5);
       expect(await row(compiled)).toMatchObject({ source: 'compilation', discogs_release_id: 55 });
       expect(await row(emptied)).toMatchObject({ source: 'override', discogs_release_id: 55, titles: [] });
-      expect(await row(pinned)).toMatchObject({ titles: ['eras'] });
+      expect(await row(pinned)).toMatchObject({ source: 'override', titles: ['eras'] });
+      expect(await row(described)).toMatchObject({ source: 'album_metadata', titles: ['Back, Baby'] });
     }
   });
 

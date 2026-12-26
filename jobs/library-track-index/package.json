@@ -4,7 +4,7 @@
   "cron-schedule": "37 13 * * *",
   "cron-memory": "512m",
   "version": "1.0.0",
-  "description": "WXYC nightly cron: fills the track search tables from compilation credits and pinned Discogs tracklists, and deletes rows that have lost their source; --dry-run only counts.",
+  "description": "WXYC nightly cron: fills the track search tables from compilation credits, pinned Discogs tracklists and album metadata, and deletes rows that have lost their source; --dry-run only counts.",
   "type": "module",
   "main": "./dist/job.js",
   "scripts": {

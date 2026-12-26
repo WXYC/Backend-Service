@@ -5,6 +5,7 @@
 
 import { describe, it, expect } from '@jest/globals';
 import {
+  albumTracks,
   compilationTracks,
   decide,
   fingerprintOf,
@@ -107,6 +108,47 @@ describe('compilation rows as tracks', () => {
   });
 });
 
+describe('an album metadata tracklist as tracks', () => {
+  it.each<[string, unknown, ReturnType<typeof out>[]]>([
+    [
+      'the title, position and artists of each element, in the order given, without the duration',
+      [
+        { title: 'Back, Baby', position: 'B1', duration: '3:30', artists: ['Jessica Pratt', 'Cat Power'] },
+        { title: 'eras', position: 'A1', duration: '4:02', artists: [] },
+      ],
+      [out('Back, Baby', 'B1', 'Jessica Pratt', 'Cat Power'), out('eras', 'A1')],
+    ],
+    ['no position and no credits where none are given', [{ title: 'eras' }], [out('eras', null)]],
+    [
+      'no position of a blank or non-string one',
+      [
+        { title: 'a', position: ' ' },
+        { title: 'b', position: 2 },
+      ],
+      [out('a', null), out('b', null)],
+    ],
+    ['no credits of artists that are not a list', [{ title: 'eras', artists: 'Stereolab' }], [out('eras', null)]],
+    [
+      'no credit of a blank or non-string artist',
+      [{ title: 'eras', artists: ['', ' ', null, 7, { name: 'x' }, 'Stereolab'] }],
+      [out('eras', null, 'Stereolab')],
+    ],
+    [
+      'nothing of an element that is not an object with a title',
+      [null, 'eras', 7, [], {}, { title: null }, { title: '  ' }, { title: 7 }, { title: 'Cybele' }],
+      [out('Cybele', null)],
+    ],
+    ['a title cut at 500 characters', [{ title: 'a'.repeat(501) }], [out('a'.repeat(500), null)]],
+    ['nothing of an empty list', [], []],
+    ['nothing of no tracklist', null, []],
+    ['nothing of a record with no album metadata', undefined, []],
+    ['nothing of an object', { title: 'eras' }, []],
+    ['nothing of a string', 'eras', []],
+  ])('makes %s', (_name, tracklist, tracks) => {
+    expect(albumTracks(tracklist)).toEqual(tracks);
+  });
+});
+
 const pinned = (in_cache: boolean, ...titles: string[]) => ({
   discogs_release_id: 55,
   source: 'alex-l-2026',
@@ -118,6 +160,8 @@ const PIN = pinned(true, 'from the pin');
 const EMPTY_PIN = pinned(true);
 const UNCACHED = pinned(false);
 const CTA = [out('from the compilation', null, 'Stereolab')];
+
+const ALBUM = [out('from the album metadata', 'A1')];
 
 const held = (source: string, release: number | null, tracks = [out('old', null)]) => ({
   source,
@@ -137,6 +181,7 @@ const outcome = ({ row }: ReturnType<typeof decide>) =>
 const CTA_PINNED = 'compilation/from the compilation/55/null';
 const CTA_BARE = 'compilation/from the compilation/null/null';
 const FROM_PIN = 'override/from the pin/55/alex-l-2026';
+const FROM_ALBUM = 'album_metadata/from the album metadata/null/null';
 
 type Verdict = [outcome: string, flags?: { later?: true; kept?: string }];
 type Case = [name: string, known: Partial<Known>, waiting: Verdict, allowed?: Verdict];
@@ -150,6 +195,41 @@ const cases: Case[] = [
   ['a pin alone', { pin: PIN }, [FROM_PIN]],
   ['compilation rows alone', { compilation: CTA }, [CTA_BARE]],
   ['nothing at all', {}, ['none']],
+  // Album metadata, the last source.
+  ['album metadata alone', { album: ALBUM }, [FROM_ALBUM]],
+  ['compilation rows and album metadata', { compilation: CTA, album: ALBUM }, [CTA_BARE]],
+  ['a pin and album metadata', { pin: PIN, album: ALBUM }, [FROM_PIN]],
+  ['an empty pinned tracklist and album metadata', { pin: EMPTY_PIN, album: ALBUM }, ['override//55/alex-l-2026']],
+  ['a pin outside the cache and album metadata', { pin: UNCACHED, album: ALBUM }, ['none']],
+  ['a flagged record with album metadata', { flagged: true, album: ALBUM }, ['none']],
+  [
+    'a flagged record with an album metadata row',
+    { flagged: true, album: ALBUM, stored: held('album_metadata', null) },
+    ['none'],
+  ],
+  ['an album metadata row whose tracklist is gone', { stored: held('album_metadata', null) }, ['none']],
+  [
+    'an album metadata row and a pin outside the cache',
+    { pin: UNCACHED, album: ALBUM, stored: held('album_metadata', null) },
+    ['none'],
+  ],
+  [
+    'an album metadata row and an empty pinned tracklist',
+    { pin: EMPTY_PIN, album: ALBUM, stored: held('album_metadata', null) },
+    ['override//55/alex-l-2026'],
+  ],
+  [
+    'an override row whose pin is gone, with album metadata',
+    { album: ALBUM, stored: held('override', 55) },
+    ['leave', later],
+    [FROM_ALBUM],
+  ],
+  [
+    'compilation rows removed and the pin gone, with album metadata',
+    { album: ALBUM, stored: held('compilation', 55) },
+    ['override//55/null', later],
+    [FROM_ALBUM],
+  ],
   // The not-on-Discogs flag.
   ['a flagged record with compilation rows', { flagged: true, compilation: CTA }, [CTA_BARE]],
   ['a flagged record with nothing', { flagged: true }, ['none']],
@@ -234,7 +314,7 @@ const cases: Case[] = [
 
 describe('the row one record should hold', () => {
   it.each(cases)('%s', (_name, over, waiting, allowed = waiting) => {
-    const known: Known = { library_id: 7, flagged: false, pin: null, compilation: [], ...over };
+    const known: Known = { library_id: 7, flagged: false, pin: null, compilation: [], album: [], ...over };
 
     for (const [mayDropPin, [expected, flags = {}]] of [
       [false, waiting],

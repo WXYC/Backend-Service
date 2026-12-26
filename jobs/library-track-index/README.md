@@ -1,6 +1,6 @@
 # library-track-index
 
-Fills the two tables catalog track search reads from, out of each record's compilation credits or pinned Discogs tracklist (which LML serves by `library.legacy_release_id`).
+Fills the two tables catalog track search reads from, out of each record's compilation credits, pinned Discogs tracklist (which LML serves by `library.legacy_release_id`) or album metadata.
 
 ## Running it
 
@@ -26,13 +26,14 @@ A record's tracks come from the first of these it has:
 
 1. `compilation_track_artist` rows. Every row counts. Rows with one title and one position are one track with one credit per row; a row with no position is its own track; a row with no title is skipped. Tracks are ordered by position (none last), title and row id.
 2. Its pinned Discogs tracklist.
+3. `album_metadata.tracklist`, only for a record with no pin. A pin outside the discogs-cache, or one with an empty tracklist, is still a pin. Each element gives a title, a position and artist credits; `duration` is not read. An element with no usable title is skipped, and a tracklist that is malformed or yields no track counts as none.
 
-A record flagged `discogs_unavailable` is not sent to LML and takes no pinned tracklist, which comes from Discogs. It keeps its compilation rows.
+A record flagged `discogs_unavailable` is not sent to LML and takes neither a pinned tracklist nor an album metadata one, both of which come from Discogs. It keeps its compilation rows.
 
 ## Rows
 
 - A record has a row in `library_track_data` and in `library_track_index`, or in neither. Each page is written in one transaction.
-- `source` is `compilation` or `override`. `source_batch` is set on `override` rows only. `discogs_release_id` is the pin's release on `override` rows and on `compilation` rows of a pinned record, else NULL.
+- `source` is `compilation`, `override` or `album_metadata`. `source_batch` is set on `override` rows only. `discogs_release_id` is the pin's release on `override` rows and on `compilation` rows of a pinned record, else NULL, so the count floor's previous number never counts an `album_metadata` row.
 - A record is unchanged, and nothing is written, when the fingerprint of its tracks, `source`, `source_batch` and `discogs_release_id` all match. When only the last three differ, `library_track_data` is updated and `library_track_index` is left alone; a pair deleted since it was read is not recreated by that update. A data row with no index row is written again in both tables, unless the job is leaving the stored row as it is.
 - Titles are cut at 500 characters, and the text `search_doc` is built from at 256 KiB, below what `to_tsvector` accepts. A record over that is logged (`text_capped`); its `tracks` are stored whole.
 - A pin whose release is in the discogs-cache with no tracks gets a row with an empty list.
@@ -42,11 +43,11 @@ A record flagged `discogs_unavailable` is not sent to LML and takes no pinned tr
 
 ## Deletes and lost pins
 
-A record with no source left loses both rows. A record whose pin is gone moves to its next source, or loses its rows. A record whose compilation rows were removed, with no tracklist to replace them, is emptied. All of these happen after the last page has been written, so a run that fails on any page deletes and empties nothing. Each batch of records is asked about once more, then judged again and written inside one transaction: one that has a pin again is kept (`pin_added`), and one whose flag changed during the run is left for the next run.
+A record with no source left loses both rows. A record whose pin is gone moves to its next source, or loses its rows. A record whose compilation rows were removed, or whose album metadata tracks have given way to a pin, with no tracklist to replace them, is emptied. All of these happen after the last page has been written, so a run that fails on any page deletes and empties nothing. Each batch of records is asked about once more, then judged again and written inside one transaction: one that has a pin again is kept (`pin_added`), and one whose flag changed during the run is left for the next run.
 
-A lost pin waits for the floors below. Until they allow it, the stored release number stays: an `override` row is left as it is, a `compilation` row keeps its number, and a record whose compilation rows were removed is emptied but keeps it. Such a record is counted in `held` and logged (`kept`, reason `no_pin`), with a message that says whether the run left its stored tracks alone or, having rewritten or emptied them, kept only the release number. Only a pin already gone when its page was read can be dropped in that run: one that goes between the page and the second visit is held too.
+A lost pin waits for the floors below. Until they allow it, the record does not move to album metadata and the stored release number stays: an `override` row is left as it is, a `compilation` row keeps its number, and a record whose compilation rows were removed is emptied but keeps it. Such a record is counted in `held` and logged (`kept`, reason `no_pin`), with a message that says whether the run left its stored tracks alone or, having rewritten or emptied them, kept only the release number. Only a pin already gone when its page was read can be dropped in that run: one that goes between the page and the second visit is held too.
 
-Changes that do not depend on the discogs-cache do not wait for the count floor or a first run: compilation rows added, edited or removed, and dropping the Discogs rows of a flagged record.
+Changes that do not depend on the discogs-cache do not wait for the count floor or a first run: compilation rows added, edited or removed, album metadata changed or removed, and dropping the Discogs-derived rows of a flagged record.
 
 ## Floors
 

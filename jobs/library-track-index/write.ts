@@ -1,7 +1,7 @@
 /**
  * The write pass of jobs/library-track-index: gives each record the row that
  * `source.ts` decides on, under `library.id`, a page at a time, then visits again
- * the records whose rows or compilation tracks are to be removed, or whose pin is
+ * the records whose rows or tracks are to be removed, or whose pin is
  * gone. The floors that stop a damaged source from doing harm live here too.
  */
 
@@ -11,6 +11,7 @@ import {
   analyzeTrackTables,
   askPins,
   countRowsWithRelease,
+  loadAlbumTracklists,
   loadCompilationRows,
   loadStoredRows,
   pinnedPages,
@@ -23,7 +24,7 @@ import {
   type StoredRow,
   type TrackRow,
 } from './query.js';
-import { compilationTracks, decide, pinLost, type Verdict } from './source.js';
+import { albumTracks, compilationTracks, decide, pinLost, usesAlbum, type Verdict } from './source.js';
 
 type Log = ReturnType<typeof createJobLogger>['log'];
 
@@ -57,12 +58,12 @@ export const checkFloors = async ({ pins, pins_with_tracks, pins_outside_cache }
   };
 };
 
-/** What is known about each of these records: two queries for the whole set. */
+/** What is known about each of these records: at most three queries for the whole set. */
 const gather = async (records: PinnedRecord[], from?: Executor) => {
   const ids = records.map((record) => record.id);
   const compilation = compilationTracks(await loadCompilationRows(ids, from));
   const stored = new Map((await loadStoredRows(ids, from)).map((row) => [row.library_id, row]));
-  return records.map((record) => ({
+  const known = records.map((record) => ({
     record,
     library_id: record.id,
     flagged: record.discogs_unavailable,
@@ -70,6 +71,10 @@ const gather = async (records: PinnedRecord[], from?: Executor) => {
     compilation: compilation.get(record.id) ?? [],
     stored: stored.get(record.id),
   }));
+  const wanted = known.filter(usesAlbum).map(({ library_id }) => library_id);
+  const rows = wanted.length > 0 ? await loadAlbumTracklists(wanted, from) : [];
+  const albums = new Map(rows.map((row) => [row.library_id, albumTracks(row.tracklist)]));
+  return known.map((one) => ({ ...one, album: albums.get(one.library_id) ?? [] }));
 };
 
 /** What a write run would find to remove on one page, if the floors allowed it. */
@@ -172,9 +177,9 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
     }
   };
   /**
-   * Records whose pin is gone, and records that are to lose their rows or compilation
-   * tracks. `empties` marks compilation tracks with nothing to replace them, which
-   * stay until the second visit whatever the floors say.
+   * Records whose pin is gone, and records that are to lose their rows or tracks.
+   * `empties` marks compilation or album metadata tracks with nothing to replace them,
+   * which stay until the second visit whatever the floors say.
    */
   const lost: { record: PinnedRecord; stored?: StoredRow; row?: TrackRow | null; empties: boolean }[] = [];
   const doomed: typeof lost = [];
@@ -189,7 +194,8 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
       for (const known of await gather(records)) {
         const verdict = decide(known, false);
         const { record, stored } = known;
-        const empties = stored?.source === 'compilation' && verdict.row?.tracks.length === 0;
+        const empties =
+          (stored?.source === 'compilation' || stored?.source === 'album_metadata') && verdict.row?.tracks.length === 0;
         const visit = { record, stored, row: verdict.row, empties };
         if (verdict.later) {
           lost.push(visit);
@@ -212,7 +218,7 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
     }
     const allowed = floors.deletes_allowed && !short;
     if (!allowed) {
-      // One with compilation tracks to remove is logged by the second visit, once they are gone.
+      // One with tracks to remove is logged by the second visit, once they are gone.
       for (const { record, stored, row, empties } of lost) {
         if (!empties) {
           hold(record, row, stored);
