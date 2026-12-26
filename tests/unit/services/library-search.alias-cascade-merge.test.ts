@@ -382,28 +382,68 @@ describe('searchLibrary — sort=relevance over fallback rows', () => {
     resetCatalogSearchAliasConfig();
     db.execute.mockReset();
     (db.execute as unknown as jest.Mock<() => Promise<unknown[]>>).mockResolvedValue([]);
+    db.select.mockReset();
   });
 
   afterAll(() => {
-    if (originalMatcher === undefined) delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
-    else process.env.CATALOG_SHARED_MATCHER_ENABLED = originalMatcher;
-    if (originalAlias === undefined) delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
-    else process.env.CATALOG_SEARCH_ALIAS_ENABLED = originalAlias;
+    if (originalMatcher === undefined) {
+      delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+    } else {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = originalMatcher;
+    }
+    if (originalAlias === undefined) {
+      delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+    } else {
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = originalAlias;
+    }
     resetSharedMatcherConfig();
     resetCatalogSearchAliasConfig();
   });
 
-  it.each(['asc', 'desc'] as const)('sorts by plays, highest first, then id, with order=%s', async (order) => {
-    mockRunCatalogTrackSearchCascade.mockResolvedValue([
-      cascadeRow({ id: 5, plays: null, album_title: 'Aluminum Tunes' }),
-      cascadeRow({ id: 4, plays: 0, album_title: 'Dots and Loops' }),
-      cascadeRow({ id: 3, plays: 2, album_title: 'Peng!' }),
-      cascadeRow({ id: 2, plays: 9, album_title: 'Sound-Dust' }),
-      cascadeRow({ id: 1, plays: 2, album_title: 'Margerine Eclipse' }),
+  // The cascade's rows carry `library.plays`, which is always 0: the counts come from `album_plays`.
+  const cascadeFinds = (...ids: number[]) =>
+    mockRunCatalogTrackSearchCascade.mockResolvedValue(ids.map((id) => cascadeRow({ id, plays: 0 })));
+  const albumPlays = (counts: { album_id: number; plays: number }[]) =>
+    db.select.mockReturnValue({
+      from: jest.fn(() => ({ where: jest.fn<() => Promise<unknown[]>>().mockResolvedValue(counts) })),
+    });
+
+  it.each(['asc', 'desc'] as const)('sorts by album_plays, highest first, then id, with order=%s', async (order) => {
+    cascadeFinds(5, 4, 3, 2, 1);
+    albumPlays([
+      { album_id: 1, plays: 2 },
+      { album_id: 2, plays: 9 },
+      { album_id: 3, plays: 2 },
     ]);
 
     const { results } = await searchLibrary({ ...PARAMS, sort: 'relevance', order });
 
-    expect(results.map((r) => r.id)).toEqual([2, 1, 3, 4, 5]);
+    expect(results.map((r) => [r.id, r.plays])).toEqual([
+      [2, 9],
+      [1, 2],
+      [3, 2],
+      [4, 0],
+      [5, 0],
+    ]);
+    expect(db.select).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['true', 'artist'],
+    ['true', 'album'],
+    ['true', 'plays'],
+    ['true', 'date'],
+    ['false', 'relevance'],
+    ['false', 'plays'],
+  ] as const)('reads no play counts for fallback rows with the flag %s and sort=%s', async (flag, sort) => {
+    process.env.CATALOG_SHARED_MATCHER_ENABLED = flag;
+    resetSharedMatcherConfig();
+    cascadeFinds(2, 1);
+    albumPlays([{ album_id: 2, plays: 9 }]);
+
+    const { results } = await searchLibrary({ ...PARAMS, sort });
+
+    expect(results.map((r) => r.plays)).toEqual([0, 0]);
+    expect(db.select).not.toHaveBeenCalled();
   });
 });

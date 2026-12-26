@@ -179,11 +179,10 @@ function wordMatches(word: string): SQL {
 }
 
 /**
- * One branch's `relevance` scores: `ts_rank` of all its words as whole words and as word starts. A substring match
- * (level 3, or any later level) and a branch with no word score 0; `ts_rank` alone can give a partial match a tiny positive.
+ * The `relevance` scores of a branch with words: `ts_rank` of all its words as whole words and as word starts. A substring match
+ * (level 3, or any later level) scores 0; `ts_rank` alone can give a partial match a tiny positive.
  */
 function branchScores(words: string[], level: SQL): SQL {
-  if (words.length === 0) return sql`, 0 AS exact_score, 0 AS album_score`;
   const rank = (suffix: string) => {
     const query = words.map((word) => toLexeme(word) + suffix).join(' & ');
     return sql`CASE WHEN ${level} < 3 THEN ts_rank(${library.search_doc}, to_tsquery('simple', ${query})) ELSE 0 END`;
@@ -213,7 +212,7 @@ function matchedCte(branches: FlatBranch[], scored = false): SQL {
     ];
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
     if (names.length === 0) {
-      const scores = scored ? branchScores(words, sql``) : sql``;
+      const scores = scored ? sql`, 0 AS exact_score, 0 AS album_score` : sql``;
       return sql`SELECT ${library.id}, 1 AS level${scores} FROM ${library}${where}`;
     }
 
