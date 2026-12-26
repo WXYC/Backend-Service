@@ -269,10 +269,15 @@ export async function searchLibrary(
   if (params.sort === 'relevance' && !sharedMatcher) {
     params = { ...params, sort: 'album', order: 'asc' };
   }
-  const conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
+  let conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
   // Planned before any database work, so a query over the term limit is refused without costing any.
   const branches = sharedMatcher ? planBranches(conditions) : [];
-  if (branches[0]?.cut) return searchLibrary({ ...params, q: branches[0].words.join(' ') });
+  if (branches[0]?.cut) {
+    // The fallbacks search the kept words too. They are not parsed again, where `OR` or a quote would become syntax.
+    const { words } = branches[0];
+    conditions = words.map((value) => ({ operator: 'AND', field: 'all', value, exact: false, negated: false }));
+    params = { ...params, q: words.join(' ') };
+  }
   await validateEnumFilters(params.genres, params.formats);
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation

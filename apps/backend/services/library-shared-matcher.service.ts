@@ -83,9 +83,20 @@ function termPredicate({ field, value, exact, negated }: SearchCondition<Catalog
   return negated ? sql`${match} IS NOT TRUE` : match;
 }
 
+/** A branch's terms, each once: the match ignores case, so conditions differing only in case are one term. */
+function distinctTerms(group: SearchCondition<CatalogField>[]): SearchCondition<CatalogField>[] {
+  const terms = new Map<string, SearchCondition<CatalogField>>();
+  for (const c of group) {
+    const key = JSON.stringify([c.field, c.exact, c.negated, c.value.toLowerCase()]);
+    // The first spelling is the one searched.
+    if (!terms.has(key)) terms.set(key, c);
+  }
+  return [...terms.values()];
+}
+
 /**
- * Parsed conditions as `OR` branches (`AND` binds tighter). Ignored and repeated words are dropped per branch and
- * polarity (see {@link normalizeQueryWords}), and a branch with nothing left is removed rather than matching every
+ * Parsed conditions as `OR` branches (`AND` binds tighter). Repeated terms are dropped per branch, as are ignored words
+ * (see {@link normalizeQueryWords}), and a branch with nothing left is removed rather than matching every
  * record. An empty result means the query behaves as an empty one.
  *
  * A query of bare words joined by `AND` keeps its latest `MAX_OPERANDS` words, marked `cut`. Any other query is never
@@ -104,6 +115,7 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
   const isWord = (c: SearchCondition<CatalogField>) =>
     c.field === 'all' && !c.exact && !(c.negated && /\s/.test(c.value.trim()));
   const branches: FlatBranch[] = groups
+    .map(distinctTerms)
     .map((group) => {
       const words = (negated: boolean) =>
         normalizeQueryWords(
