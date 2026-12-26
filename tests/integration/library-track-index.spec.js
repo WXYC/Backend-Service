@@ -1,6 +1,7 @@
 /**
  * BS#3752, BS#3753: the statements of `jobs/library-track-index` against the
- * live `library`, `library_track_data` and `library_track_index` tables.
+ * live `library`, `compilation_track_artist`, `library_track_data` and
+ * `library_track_index` tables.
  *
  * Runs the REAL compiled statements (`jobs/library-track-index/dist/query.cjs`
  * and `write.cjs`) through `@wxyc/database`'s postgres-js driver. The unit suite
@@ -20,7 +21,7 @@ const path = require('path');
 const { getTestDb } = require('../utils/db');
 
 const distDir = path.join(__dirname, '..', '..', 'jobs', 'library-track-index', 'dist');
-const { loadLegacyIdPage, countDiscogsUnavailable } = require(path.join(distDir, 'query.cjs'));
+const { loadLegacyIdPage } = require(path.join(distDir, 'query.cjs'));
 const { runWritePass } = require(path.join(distDir, 'write.cjs'));
 const { writeTrackRows } = require(path.join(distDir, 'query.cjs'));
 
@@ -30,9 +31,16 @@ const HEALTHY = { pins: 100, pins_with_tracks: 100, pins_outside_cache: 0 };
 /** Above every seeded and minted legacy id, so the cursor isolates this spec's rows. */
 const BASE = 1_900_000_000;
 
+/** Track rows of records other than `ids`: whatever sources the shared database holds, the job indexes too. */
+const othersIndexed = async (sql, ids) => {
+  const [{ n }] = await sql`
+    SELECT count(*)::int AS n FROM ${sql(SCHEMA)}.library_track_data WHERE library_id NOT IN ${sql(ids)}
+  `;
+  return n;
+};
+
 describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => {
   let sql;
-  let unavailableBefore;
   const rows = [];
 
   const seed = async (legacyReleaseId, discogsUnavailable = false) => {
@@ -40,7 +48,7 @@ describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => 
       INSERT INTO ${sql(SCHEMA)}.library
         (artist_id, genre_id, format_id, album_title, code_number, legacy_release_id, discogs_unavailable)
       VALUES (1, 11, 1, ${'b3752-track-index-' + legacyReleaseId}, 9999, ${legacyReleaseId}, ${discogsUnavailable})
-      RETURNING id, legacy_release_id
+      RETURNING id, legacy_release_id, discogs_unavailable
     `;
     rows.push(row);
     return row;
@@ -50,7 +58,6 @@ describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => 
 
   beforeAll(async () => {
     sql = getTestDb();
-    unavailableBefore = await countDiscogsUnavailable();
     // Inserted out of legacy id order, so library.id order differs from it.
     await seed(BASE + 3);
     await seed(BASE + 1);
@@ -62,26 +69,22 @@ describe('BS#3752 library-track-index id set (REAL statements, real PG)', () => 
     await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(rows.map((r) => r.id))}`;
   });
 
-  it('returns each id pair in legacy id order, without discogs_unavailable rows', async () => {
-    expect(await loadLegacyIdPage(BASE, 1000)).toEqual([pair(BASE + 1), pair(BASE + 3), pair(BASE + 4)]);
+  it('returns every record with its flag, in legacy id order', async () => {
+    expect(await loadLegacyIdPage(BASE, 1000)).toEqual([1, 2, 3, 4].map((n) => pair(BASE + n)));
   });
 
   it('pages by keyset: the limit holds and the cursor is exclusive', async () => {
-    expect(await loadLegacyIdPage(BASE, 2)).toEqual([pair(BASE + 1), pair(BASE + 3)]);
+    expect(await loadLegacyIdPage(BASE, 2)).toEqual([pair(BASE + 1), pair(BASE + 2)]);
     expect(await loadLegacyIdPage(BASE + 3, 2)).toEqual([pair(BASE + 4)]);
     expect(await loadLegacyIdPage(BASE + 4, 2)).toEqual([]);
   });
 
   it('starts at the lowest legacy id when there is no cursor', async () => {
     const [lowest] = await sql`
-      SELECT id, legacy_release_id FROM ${sql(SCHEMA)}.library
-      WHERE discogs_unavailable = false ORDER BY legacy_release_id LIMIT 1
+      SELECT id, legacy_release_id, discogs_unavailable FROM ${sql(SCHEMA)}.library
+      ORDER BY legacy_release_id LIMIT 1
     `;
     expect(await loadLegacyIdPage(null, 1)).toEqual([lowest]);
-  });
-
-  it('counts the skipped rows', async () => {
-    expect(await countDiscogsUnavailable()).toBe(unavailableBefore + 1);
   });
 });
 
@@ -163,11 +166,12 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
     expect(first.rows.index[0].search_doc).toBe("'juana':3 'la':1 'molina':4 'paradoja':2");
   });
 
-  it('writes nothing on the second run', () => {
+  it('writes nothing on the second run', async () => {
+    const others = await othersIndexed(sql, [tracked, empty]);
     expect(second.counts).toEqual({
       written: 0,
       data_only: 0,
-      unchanged: 2,
+      unchanged: 2 + others,
       kept: 0,
       deleted: 0,
       held: 0,
@@ -283,7 +287,9 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
     const before = await stored();
     pins.delete(BASE_DELETE + 2);
 
-    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 + BYSTANDERS });
+    const others = await othersIndexed(sql, [...ids, ...bystanders]);
+
+    expect(await run()).toMatchObject({ deleted: 1, held: 0, unchanged: 2 + BYSTANDERS + others });
     expect(await stored()).toEqual({
       data: [before.data[0], before.data[2]],
       index: [before.index[0], before.index[2]],
@@ -390,7 +396,7 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
     // A page size that ends the first page on the second record, so the third is on a later one.
     const [{ pageSize }] = await sql`
       SELECT count(*)::int AS "pageSize" FROM ${sql(SCHEMA)}.library
-      WHERE discogs_unavailable = false AND legacy_release_id <= ${BASE_DELETE + 2}
+      WHERE legacy_release_id <= ${BASE_DELETE + 2}
     `;
     const failsLate = async (legacyIds) => {
       if (legacyIds.includes(BASE_DELETE + 3)) {
@@ -414,5 +420,227 @@ describe('BS#3754 library-track-index floors and deletes (REAL statements, real 
     const { data, index } = await stored();
     expect(data[0].tracks[0].artist_credits[0]).toHaveLength(credit.length);
     expect(index[0].search_doc).toContain("'w100'");
+  });
+});
+
+describe('BS#3755 library-track-index track sources (REAL statements, real PG)', () => {
+  const BASE_SOURCE = BASE + 30_000;
+  /** Pinned records nothing happens to, so three flagged records stay inside the count floor. */
+  const BYSTANDERS = 60;
+  let sql;
+  let records;
+  let pins;
+  let lines;
+
+  const pin = (title, over = {}) => ({
+    discogs_release_id: 55,
+    source: 'alex-l-2026',
+    in_cache: true,
+    tracks: [{ sequence: 1, position: 'A1', title, artist_credits: [] }],
+    ...over,
+  });
+  const lookup = async (legacyIds) => legacyIds.map((id) => ({ legacy_release_id: id, pin: pins.get(id) ?? null }));
+  const log = (level, step, message, extra) => lines.push({ step, ...extra });
+
+  /** A run as the job makes it: the floors are decided from the pins the lookup gives for every record. */
+  const run = () => {
+    const all = [...pins.values()];
+    return runWritePass(lookup, 500, log, {
+      pins: all.length,
+      pins_with_tracks: all.length,
+      pins_outside_cache: all.filter((p) => !p.in_cache).length,
+    });
+  };
+
+  const seed = async (n) => {
+    const [row] = await sql`
+      INSERT INTO ${sql(SCHEMA)}.library
+        (artist_id, genre_id, format_id, album_title, code_number, legacy_release_id)
+      VALUES (1, 11, 1, ${'b3755-track-index-' + n}, 9999, ${BASE_SOURCE + n})
+      RETURNING id
+    `;
+    records.push(row.id);
+    return row.id;
+  };
+  const pinRecord = (n, title, over) => pins.set(BASE_SOURCE + n, pin(title, over));
+  const unpinRecord = (n) => pins.delete(BASE_SOURCE + n);
+
+  const compile = async (libraryId, title, position = null, artist = 'Stereolab') => {
+    await sql`
+      INSERT INTO ${sql(SCHEMA)}.compilation_track_artist (library_id, artist_name, track_title, track_position)
+      VALUES (${libraryId}, ${artist}, ${title}, ${position})
+    `;
+  };
+  const uncompile = (libraryId) =>
+    sql`DELETE FROM ${sql(SCHEMA)}.compilation_track_artist WHERE library_id = ${libraryId}`;
+  const flag = (libraryId) => sql`UPDATE ${sql(SCHEMA)}.library SET discogs_unavailable = true WHERE id = ${libraryId}`;
+
+  /** The record's row, or undefined; a data row with no index row, or the reverse, fails the test. */
+  const row = async (libraryId) => {
+    const [data] = await sql`
+      SELECT source, source_batch, discogs_release_id, fingerprint,
+             ARRAY(SELECT t->>'title' FROM jsonb_array_elements(tracks) AS t) AS titles
+      FROM ${sql(SCHEMA)}.library_track_data WHERE library_id = ${libraryId}
+    `;
+    const [index] = await sql`
+      SELECT search_doc::text AS search_doc FROM ${sql(SCHEMA)}.library_track_index WHERE library_id = ${libraryId}
+    `;
+    expect(Boolean(index)).toBe(Boolean(data));
+    return data && { ...data, search_doc: index.search_doc };
+  };
+  const releases = async () => {
+    const [{ n }] = await sql`
+      SELECT count(*)::int AS n FROM ${sql(SCHEMA)}.library_track_data
+      WHERE discogs_release_id IS NOT NULL AND library_id IN ${sql(records)}
+    `;
+    return n;
+  };
+
+  beforeAll(() => {
+    sql = getTestDb();
+  });
+
+  beforeEach(async () => {
+    records = [];
+    pins = new Map();
+    lines = [];
+    for (let n = 101; n <= 100 + BYSTANDERS; n++) {
+      await seed(n);
+      pinRecord(n, 'Cybele');
+    }
+  });
+
+  afterEach(async () => {
+    // Cascades to compilation_track_artist and both track tables.
+    await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(records)}`;
+  });
+
+  it('gives a record compilation rows, then its pin, then nothing, as each is removed', async () => {
+    const id = await seed(1);
+    await compile(id, 'Cybele', 'A1');
+    await compile(id, 'Cybele', 'A1', 'Cat Power');
+    await compile(id, null);
+    pinRecord(1, 'la paradoja');
+
+    await run();
+    expect(await row(id)).toMatchObject({
+      source: 'compilation',
+      source_batch: null,
+      discogs_release_id: 55,
+      titles: ['Cybele'],
+      search_doc: "'cat':3 'cybele':1 'power':4 'stereolab':2",
+    });
+
+    await uncompile(id);
+    await run();
+    expect(await row(id)).toMatchObject({ source: 'override', source_batch: 'alex-l-2026', titles: ['la paradoja'] });
+
+    unpinRecord(1);
+    expect(await run()).toMatchObject({ deleted: 1, held: 0 });
+    expect(await row(id)).toBeUndefined();
+  });
+
+  it('carries a compilation edit to the index, and nothing on an unchanged run', async () => {
+    const id = await seed(1);
+    await compile(id, 'Cybele', 'A1');
+    await run();
+    const before = await row(id);
+
+    await compile(id, 'eras', 'A2');
+    expect(await run()).toMatchObject({ written: 1 });
+    const after = await row(id);
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+    expect(after.titles).toEqual(['Cybele', 'eras']);
+
+    expect(await run()).toMatchObject({ written: 0, data_only: 0, deleted: 0 });
+  });
+
+  it('removes both rows when the compilation rows go and nothing else is left', async () => {
+    const id = await seed(1);
+    await compile(id, 'Cybele');
+    await run();
+    expect(await row(id)).toBeDefined();
+
+    await uncompile(id);
+
+    expect(await run()).toMatchObject({ deleted: 1, held: 0 });
+    expect(await row(id)).toBeUndefined();
+  });
+
+  it('drops the Discogs rows of a newly flagged record and keeps its compilation rows', async () => {
+    const override = await seed(1);
+    const empty = await seed(2);
+    const compilation = await seed(3);
+    pinRecord(1, 'la paradoja');
+    pinRecord(2, 'eras', { tracks: [] });
+    pinRecord(3, 'la paradoja');
+    await compile(compilation, 'Cybele');
+    await run();
+
+    for (const [id, n] of [
+      [override, 1],
+      [empty, 2],
+      [compilation, 3],
+    ]) {
+      await flag(id);
+      unpinRecord(n);
+    }
+
+    expect(await run()).toMatchObject({ deleted: 2, held: 0 });
+    expect([await row(override), await row(empty)]).toEqual([undefined, undefined]);
+    expect(await row(compilation)).toMatchObject({ source: 'compilation', discogs_release_id: null });
+  });
+
+  it('keeps the release baseline through a damaged night and the night after', async () => {
+    const compiled = await seed(1);
+    const emptied = await seed(2);
+    const pinned = await seed(3);
+    for (const [n, id] of [
+      [1, compiled],
+      [2, emptied],
+    ]) {
+      pinRecord(n, 'la paradoja');
+      await compile(id, 'Cybele');
+    }
+    pinRecord(3, 'eras');
+    await run();
+    const baseline = await releases();
+    expect(baseline).toBe(3 + BYSTANDERS);
+
+    await uncompile(emptied);
+    for (const n of [1, 2, 3, 101, 102]) {
+      unpinRecord(n);
+    }
+
+    for (const night of [1, 2]) {
+      lines = [];
+      await expect(run()).rejects.toThrow(/count floor held 5 delete/);
+      expect([night, await releases()]).toEqual([night, baseline]);
+      expect(lines.filter((l) => l.step === 'kept' && l.reason === 'no_pin')).toHaveLength(5);
+      expect(await row(compiled)).toMatchObject({ source: 'compilation', discogs_release_id: 55 });
+      expect(await row(emptied)).toMatchObject({ source: 'override', discogs_release_id: 55, titles: [] });
+      expect(await row(pinned)).toMatchObject({ titles: ['eras'] });
+    }
+  });
+
+  it('keeps the release when the pin leaves the cache, with or without compilation rows', async () => {
+    const compiled = await seed(1);
+    const emptied = await seed(2);
+    for (const [n, id] of [
+      [1, compiled],
+      [2, emptied],
+    ]) {
+      pinRecord(n, 'la paradoja');
+      await compile(id, 'Cybele');
+    }
+    await run();
+
+    await uncompile(emptied);
+    pinRecord(1, 'la paradoja', { in_cache: false, tracks: [] });
+    pinRecord(2, 'la paradoja', { in_cache: false, tracks: [] });
+    await run();
+
+    expect(await row(compiled)).toMatchObject({ source: 'compilation', discogs_release_id: 55 });
+    expect(await row(emptied)).toMatchObject({ source: 'override', discogs_release_id: 55, titles: [] });
   });
 });

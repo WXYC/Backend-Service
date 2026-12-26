@@ -1,6 +1,7 @@
 /**
  * The statements of jobs/library-track-index, and the walk over its id set:
- * every `library` record not flagged `discogs_unavailable`, by `legacy_release_id`.
+ * every `library` record, by `legacy_release_id`. LML is asked only about those
+ * not flagged `discogs_unavailable`.
  *
  * LML's override table is keyed on `library.legacy_release_id`, NOT
  * `library.id`. Sending `library.id` does not fail: it attaches another
@@ -8,9 +9,9 @@
  * and no id can repeat within or across pages.
  */
 
-import { and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
-import { db, library, library_track_data, library_track_index } from '@wxyc/database';
-import type { PinnedTrack, PinnedTracklistsResult } from '@wxyc/lml-client';
+import { asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
+import { compilation_track_artist, db, library, library_track_data, library_track_index } from '@wxyc/database';
+import type { PinnedTrack, PinnedTracklist, PinnedTracklistsResult } from '@wxyc/lml-client';
 
 /**
  * A record's two ids. LML speaks `legacy_release_id`; our own tables key on `id`
@@ -21,33 +22,40 @@ export interface LibraryIdPair {
   legacy_release_id: number;
 }
 
-/** Up to `limit` id pairs above the legacy id `after`, ascending by legacy id; `null` starts at the lowest. */
-export const loadLegacyIdPage = async (after: number | null, limit: number): Promise<LibraryIdPair[]> =>
+export interface LibraryRecord extends LibraryIdPair {
+  discogs_unavailable: boolean;
+}
+
+/** Up to `limit` records above the legacy id `after`, ascending by legacy id; `null` starts at the lowest. */
+export const loadLegacyIdPage = async (after: number | null, limit: number): Promise<LibraryRecord[]> =>
   db
-    .select({ id: library.id, legacy_release_id: library.legacy_release_id })
+    .select({
+      id: library.id,
+      legacy_release_id: library.legacy_release_id,
+      discogs_unavailable: library.discogs_unavailable,
+    })
     .from(library)
-    .where(
-      and(eq(library.discogs_unavailable, false), after === null ? undefined : gt(library.legacy_release_id, after))
-    )
+    .where(after === null ? undefined : gt(library.legacy_release_id, after))
     .orderBy(asc(library.legacy_release_id))
     .limit(limit);
 
-/** Records the id set leaves out because they are flagged `discogs_unavailable`. */
-export const countDiscogsUnavailable = async (): Promise<number> => {
-  const [row] = await db
-    .select({ total: sql<number>`count(*)::int` })
-    .from(library)
-    .where(eq(library.discogs_unavailable, true));
-  return row.total;
-};
-
 export type PinnedLookup = (legacyReleaseIds: number[]) => Promise<PinnedTracklistsResult[]>;
 
+export type PinnedRecord = LibraryRecord & { pin: PinnedTracklist | null };
+
 /**
- * Walk the whole id set through `lookup`, one page at a time. LML sees legacy ids
- * only. The client rejects a response that is not index-aligned with the request,
- * so `results[i]` belongs to the record `records[i].id`.
+ * Each record with its pin. LML sees the legacy ids of unflagged records only, and
+ * is not called for none of them, since it refuses an empty list. The client
+ * rejects a response that is not index-aligned with the request.
  */
+export const askPins = async (lookup: PinnedLookup, records: LibraryRecord[]): Promise<PinnedRecord[]> => {
+  const ids = records.filter((record) => !record.discogs_unavailable).map((record) => record.legacy_release_id);
+  const results = ids.length > 0 ? await lookup(ids) : [];
+  let next = 0;
+  return records.map((record) => ({ ...record, pin: record.discogs_unavailable ? null : results[next++].pin }));
+};
+
+/** Walk the whole id set, one page of records and their pins at a time. */
 export async function* pinnedPages(lookup: PinnedLookup, pageSize: number) {
   let after: number | null = null;
   for (;;) {
@@ -55,28 +63,45 @@ export async function* pinnedPages(lookup: PinnedLookup, pageSize: number) {
     if (records.length === 0) {
       return;
     }
-    const ids = records.map((record) => record.legacy_release_id);
-    yield { records, results: await lookup(ids) };
-    after = ids[ids.length - 1];
+    yield await askPins(lookup, records);
+    after = records[records.length - 1].legacy_release_id;
   }
 }
 
 /** One record's row of `library_track_data`, as the job writes it. */
 export interface TrackRow {
   library_id: number;
-  source: 'override';
-  source_batch: string;
-  discogs_release_id: number;
+  source: 'compilation' | 'override';
+  /** The override batch, on `override` rows only. */
+  source_batch: string | null;
+  /** The pinned release, or null when the record has none. The count floor counts these. */
+  discogs_release_id: number | null;
   tracks: Omit<PinnedTrack, 'sequence'>[];
   fingerprint: string;
 }
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type Executor = typeof db | Transaction;
+
+/** Every `compilation_track_artist` row of these records. */
+export const loadCompilationRows = async (libraryIds: number[], from: Executor = db) =>
+  from
+    .select({
+      library_id: compilation_track_artist.library_id,
+      id: compilation_track_artist.id,
+      title: compilation_track_artist.track_title,
+      position: compilation_track_artist.track_position,
+      artist_name: compilation_track_artist.artist_name,
+    })
+    .from(compilation_track_artist)
+    .where(inArray(compilation_track_artist.library_id, libraryIds));
 
 /**
  * What is already stored for these records, without the tracks themselves.
  * `indexed_id` is null when a record has no `library_track_index` row.
  */
-export const loadStoredRows = async (libraryIds: number[]) =>
-  db
+export const loadStoredRows = async (libraryIds: number[], from: Executor = db) =>
+  from
     .select({
       library_id: library_track_data.library_id,
       source: library_track_data.source,
@@ -88,6 +113,8 @@ export const loadStoredRows = async (libraryIds: number[]) =>
     .from(library_track_data)
     .leftJoin(library_track_index, eq(library_track_index.library_id, library_track_data.library_id))
     .where(inArray(library_track_data.library_id, libraryIds));
+
+export type StoredRow = Awaited<ReturnType<typeof loadStoredRows>>[number];
 
 /** Rows naming a Discogs release: how many pins the last runs found in the discogs-cache. */
 export const countRowsWithRelease = async (): Promise<number> => {
@@ -108,29 +135,26 @@ export const SEARCH_TEXT_CAP_BYTES = 256 * 1024;
 export const searchText = (tracks: TrackRow['tracks']): string =>
   tracks.flatMap((track) => [track.title, ...track.artist_credits]).join(' ');
 
-type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
 /** Which of these records still exist, locked so that none can be deleted before the transaction ends. */
-const lockRecords = async (tx: Transaction, libraryIds: number[], filter?: ReturnType<typeof eq>) => {
-  const found = await tx
-    .select({ id: library.id })
+const lockRecords = async (tx: Transaction, libraryIds: number[]) =>
+  tx
+    .select({ id: library.id, discogs_unavailable: library.discogs_unavailable })
     .from(library)
-    .where(and(inArray(library.id, libraryIds), filter))
+    .where(inArray(library.id, libraryIds))
     .for('key share');
-  return found.map((record) => record.id);
-};
 
 /**
- * In one transaction: upsert the `retracked` records (new, changed tracks, or
- * missing their index row) into both tables, and update the provenance of the
- * `moved` ones in `library_track_data`. A record has a row in both tables or in
- * neither, so `moved` is an UPDATE: a pair deleted since it was read stays deleted.
- * A record deleted from `library` since it was read is skipped and counted in `record_gone`.
+ * In one transaction (a savepoint when `from` is one): upsert the `retracked`
+ * records (new, changed tracks, or missing their index row) into both tables, and
+ * update the provenance of the `moved` ones in `library_track_data`. A record has
+ * a row in both tables or in neither, so `moved` is an UPDATE: a pair deleted since
+ * it was read stays deleted. A record deleted from `library` since it was read is
+ * skipped and counted in `record_gone`.
  */
-export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[]) =>
-  db.transaction(async (tx) => {
+export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[], from: Executor = db) =>
+  from.transaction(async (tx) => {
     const ids = [...retracked, ...moved].map((row) => row.library_id);
-    const live = new Set(await lockRecords(tx, ids));
+    const live = new Set((await lockRecords(tx, ids)).map((record) => record.id));
     const present = retracked.filter((row) => live.has(row.library_id));
     const counts = { written: present.length, data_only: 0, record_gone: ids.length - live.size };
     for (const { library_id, source, source_batch, discogs_release_id } of moved) {
@@ -171,24 +195,41 @@ export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[]) =
   });
 
 /**
- * In one transaction, data rows first: delete the `override` rows of these records
- * from both tables. A record now flagged `discogs_unavailable` is left alone, as
- * are rows from any other source. Returns the number of records deleted.
+ * Delete these records' rows from both tables, data rows first. It does not ask
+ * why: the caller establishes that inside the same transaction. Returns the
+ * number of records deleted.
  */
-export const deleteTrackRows = async (libraryIds: number[]): Promise<number> =>
+const deleteTrackRows = async (tx: Transaction, libraryIds: number[]): Promise<number> => {
+  const gone = await tx
+    .delete(library_track_data)
+    .where(inArray(library_track_data.library_id, libraryIds))
+    .returning({ library_id: library_track_data.library_id });
+  await tx.delete(library_track_index).where(
+    inArray(
+      library_track_index.library_id,
+      gone.map((row) => row.library_id)
+    )
+  );
+  return gone.length;
+};
+
+/**
+ * Visit records again, in one transaction: lock them, let `judge` decide from what
+ * this transaction reads, then delete and write what it answers.
+ */
+export const settleTrackRows = async (
+  libraryIds: number[],
+  judge: (
+    tx: Transaction,
+    live: { id: number; discogs_unavailable: boolean }[]
+  ) => Promise<{ retracked: TrackRow[]; moved: TrackRow[]; gone: number[] }>
+) =>
   db.transaction(async (tx) => {
-    const ids = await lockRecords(tx, libraryIds, eq(library.discogs_unavailable, false));
-    const gone = await tx
-      .delete(library_track_data)
-      .where(and(inArray(library_track_data.library_id, ids), eq(library_track_data.source, 'override')))
-      .returning({ library_id: library_track_data.library_id });
-    await tx.delete(library_track_index).where(
-      inArray(
-        library_track_index.library_id,
-        gone.map((row) => row.library_id)
-      )
-    );
-    return gone.length;
+    const live = await lockRecords(tx, libraryIds);
+    const { retracked, moved, gone } = await judge(tx, live);
+    const deleted = await deleteTrackRows(tx, gone);
+    const written = retracked.length + moved.length > 0 ? await writeTrackRows(retracked, moved, tx) : {};
+    return { ...written, deleted, record_gone: libraryIds.length - live.length };
   });
 
 /** ANALYZE after a run that wrote or deleted, aborts included, per `docs/bulk-update-playbook.md`. */
