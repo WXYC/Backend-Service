@@ -45,7 +45,7 @@ const BASE = 1_900_000_000;
 /**
  * The statements the job's README gives an operator for removing a batch of pins, read from the README so that
  * the documented SQL is the tested SQL: every statement of its `sql` blocks that uses `removed_pins` or
- * `current_pins`, in order, the last two being those for pins already gone.
+ * `current_pins`, in order, the last three being those for pins already gone.
  */
 const readmeStatements = () => {
   const readme = fs.readFileSync(path.join(distDir, '..', 'README.md'), 'utf8');
@@ -890,12 +890,13 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
     const otherBatch = await seed(3);
     const stillPinned = await seed(4);
     const alsoDeleted = await seed(5);
+    const neverPinned = await seed(6);
     for (const n of [1, 2, 5]) {
       pinRecord(n, 'la paradoja', { source: BATCH });
     }
     pinRecord(3, 'eras', { source: 'other-batch' });
     pinRecord(4, 'eras', { source: 'other-batch' });
-    for (const id of [compiled, stillPinned]) {
+    for (const id of [compiled, stillPinned, neverPinned]) {
       await compile(id, 'Cybele');
     }
     await run();
@@ -904,10 +905,11 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
     }
     await expect(run()).rejects.toThrow(/count floor held/);
 
-    const [create, , , , createCurrent, rebuild] = readmeStatements().map((statement) =>
+    const [create, , , , createCurrent, rebuild, batchless] = readmeStatements().map((statement) =>
       statement.replaceAll('wxyc_schema.', `"${SCHEMA}".`).replaceAll(":'batch'", `'${BATCH}'`)
     );
     let listed;
+    let unbatched;
     await sql.begin(async (tx) => {
       await tx.unsafe(create);
       await tx.unsafe(createCurrent);
@@ -915,12 +917,16 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
         await tx`INSERT INTO current_pins VALUES (${legacyReleaseId})`;
       }
       await tx.unsafe(rebuild);
-      listed = await tx`SELECT legacy_release_id, discogs_release_id FROM removed_pins ORDER BY 1`;
+      listed = await tx`SELECT legacy_release_id, discogs_release_id, source FROM removed_pins ORDER BY 1`;
+      unbatched = await tx.unsafe(batchless);
       await tx`DROP TABLE removed_pins, current_pins`;
     });
 
-    // The batch's row and the unpinned batchless row; not the other batch's, nor the still pinned record's.
-    expect([...listed]).toEqual([1, 2, 5].map((n) => ({ legacy_release_id: BASE_SOURCE + n, discogs_release_id: 55 })));
+    // The batch's rows and the unpinned batchless one; not the other batch's, the still pinned or the never pinned.
+    const found = (n, source) => ({ legacy_release_id: BASE_SOURCE + n, discogs_release_id: 55, source });
+    expect([...listed]).toEqual([found(1, BATCH), found(2, null), found(5, BATCH)]);
+    // The one the operator is asked to judge.
+    expect([...unbatched]).toEqual([{ legacy_release_id: BASE_SOURCE + 2, discogs_release_id: 55 }]);
     // The refused run left both unlisted and listed rows in place.
     expect(await row(otherBatch)).toBeDefined();
     expect([await row(deleted), await row(alsoDeleted)]).not.toContain(undefined);
