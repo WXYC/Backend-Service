@@ -894,8 +894,10 @@ export const library_track_index = wxyc_schema.table(
  * BS#3740. Sibling of `library_track_index`: the track list and its
  * provenance, one row per library record. `source` is 'compilation' |
  * 'override' | 'album_metadata'; `source_batch` is the override batch, else
- * NULL; `tracks` is `[{ title, position, artist_credits: [] }]`; `fingerprint`
- * hashes the normalized tracks. The 500-character title cap is the writer's.
+ * NULL; `discogs_release_id` is the pinned release on 'override' rows and on
+ * 'compilation' rows of a pinned record, else NULL; `tracks` is
+ * `[{ title, position, artist_credits: [] }]`; `fingerprint` hashes the
+ * normalized tracks. The 500-character title cap is the writer's.
  */
 export const library_track_data = wxyc_schema.table(
   'library_track_data',

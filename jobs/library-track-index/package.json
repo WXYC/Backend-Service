@@ -4,7 +4,7 @@
   "cron-schedule": "37 13 * * *",
   "cron-memory": "512m",
   "version": "1.0.0",
-  "description": "WXYC nightly cron: reads each library record's pinned Discogs tracklist from LML, fills the track search tables and deletes the rows of removed pins; --dry-run only counts.",
+  "description": "WXYC nightly cron: fills the track search tables from compilation credits and pinned Discogs tracklists, and deletes rows that have lost their source; --dry-run only counts.",
   "type": "module",
   "main": "./dist/job.js",
   "scripts": {

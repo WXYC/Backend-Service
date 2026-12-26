@@ -1,11 +1,13 @@
 /**
- * library-track-index (BS#3752, BS#3753, tracker BS#3738): reads each library
- * record's pinned Discogs tracklist from LML, in pages of legacy ids, and fills
- * `library_track_data` and `library_track_index` under `library.id`.
+ * library-track-index (BS#3752, BS#3753, tracker BS#3738): fills
+ * `library_track_data` and `library_track_index` under `library.id` from each
+ * record's compilation rows, else its pinned Discogs tracklist, which LML serves
+ * by legacy id.
  *
  * With no arguments, which is how the nightly cron runs it, it makes two passes
  * over the whole catalog: a read-only counting pass, then the write pass
- * (`write.ts`), which ends by deleting the rows of records whose pin is gone.
+ * (`write.ts`), which ends by removing the rows of records that have lost their
+ * source.
  * `--dry-run` is the counting pass alone, plus what the floors would decide. Any
  * other arguments are refused. Any failed page, a 503 included, ends the run
  * with exit 1, keeping the pages already written and deleting nothing not
@@ -20,10 +22,10 @@
  */
 
 import { closeDatabaseConnection } from '@wxyc/database';
-import { PINNED_TRACKLISTS_BATCH_CAP, getPinnedTracklists, type PinnedTracklistsResult } from '@wxyc/lml-client';
+import { PINNED_TRACKLISTS_BATCH_CAP, getPinnedTracklists } from '@wxyc/lml-client';
 import { createJobLogger, errorMessageWithCause as errorMessage } from '@wxyc/observability/job-logger';
-import { countDiscogsUnavailable, pinnedPages, type PinnedLookup } from './query.js';
-import { checkFloors, removedPins, runWritePass, storedRows } from './write.js';
+import { pinnedPages, type PinnedLookup, type PinnedRecord } from './query.js';
+import { checkFloors, removals, runWritePass } from './write.js';
 
 const JOB_NAME = 'library-track-index' as const;
 export const ENABLED_ENV = 'LIBRARY_TRACK_INDEX_REFRESH_ENABLED';
@@ -47,10 +49,14 @@ const emptyCounts = () => ({
 
 type Counts = ReturnType<typeof emptyCounts>;
 
-const tally = (counts: Counts, results: PinnedTracklistsResult[]): void => {
+const tally = (counts: Counts, records: PinnedRecord[]): void => {
   counts.pages += 1;
-  counts.ids_sent += results.length;
-  for (const { pin } of results) {
+  for (const { discogs_unavailable, pin } of records) {
+    if (discogs_unavailable) {
+      counts.skipped_discogs_unavailable += 1;
+      continue;
+    }
+    counts.ids_sent += 1;
     if (!pin) {
       counts.no_pin += 1;
       continue;
@@ -68,21 +74,22 @@ const tally = (counts: Counts, results: PinnedTracklistsResult[]): void => {
 const lookup: PinnedLookup = (ids) => getPinnedTracklists(ids, { caller: JOB_NAME });
 
 /**
- * The counting pass: read every pin, write nothing. With `countRemoved`, also
- * count the records whose pin is gone but whose rows came from a pin.
+ * The counting pass: read every pin, write nothing. With `countRemovals`, also
+ * count the records whose pin is gone and the rows that would be deleted.
  */
-const runDryRun = async (countRemoved: boolean): Promise<{ counts: Counts; removed_pins: number }> => {
+const runDryRun = async (countRemovals: boolean) => {
   const counts = emptyCounts();
-  let removed_pins = 0;
-  counts.skipped_discogs_unavailable = await countDiscogsUnavailable();
-  for await (const { records, results } of pinnedPages(lookup, PINNED_TRACKLISTS_BATCH_CAP)) {
-    tally(counts, results);
-    if (countRemoved) {
-      removed_pins += removedPins(records, results, await storedRows(records)).length;
+  const found = { removed_pins: 0, pin_deletes: 0, other_deletes: 0 };
+  for await (const records of pinnedPages(lookup, PINNED_TRACKLISTS_BATCH_CAP)) {
+    tally(counts, records);
+    if (countRemovals) {
+      for (const [key, n] of Object.entries(await removals(records))) {
+        found[key as keyof typeof found] += n;
+      }
     }
     log('info', 'page', `page ${counts.pages} read`, { ids_sent: counts.ids_sent });
   }
-  return { counts, removed_pins };
+  return { counts, ...found };
 };
 
 /** Entry point: check the gates, run, log the outcome, close the logger and the pool. */
@@ -100,11 +107,13 @@ export const main = async (args: readonly string[] = process.argv.slice(2)): Pro
         `unknown arguments, so nothing was written; pass none, or --dry-run alone (got ${JSON.stringify(args)})`
       );
     }
-    const { counts, removed_pins } = await runDryRun(dryRun);
+    const { counts, removed_pins, pin_deletes, other_deletes } = await runDryRun(dryRun);
     if (dryRun) {
       const floors = await checkFloors(counts);
-      const would_delete = floors.deletes_allowed ? removed_pins : 0;
-      const report = { ...counts, removed_pins, ...floors, would_delete, held: removed_pins - would_delete };
+      // Only a lost pin waits for the count floor; the pass floor stops every delete.
+      const would_delete = floors.pass_floor_holds ? other_deletes + (floors.deletes_allowed ? pin_deletes : 0) : 0;
+      const held = floors.deletes_allowed ? 0 : removed_pins;
+      const report = { ...counts, removed_pins, ...floors, would_delete, held };
       log('info', 'finished', 'DRY RUN done; nothing was written', report);
       return;
     }

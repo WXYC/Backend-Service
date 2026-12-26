@@ -1,7 +1,8 @@
 /**
  * jobs/library-track-index (BS#3752, BS#3753): the run that pages the catalog's
- * legacy ids through LML's pinned-tracklists route, counts them, and writes the
- * track rows under `library.id`.
+ * records, asks LML's pinned-tracklists route about their legacy ids, counts the
+ * answers, and writes the track rows under `library.id` from compilation rows
+ * and pins.
  *
  * The real LML client runs against a stubbed `fetch`. `db` is backed by small
  * in-memory tables: `db.select` applies the query's own projection, filters,
@@ -63,6 +64,11 @@ let table: Row[] = [];
 
 type Stored = Record<string, unknown>;
 type TableName = 'library_track_data' | 'library_track_index';
+
+/** `compilation_track_artist`, which the job reads and never writes. */
+let compilationRows: Stored[] = [];
+/** Pages of `library` read in the current test. */
+let pageReads = 0;
 
 let stored: Record<TableName, Map<number, Stored>>;
 /** One entry per row an upsert wrote, in order. */
@@ -152,6 +158,12 @@ const select = (fields: Record<string, string>) => {
     );
   const chain = {
     from: (source: { library_id?: string }) => {
+      if (source.library_id === 'compilation_track_artist.library_id') {
+        return {
+          where: (condition: Condition) =>
+            Promise.resolve(compilationRows.filter((r) => matches(r as unknown as Row, condition)).map(project)),
+        };
+      }
       if (source.library_id === 'library_track_data.library_id') {
         const data = [...stored.library_track_data.values()] as unknown as Row[];
         const joined = {
@@ -180,11 +192,13 @@ const select = (fields: Record<string, string>) => {
       return chain;
     },
     limit: (n: number) =>
-      Promise.resolve(
-        rows.slice(0, n).map((row) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, row[column(v)]])))
-      ),
-    // The count query is awaited without a limit.
-    then: (resolve: (value: unknown) => unknown) => resolve([{ total: rows.length }]),
+      ++pageReads > 100
+        ? Promise.reject(new Error('the job is not advancing through the id set'))
+        : Promise.resolve(
+            rows
+              .slice(0, n)
+              .map((row) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, row[column(v)]])))
+          ),
   };
   return chain;
 };
@@ -238,6 +252,8 @@ beforeEach(() => {
   stored = { library_track_data: new Map(), library_track_index: new Map() };
   writes = [];
   deletes = [];
+  compilationRows = [];
+  pageReads = 0;
   process.env.LIBRARY_METADATA_URL = 'http://lml.test:8000';
   process.env.LIBRARY_TRACK_INDEX_REFRESH_ENABLED = 'true';
   process.exitCode = undefined;
@@ -282,10 +298,7 @@ describe('library-track-index --dry-run', () => {
   it('pairs each legacy id with its own record library.id', async () => {
     table = [row(12, 7), row(7, 12)];
 
-    expect(await loadLegacyIdPage(null, 1000)).toEqual([
-      { id: 12, legacy_release_id: 7 },
-      { id: 7, legacy_release_id: 12 },
-    ]);
+    expect(await loadLegacyIdPage(null, 1000)).toEqual([row(12, 7), row(7, 12)]);
   });
 
   it('leaves out discogs_unavailable records and counts them', async () => {
@@ -295,6 +308,16 @@ describe('library-track-index --dry-run', () => {
 
     expect(sentIds()).toEqual([[101, 1_000_003]]);
     expect(line('finished')).toMatchObject({ ids_sent: 2, skipped_discogs_unavailable: 1 });
+  });
+
+  it('pages on from a flagged record that ends a page, reading it once', async () => {
+    table = rows(1001);
+    table[999] = { ...table[999], discogs_unavailable: true };
+
+    await main(['--dry-run']);
+
+    expect(sentIds().map((page) => page.length)).toEqual([999, 1]);
+    expect(line('finished')).toMatchObject({ pages: 2, ids_sent: 1000, skipped_discogs_unavailable: 1 });
   });
 
   it.each([
@@ -737,6 +760,14 @@ const repin = (from: number, count: number, next: NonNullable<Pin>) => {
 
 const sizes = () => [stored.library_track_data.size, stored.library_track_index.size];
 
+/** `damage` lands after the counting pass, as the write pass asks for its page. */
+const betweenPasses = (damage: () => void) => {
+  fetchMock.mockImplementationOnce(answer).mockImplementationOnce((url, init) => {
+    damage();
+    return answer(url, init);
+  });
+};
+
 describe('library-track-index floors', () => {
   // Record 200 (legacy id 5199) always has a changed title, so a test can tell whether the write pass ran.
   const retitle = () => {
@@ -803,14 +834,6 @@ describe('library-track-index floors', () => {
     expect(deletes).toEqual([]);
     expect(line('failed')?.message).toMatch(/count floor held 10 delete.*189 pins.*counting pass.*200/);
   });
-
-  /** `damage` lands after the counting pass, as the write pass asks for its page. */
-  const betweenPasses = (damage: () => void) => {
-    fetchMock.mockImplementationOnce(answer).mockImplementationOnce((url, init) => {
-      damage();
-      return answer(url, init);
-    });
-  };
 
   it.each<[string, () => void, number]>([
     ['a handful of pins is removed', () => unpin(0, 3), 3],
@@ -901,6 +924,7 @@ describe('library-track-index floors', () => {
 
   it('--dry-run reports a pass floor that refuses', async () => {
     await indexed(200);
+    table[190] = { ...table[190], discogs_unavailable: true };
     repin(0, 150, album({ tracks: [] }));
     unpin(150, 1);
 
@@ -943,17 +967,6 @@ describe('library-track-index deletes', () => {
     expect(data(12)).toBeDefined();
   });
 
-  it.each(['album_metadata', 'compilation'])('never deletes a row whose source is %s', async (source) => {
-    await pass();
-    stored.library_track_data.set(7, { ...data(7), source });
-    delete pins[12];
-
-    await pass();
-
-    expect(deletes).toEqual([]);
-    expect(line('finished')).toMatchObject({ deleted: 0, held: 0, kept: 1 });
-  });
-
   /** Runs `change` as the delete-time lookup is made: after the counting page and the write page. */
   const atRecheck = (change: () => void) => {
     fetchMock.mockClear();
@@ -986,15 +999,16 @@ describe('library-track-index deletes', () => {
     expect(line('finished')).toMatchObject({ deleted: 0, held: 0 });
   });
 
-  it('keeps a row whose source changes during the run', async () => {
+  it('writes, not deletes, a record that gets compilation rows during the run', async () => {
     await pass();
     delete pins[12];
-    atRecheck(() => stored.library_track_data.set(7, { ...data(7), source: 'compilation' }));
+    atRecheck(() => cta(7, 'Cybele'));
 
     await pass();
 
     expect(deletes).toEqual([]);
-    expect(line('finished')).toMatchObject({ deleted: 0, held: 0 });
+    expect(data(7)).toMatchObject({ source: 'compilation', discogs_release_id: null });
+    expect(line('finished')).toMatchObject({ deleted: 0, held: 0, data_only: 0, written: 1 });
   });
 
   it('asks again for, and deletes, one batch at a time', async () => {
@@ -1061,6 +1075,436 @@ describe('library-track-index deletes', () => {
     const kept = line('kept');
     expect(kept).toMatchObject({ library_id: 7, ...field });
     expect('indexed' in (kept as object)).toBe(!hasIndexRow);
+  });
+});
+
+/** A `compilation_track_artist` row. */
+const cta = (
+  library_id: number,
+  track_title: string | null,
+  track_position: string | null = null,
+  artist = 'Stereolab'
+) =>
+  compilationRows.push({
+    library_id,
+    id: compilationRows.length + 1,
+    track_title,
+    track_position,
+    artist_name: artist,
+  });
+
+const uncompile = (library_id: number) => {
+  compilationRows = compilationRows.filter((r) => r.library_id !== library_id);
+};
+
+const titles = (id: number) => (data(id)?.tracks as { title: string }[] | undefined)?.map((t) => t.title);
+
+const provenance = (id: number) => {
+  const stored_ = data(id);
+  return stored_ && [stored_.source, stored_.source_batch ?? null, stored_.discogs_release_id ?? null, titles(id)];
+};
+
+const flag = (id: number) => {
+  table = table.map((r) => (r.id === id ? { ...r, discogs_unavailable: true } : r));
+};
+
+/** Every release number stored, which is what the next run's count floor compares against. */
+const releases = () =>
+  [...stored.library_track_data.values()].filter((r) => r.discogs_release_id != null).map((r) => r.library_id);
+
+describe('library-track-index track sources', () => {
+  /** Record n has library.id n and legacy id 5000 + (n - 1). */
+  beforeEach(() => {
+    table = rows(3);
+  });
+
+  /** A first run, which must succeed, over whatever is set up. */
+  const firstRun = async () => {
+    await run();
+    expect(process.exitCode).toBe(0);
+    fetchMock.mockClear();
+  };
+
+  /** Records 1-200 pinned, so a few lost pins stay inside the count floor, and record 201 with no pin. */
+  const catalog = async (setUp: () => void) => {
+    table = rows(201);
+    pins = Object.fromEntries(table.slice(0, 200).map((r) => [r.legacy_release_id, album()]));
+    setUp();
+    await firstRun();
+  };
+
+  it('gives a record compilation rows, then its pin, then nothing, as each is removed', async () => {
+    await catalog(() => cta(1, 'Cybele', 'A1'));
+    expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele']]);
+    expect(searchDoc(1)).toBe('Cybele Stereolab');
+
+    uncompile(1);
+    await run();
+    expect(provenance(1)).toEqual(['override', 'alex-l-2026', 55, ['la paradoja', 'eras']]);
+    expect(searchDoc(1)).toBe('la paradoja eras');
+
+    delete pins[5000];
+    await run();
+    expect(data(1)).toBeUndefined();
+    expect(stored.library_track_index.has(1)).toBe(false);
+    expect(line('finished')).toMatchObject({ deleted: 1, held: 0 });
+  });
+
+  it('sends LML the unflagged legacy ids only, and gives each record its own pin', async () => {
+    table = [row(1, 101), row(2, 102, true), row(3, 103)];
+    pins = { 101: album({ discogs_release_id: 1 }), 102: album(), 103: album({ discogs_release_id: 3 }) };
+
+    await run();
+
+    expect(sentIds()).toEqual([
+      [101, 103],
+      [101, 103],
+    ]);
+    expect([1, 2, 3].map((id) => data(id)?.discogs_release_id)).toEqual([1, undefined, 3]);
+    expect(line('counted')).toMatchObject({ ids_sent: 2, pins: 2, no_pin: 0, skipped_discogs_unavailable: 1 });
+  });
+
+  it.each([[[]], [['--dry-run']]])(
+    'makes no LML call for a page of flagged records, with arguments %j',
+    async (args) => {
+      table = [...rows(1000).map((r) => ({ ...r, discogs_unavailable: true })), row(2000, 9000)];
+      cta(1, 'Cybele');
+      pins = { 9000: album() };
+
+      await run(args);
+
+      expect(
+        sentIds()
+          .flat()
+          .every((id) => id === 9000)
+      ).toBe(true);
+      expect(sentIds()).toHaveLength(args.length === 0 ? 2 : 1);
+      expect(line('finished')).toMatchObject({ pages: 2, ids_sent: 1, skipped_discogs_unavailable: 1000, no_pin: 0 });
+      expect(process.exitCode).toBe(0);
+    }
+  );
+
+  it('gives a flagged record its compilation rows and nothing from Discogs', async () => {
+    table = [row(1, 5000, true), row(2, 5001, true), row(3, 5002)];
+    cta(1, 'Cybele');
+    pins = { 5000: album(), 5001: album(), 5002: album() };
+
+    await run();
+
+    expect(provenance(1)).toEqual(['compilation', null, null, ['Cybele']]);
+    expect(data(2)).toBeUndefined();
+  });
+
+  it.each<[string, () => void]>([
+    ['a healthy run', () => undefined],
+    ['a count floor that refuses', () => unpin(2, 30)],
+  ])('drops the Discogs rows of a newly flagged record on %s', async (_name, damage) => {
+    table = rows(40);
+    pins = Object.fromEntries(table.map((r) => [r.legacy_release_id, album()]));
+    cta(3, 'Cybele');
+    await firstRun();
+    flag(1);
+    flag(2);
+    flag(3);
+    damage();
+
+    await run();
+
+    expect([data(1), data(2)]).toEqual([undefined, undefined]);
+    expect([stored.library_track_index.has(1), stored.library_track_index.has(2)]).toEqual([false, false]);
+    expect(provenance(3)).toEqual(['compilation', null, null, ['Cybele']]);
+    expect(lines.find((l) => l.step === 'write_page')).toBeDefined();
+  });
+
+  it('drops the Discogs rows of a flagged record on a first run', async () => {
+    cta(3, 'Cybele');
+    stored.library_track_data.set(1, { library_id: 1, source: 'override', fingerprint: 'x', discogs_release_id: null });
+    flag(1);
+    pins = { 5001: album() };
+
+    await pass();
+
+    expect(data(1)).toBeUndefined();
+    expect(line('finished')).toMatchObject({ deleted: 1, held: 0 });
+  });
+
+  it('carries a compilation edit to the index on the next run', async () => {
+    cta(1, 'Cybele', 'A1');
+    pins = { 5001: album() };
+    await firstRun();
+    const before = data(1)?.fingerprint;
+    cta(1, 'Cybele', 'A1', 'Cat Power');
+
+    await pass();
+
+    expect(data(1)?.fingerprint).not.toBe(before);
+    expect(searchDoc(1)).toBe('Cybele Stereolab Cat Power');
+    expect(line('finished')).toMatchObject({ written: 1 });
+
+    await pass();
+
+    expect(writtenTables()).toEqual([]);
+  });
+
+  it('deletes both rows when compilation rows are all removed, although the count floor refuses', async () => {
+    await catalog(() => cta(201, 'Cybele'));
+    expect(stored.library_track_index.has(201)).toBe(true);
+    uncompile(201);
+    unpin(0, 11);
+
+    await run();
+
+    expect(data(201)).toBeUndefined();
+    expect(stored.library_track_index.has(201)).toBe(false);
+    expect(line('held')).toMatchObject({ deleted: 1, held: 11 });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('writes edited compilation rows, although the count floor refuses', async () => {
+    await catalog(() => cta(201, 'Cybele'));
+    cta(201, 'eras');
+    unpin(0, 11);
+
+    await run();
+
+    expect(provenance(201)).toEqual(['compilation', null, null, ['Cybele', 'eras']]);
+  });
+
+  it('keeps the release of a compilation row whose pin left the cache', async () => {
+    cta(1, 'Cybele');
+    pins = { 5000: album(), 5001: album() };
+    await firstRun();
+    pins[5000] = album({ in_cache: false, tracks: [] });
+    cta(1, 'eras');
+
+    await pass();
+
+    expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele', 'eras']]);
+  });
+
+  it('empties the tracks of removed compilation rows when the pin is outside the cache, keeping the release', async () => {
+    cta(1, 'Cybele');
+    pins = { 5000: album(), 5001: album() };
+    await firstRun();
+    uncompile(1);
+    pins[5000] = album({ in_cache: false, tracks: [] });
+
+    await pass();
+
+    expect(provenance(1)).toEqual(['override', 'alex-l-2026', 55, []]);
+    expect(searchDoc(1)).toBe('');
+    await pass();
+    expect(writtenTables()).toEqual([]);
+  });
+
+  it.each<[string, () => void]>([
+    ['the counting pass', () => unpin(0, 11)],
+    ['the write pass', () => betweenPasses(() => unpin(0, 11))],
+  ])('holds every lost pin when %s refuses, logs each, and holds it again the next night', async (_name, damage) => {
+    // Records 1 and 2 are compilations, record 3 has its pin only.
+    await catalog(() => {
+      cta(1, 'Cybele');
+      cta(2, 'Cybele');
+    });
+    const baseline = releases();
+    uncompile(2);
+    damage();
+
+    await run();
+
+    const kept = lines.filter((l) => l.step === 'kept');
+    expect(kept.map((l) => [l.library_id, l.legacy_release_id, l.reason])).toEqual(
+      Array.from({ length: 11 }, (_, i) => [i + 1, 5000 + i, 'no_pin'])
+    );
+    // One call a page in each pass: a held record is not asked about again.
+    expect(sentIds()).toHaveLength(2);
+    expect(line('held')).toMatchObject({ held: 11, kept: 11, deleted: 0 });
+    expect(releases()).toEqual(baseline);
+    expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele']]);
+    expect(provenance(2)).toEqual(['override', null, 55, []]);
+    expect(provenance(3)).toEqual(['override', 'alex-l-2026', 55, ['la paradoja', 'eras']]);
+
+    // The same damage the next night: the baseline has not moved, so it is refused again.
+    await run();
+
+    expect(line('held')).toMatchObject({ held: 11, deleted: 0 });
+    expect(releases()).toEqual(baseline);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('moves every lost pin to its next source when the floors hold', async () => {
+    await catalog(() => {
+      cta(1, 'Cybele');
+      cta(2, 'Cybele');
+    });
+    uncompile(2);
+    unpin(0, 4);
+    pins[5004] = album();
+
+    await run();
+
+    expect(provenance(1)).toEqual(['compilation', null, null, ['Cybele']]);
+    expect([data(2), data(3), data(4)]).toEqual([undefined, undefined, undefined]);
+    expect(line('finished')).toMatchObject({ deleted: 3, held: 0, kept: 0, data_only: 1, written: 1 });
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('leaves a lost pin until after the last page, so a failed page moves nothing', async () => {
+    table = rows(1001);
+    pins = { 5000: album(), 5001: album(), 6000: album() };
+    cta(1, 'Cybele');
+    await run();
+    fetchMock.mockClear();
+    delete pins[5000];
+    delete pins[5001];
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(() => Promise.reject(new Error('socket hang up')));
+
+    await run();
+
+    expect(releases()).toEqual([1, 2, 1001]);
+    expect(data(2)).toMatchObject({ source: 'override' });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('writes no compilation rows and drops no flagged row below the pass floor', async () => {
+    pins = { 5001: album({ tracks: [] }) };
+    stored.library_track_data.set(3, { library_id: 3, source: 'override', fingerprint: 'x', discogs_release_id: 55 });
+    flag(3);
+    cta(1, 'Cybele');
+
+    await run();
+
+    expect([...writes, ...deletes]).toEqual([]);
+    expect(line('failed')?.message).toMatch(/pass floor/);
+  });
+
+  it.each<[string, () => void, () => void]>([
+    ['whose flag is cleared', () => flag(1), () => (table[0] = row(1, 5000))],
+    ['that is flagged', () => uncompile(1), () => flag(1)],
+  ])('leaves for the next run a record %s during the run', async (_name, before, during) => {
+    cta(1, 'Cybele');
+    pins = { 5001: album() };
+    await firstRun();
+    stored.library_track_data.set(1, { ...data(1), source: 'override' });
+    compilationRows = [];
+    before();
+    fetchMock.mockImplementationOnce(answer).mockImplementationOnce((url, init) => {
+      during();
+      return answer(url, init);
+    });
+    // A third record with nothing left, so the second visit asks LML something.
+    stored.library_track_data.set(3, { library_id: 3, source: 'compilation', fingerprint: 'x' });
+
+    await pass();
+
+    expect(data(1)).toBeDefined();
+    expect(data(3)).toBeUndefined();
+  });
+
+  it('does not delete a record that another run gave an override row, when the floors refuse', async () => {
+    await catalog(() => cta(201, 'Cybele'));
+    uncompile(201);
+    unpin(0, 11);
+    // The counting pass, the write pass, then the second visit.
+    fetchMock
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce(answer)
+      .mockImplementationOnce((url, init) => {
+        stored.library_track_data.set(201, { ...data(201), source: 'override', discogs_release_id: 55 });
+        return answer(url, init);
+      });
+
+    await run();
+
+    expect(sentIds()).toHaveLength(3);
+    expect(data(201)).toMatchObject({ source: 'override', discogs_release_id: 55 });
+    expect(deletes).toEqual([]);
+  });
+
+  /** Runs `change` as the transaction after the last page opens. */
+  const atSecondVisit = (change: () => void) =>
+    (db.transaction as jest.Mock).mockImplementationOnce((run_) => {
+      change();
+      return transaction(run_ as (tx: unknown) => Promise<unknown>);
+    });
+
+  it('reads the sources again inside the transaction that would delete', async () => {
+    cta(1, 'Cybele');
+    pins = { 5001: album() };
+    await firstRun();
+    compilationRows = [];
+    atSecondVisit(() => cta(1, 'eras'));
+
+    await pass();
+
+    expect(titles(1)).toEqual(['eras']);
+    expect(line('finished')).toMatchObject({ written: 1, deleted: 0 });
+  });
+
+  it('counts a record deleted from the library before the second visit, and writes nothing for it', async () => {
+    cta(1, 'Cybele');
+    pins = { 5001: album() };
+    await firstRun();
+    compilationRows = [];
+    atSecondVisit(() => (table = table.filter((r) => r.id !== 1)));
+
+    await pass();
+
+    expect(line('finished')).toMatchObject({ record_gone: 1, deleted: 0, written: 0 });
+    expect(writtenTables()).toEqual([]);
+  });
+
+  it('cuts titles and search text from compilation rows too', async () => {
+    cta(1, 'a'.repeat(501));
+    for (let i = 0; i < 1200; i++) {
+      cta(2, 'eras', 'A1', 'Stereolab '.repeat(25));
+    }
+    pins = { 9999: album() };
+    table.push(row(4, 9999));
+
+    await run();
+
+    expect(titles(1)).toEqual(['a'.repeat(500)]);
+    expect(Buffer.byteLength(searchDoc(2) as string)).toBe(256 * 1024);
+    expect(line('text_capped')).toMatchObject({ library_id: 2 });
+  });
+
+  it('reads each source once per page', async () => {
+    table = rows(1001);
+    pins = { 5000: album() };
+    (db.select as jest.Mock).mockClear();
+
+    await run();
+
+    const reads = (column: string) =>
+      (db.select as jest.Mock).mock.calls.filter(([fields]) => Object.values(fields as object).includes(column)).length;
+    expect(reads('compilation_track_artist.track_title')).toBe(2);
+    expect(reads('library_track_data.fingerprint')).toBe(2);
+  });
+
+  // Lost pins start at record 1. Record 201 loses its compilation rows and record 40 is flagged.
+  // Record 1 moves to its compilation rows, so of the lost pins only 2, 3 and 4 are deletes.
+  it.each([
+    ['both floors hold', 0, { count_floor_holds: true, removed_pins: 4, would_delete: 3 + 2, held: 0 }],
+    ['the count floor refuses', 7, { count_floor_holds: false, removed_pins: 11, would_delete: 2, held: 11 }],
+  ])('--dry-run counts what would be deleted and held when %s', async (_name, more, report) => {
+    await catalog(() => {
+      cta(1, 'Cybele');
+      cta(201, 'Cybele');
+    });
+    uncompile(201);
+    flag(40);
+    unpin(0, 4);
+    unpin(4, more);
+
+    await run(['--dry-run']);
+
+    expect([...writes, ...deletes]).toEqual([]);
+    expect(line('finished')).toMatchObject(report);
   });
 });
 
