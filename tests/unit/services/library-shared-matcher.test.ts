@@ -530,7 +530,10 @@ describe('shared catalog matcher', () => {
       process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
       resetSharedMatcherConfig();
     };
-    const refusal = { statusCode: 400, message: 'A search can have at most 16 words or terms. Shorten it and try again.' };
+    const refusal = {
+      statusCode: 400,
+      message: 'A search can have at most 16 words or terms. Shorten it and try again.',
+    };
 
     beforeEach(flagOn);
 
@@ -607,7 +610,9 @@ describe('shared catalog matcher', () => {
 
       expect(data).toContain(`ILIKE %${first}% ESCAPE`);
       expect(data).not.toContain('MATERIALIZED');
-      expect(occurrences(data, 'library_artist_view.artist_name ILIKE')).toBe(q.match(/word\d+|the|Stereolab/g)?.length);
+      expect(occurrences(data, 'library_artist_view.artist_name ILIKE')).toBe(
+        q.match(/word\d+|the|Stereolab/g)?.length
+      );
     });
   });
 
