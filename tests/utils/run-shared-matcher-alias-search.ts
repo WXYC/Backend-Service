@@ -4,7 +4,7 @@
  *
  * Usage: `tsx run-shared-matcher-alias-search.ts <JSON { queries, shares }>`. Each query is `searchLibrary` params and
  * each shares entry is `[pageSize, names, aliases, tracks]`. Prints one `SEARCH_RESULT:{ answers, shares }` line: a
- * query answers `{ total, rows: [{ id, alias, track }] }`, where `alias` is the variant that brought the row in and
+ * query answers `{ total, rows: [{ id, artist, alias, track }] }`, where `artist` is the filed name, `alias` is the variant that brought the row in and
  * `track` the fallback's matched title; a shares entry answers the first page's `[names, aliases, tracks]`.
  */
 
@@ -24,8 +24,9 @@ const main = async (): Promise<void> => {
   const answers = [];
   for (const query of queries) {
     const { results, total } = await searchLibrary({ page: 0, limit: 100, sort: 'relevance', order: 'asc', ...query });
-    const rows = results.map(({ id, matched_via_alias, matched_via }) => ({
+    const rows = results.map(({ id, artist_name, matched_via_alias, matched_via }) => ({
       id,
+      artist: artist_name,
       alias: matched_via_alias?.[0].matched_variant ?? null,
       track: matched_via?.[0]?.title ?? null,
     }));

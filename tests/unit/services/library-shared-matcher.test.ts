@@ -27,6 +27,7 @@ import { buildAliasHitsCte } from '../../../apps/backend/utils/alias-hits';
 import { normalizeQueryWords } from '../../../apps/backend/services/library-shared-matcher.service';
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
+import { resetConfig as resetTrackIndexConfig } from '../../../apps/backend/config/catalogTrackIndexMatch';
 import { shouldCaptureExpressError } from '../../../apps/backend/middleware/sentryErrorFilter';
 
 const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<unknown[]>>;
@@ -50,12 +51,15 @@ const knownEnums = () =>
 describe('shared catalog matcher', () => {
   const originalFlag = process.env.CATALOG_SHARED_MATCHER_ENABLED;
   const originalAlias = process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+  const originalTracks = process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
 
   beforeEach(() => {
     delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
     delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+    delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
     resetSharedMatcherConfig();
     resetAliasConfig();
+    resetTrackIndexConfig();
   });
 
   afterAll(() => {
@@ -63,8 +67,11 @@ describe('shared catalog matcher', () => {
     else process.env.CATALOG_SHARED_MATCHER_ENABLED = originalFlag;
     if (originalAlias === undefined) delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
     else process.env.CATALOG_SEARCH_ALIAS_ENABLED = originalAlias;
+    if (originalTracks === undefined) delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+    else process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = originalTracks;
     resetSharedMatcherConfig();
     resetAliasConfig();
+    resetTrackIndexConfig();
   });
 
   describe('normalizeQueryWords', () => {
@@ -1138,6 +1145,115 @@ describe('shared catalog matcher', () => {
       expect(data[1].match(/\bw\d+ AS MATERIALIZED/g)).toHaveLength(16);
       expect(data[1]).not.toContain(`to_tsquery('simple', 'word5')`);
       expect(data[1]).toContain(`to_tsquery('simple', 'word6')`);
+    });
+  });
+
+  describe('flag on, track levels off', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+      resetAliasConfig();
+    });
+
+    // Taken from the matcher before it had track levels. The view projection is left out: it is not the matcher's.
+    it.each(['relevance', 'album'] as const)('emits the names and aliases SQL unchanged, sort=%s', async (sort) => {
+      const [data, count] = (await statementsFor('Stereolab of NOT Cat', { sort })).map((s) => s.replace(/\s+/g, ' '));
+      const view = data.indexOf('SELECT * FROM (');
+
+      expect([data.slice(0, view), data.slice(data.lastIndexOf('AS deduped')), count]).toMatchSnapshot();
+    });
+  });
+
+  describe('flag on, track levels on', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+      process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
+      resetTrackIndexConfig();
+    });
+
+    const flat = async (q: string, overrides: object = {}) =>
+      (await statementsFor(q, overrides)).slice(0, 2).map((s) => s.replace(/\s+/g, ' '));
+    const trackTerm = (level: number, query: string) =>
+      `SELECT library_track_index.library_id AS id, ${level} AS level FROM WHERE library_track_index.search_doc @@ to_tsquery('simple', ${query})`;
+
+    it('adds a whole-word and a word-start track term per word, each on the track table alone', async () => {
+      for (const sql of await flat('Orb Towers')) {
+        for (const word of ['Orb', 'Towers']) {
+          expect(sql).toContain(trackTerm(4, `'${word}'`));
+          expect(sql).toContain(trackTerm(5, `'${word}':*`));
+        }
+        expect(sql).not.toContain('library_track_data');
+        expect(sql).not.toContain('JOIN library_track_index');
+      }
+    });
+
+    it.each([
+      ['to', false],
+      ['tow', true],
+      // letters and digits are counted, not characters: `o)))` as a word start is every word starting with `o`
+      ['o)))', false],
+      ['R&B', false],
+      ["a's", false],
+      ['U.F.Orb', true],
+    ])('%j matches a track word start: %s', async (word, starts) => {
+      const [data] = await flat(word);
+
+      expect(data).toContain(`SELECT library_track_index.library_id AS id, 4 AS level`);
+      expect(data.includes(`SELECT library_track_index.library_id AS id, 5 AS level`)).toBe(starts);
+    });
+
+    it.each(['!!!', '( )', 'artist:Stereolab', '"Juana Molina"', 'NOT artist:Stereolab', 'NOT &'])(
+      '%j reads no track table',
+      async (q) => {
+        for (const sql of await statementsFor(q)) {
+          expect(sql).not.toContain('library_track_index');
+        }
+      }
+    );
+
+    it('reads tracks for an excluded word, with no track family when no word is required', async () => {
+      const [data] = await flat('NOT live');
+
+      expect(data).toContain(trackTerm(4, "'live'"));
+      expect(data).not.toContain('page_turn');
+    });
+
+    it('gives track records their own family and first-page share, with or without aliases', async () => {
+      const [data] = await flat('Stereolab');
+
+      expect(data).toContain('CASE WHEN matched.level > 3 THEN 2 ELSE 0 END AS page_family');
+      expect(data).toContain('COUNT(*) FILTER (WHERE page_family = 2) AS track_count');
+      expect(data).toContain('WHERE page_family = 2');
+      expect(data).not.toContain('asa.');
+    });
+
+    it('compares names with the query for name matches only', async () => {
+      const [data] = await flat('Stereolab', { sort: 'relevance' });
+
+      expect(data).toContain('CASE WHEN matched.level > 3 THEN 3 ELSE CASE WHEN lower(');
+    });
+
+    it.each(['1', 'TRUE', 'false'])('is off for %j, emitting the SQL of the first flag alone', async (value) => {
+      delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+      resetTrackIndexConfig();
+      const unset = await statementsFor('Juana Molina');
+      process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = value;
+      resetTrackIndexConfig();
+
+      expect(await statementsFor('Juana Molina')).toEqual(unset);
+    });
+
+    it('has no effect without the first flag', async () => {
+      delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+      resetSharedMatcherConfig();
+      const on = await statementsFor('Juana Molina');
+      delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+      resetTrackIndexConfig();
+
+      expect(on).toEqual(await statementsFor('Juana Molina'));
+      expect(on.join(' ')).not.toContain('library_track_index');
     });
   });
 
