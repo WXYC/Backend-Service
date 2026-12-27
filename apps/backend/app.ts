@@ -48,6 +48,7 @@ import { libraryServiceCachesForPeriodicEmit } from './services/library.service.
 import { drainInFlightEnrichments } from './services/metadata/enrichment.service.js';
 import { warmFeatureAccess } from './config/featureAccess.js';
 import { checkDatabase } from './services/health/database-check.js';
+import { shutdownServicesPostHogClient } from './utils/posthog.js';
 import { activeShow } from './middleware/checkActiveShow.js';
 import errorHandler from './middleware/errorHandler.js';
 import { shouldCaptureExpressError } from './middleware/sentryErrorFilter.js';
@@ -323,7 +324,7 @@ function shutdown(signal: string): void {
     // Flush after the drain, so its captureMessage is delivered too; bounded, and never rejects (BS#3409).
     drained
       .catch(() => undefined)
-      .then(() => getErrorReporter().flush(2_000))
+      .then(() => Promise.all([getErrorReporter().flush(2_000), shutdownServicesPostHogClient(2_000)]))
       .then(() => closeDatabaseConnection())
       .then(() => process.exit(0))
       .catch(() => process.exit(1));
