@@ -678,6 +678,13 @@ describe('shared catalog matcher', () => {
     const score = (query: string) =>
       `CASE WHEN library.search_doc @@ to_tsquery('simple', 'Juana':*) AND w0.level < 3 THEN ts_rank(library.search_doc, to_tsquery('simple', ${query})) ELSE 0 END`;
 
+    it('gives a word one read with the ranks and one without, where OR branches need both', async () => {
+      const [data] = await run('Molina Juana OR Molina');
+
+      expect(data.match(/\bw\d+ AS MATERIALIZED/g)).toHaveLength(3);
+      expect(data).toContain('SELECT w2.id, w2.level, w2.exact_score, w2.album_score FROM w2');
+    });
+
     it("ranks all of a branch's words as whole words and as word starts, and scores level 3 zero", async () => {
       const [data] = await run('Juana Molina');
 
