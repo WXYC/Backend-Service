@@ -38,6 +38,9 @@ const RECORDS = {
   pingHyphen: { album: 'Zqping-Pong' },
   pingExact: { album: 'Zqping Pong' },
   labelled: { album: 'On Your Own Love Again', label: 'Zqdrag City' },
+  shortWords: { album: 'Zq-By Night' },
+  shortApart: { album: 'By Zq Night' },
+  shortJoined: { album: 'Zqby Night' },
 };
 
 const JUNGLE = ['whole', 'start', 'middle', 'end'];
@@ -54,6 +57,12 @@ const CASES = [
   ['one word', '"zqlove"', ['loveMore', 'loveAlbum', 'loveArtist']],
   ['a plain term, an accented name', '"zqbete noire"', ['accented']],
   ['an accented term, a plain name', '"la zqbête blanche"', ['plain']],
+  ['an accented term, part of a plain name', '"zqbête blanche"', ['plain']],
+  ['an accented field term, part of a plain name', 'album:"zqbête blanche"', ['plain']],
+  ['NOT an accented term, part of a plain name', 'zqbete NOT "zqbête blanche"', ['accented']],
+  ['NOT an accented field term, part of a plain name', 'zqbete NOT album:"zqbête blanche"', ['accented']],
+  ['words of one or two characters', '"zq by"', ['shortWords']],
+  ['words of one or two characters, punctuated as typed', '"zq, by"', ['shortWords']],
   ['part of a name with a slash', '"zqac/dc"', ['slash']],
   ['a space for a slash', '"zqac dc"', ['slash']],
   ['letters with dots, inside a name', '"z.q.m. volume"', ['dotted']],

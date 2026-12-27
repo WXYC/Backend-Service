@@ -396,9 +396,10 @@ export async function searchLibraryViewRows(
  * empty, the call degenerates to a sorted page over the filter intersection.
  *
  * `sort=relevance` ignores `order`. With the shared matcher on, matched records
- * are ordered by how closely a stored name equals the whole query (bare words
- * only), level, exact-word rank, word-start rank, plays, then `id`. When no
- * record matches, fallback rows are ordered as {@link runFallbacks} says. A query
+ * are ordered by how closely a stored name equals the whole query (bare words)
+ * or a quoted term (a query holding one), level, exact-word rank, word-start
+ * rank, plays, then `id`. When no record matches, fallback rows are ordered as
+ * {@link runFallbacks} says. A query
  * with no letter or digit matches its terms as substrings. A query with no
  * text, or only operators and ignored words, has no ranks and is ordered by
  * plays (highest first), then `id`, with no recency special case. With the
@@ -449,8 +450,9 @@ async function searchCatalog<T extends SortableRow>(
   // alias expansion to field-specific queries is a future product call.
   //
   // A quoted term is the same kind of narrowing and gets the same treatment
-  // (BS#2702). Quoting means whole-value, and branch (b) below selects
-  // precisely the rows where that whole-value predicate is NOT TRUE, so an
+  // (BS#2702). Quoting means those words as written (a whole value on the view
+  // query, a phrase on the shared matcher), and branch (b) below selects
+  // precisely the rows where the view query's predicate is NOT TRUE, so an
   // open gate answered a deliberately narrowed query with fuzzy neighbours —
   // one variant hit at the similarity floor pulling in a whole discography,
   // the BS#2018 shape. The quote characters could not even reach the probe to
@@ -485,8 +487,9 @@ async function searchCatalog<T extends SortableRow>(
       }),
       total,
     });
-    // Names filed with quote marks inside them (`Eddie "Lockjaw" Davis`) read as a whole-value term, so a mixed query
-    // that names nothing is searched once more as bare words, before any fallback. Alias records alone do not stop it.
+    // A name filed with quote marks inside it (`Eddie "Lockjaw" Davis`) reads as a phrase and words around it, which the
+    // first search finds. A mixed query that names nothing is searched once more as bare words, which need not be
+    // together, before any fallback. Alias records alone do not stop it.
     // Its answer stands if it names a record, or if it holds alias records and the first answer is empty.
     if (flat.found === 0 && mixesQuotedAndBare(conditions)) {
       // Quoted blanks leave no word to search, and an empty plan is not a query.

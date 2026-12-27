@@ -19,6 +19,9 @@ const PROBES = [
   ['second', 'Stereolab Zzqt', 'Dots and Loops'],
   ['wrapped', 'Probe Mando Zzqt', '"The Zzqt Mando Boys"'],
   ['opened', 'Probe Agadez Zzqt', '"Guitars from Zzqt Agadez Vol. 7'],
+  ['nickTitle', 'Zora Vale Zzqt Trio', 'Zzqnick'],
+  ['nickApart', 'Zora Zzqnick Vale', 'Sessions'],
+  ['nick', 'Zora "Zzqnick" Vale', 'Cookbook'],
 ];
 
 // [probe whose artist holds it, variant]
@@ -27,11 +30,17 @@ const VARIANT = ['first', 'Zorbo "Quux" Blatt'];
 // [rule, flag, query, expected probes in result order]
 const CASES = [
   ['finds a name filed with quote marks, exact name first', 'true', 'Eddie "Lockjaw" Davis', ['filed', 'quartet']],
+  [
+    'a name equal to all that is typed leads one equal to the quoted part',
+    'true',
+    'Zora "Zzqnick" Vale',
+    ['nick', 'nickApart', 'nickTitle'],
+  ],
   ['an entirely quoted query is one phrase', 'true', '"Lockjaw Davis"', ['quartet', 'filed']],
   ['a quoted word is found wherever it is filed', 'true', '"Lockjaw"', ['quartet', 'filed']],
   ['finds a title filed wholly in quote marks', 'true', '"The Zzqt Mando Boys"', ['wrapped']],
   ['finds a title filed with only an opening mark', 'true', '"Guitars from Zzqt Agadez Vol. 7', ['opened']],
-  ['a mixed query that matches keeps its whole-value term', 'true', 'cat "Moon Pix"', ['moon']],
+  ['a mixed query that matches keeps its quoted term', 'true', 'cat "Moon Pix"', ['moon']],
   ['flag off is unchanged', 'false', 'Eddie "Lockjaw" Davis', []],
   ['finds a variant filed with quote marks', 'true', VARIANT[1], ['first', 'second']],
   ['finds the later pages of such a variant', 'true', VARIANT[1], ['second'], { page: 1, limit: 1 }],

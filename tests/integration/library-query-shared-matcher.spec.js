@@ -74,8 +74,8 @@ const CASES = [
 const SYNTAX_CASES = [
   ['artist:', 'artist:stereolab', ['dots', 'transient']],
   ['album:', 'album:eureka', ['eureka']],
-  ['a quoted field term is whole-value', 'label:"drag city"', ['eureka', 'love']],
-  ['a quoted bare term is whole-value', '"Juana Molina"', ['doga', 'son']],
+  ['a quoted field term is a phrase', 'label:"drag city"', ['eureka', 'love']],
+  ['a quoted bare term is a phrase', '"Juana Molina"', ['doga', 'son']],
   ['a field-only query with no match', 'artist:autechre', []],
   ['a quoted field term matches whole words of a value', 'artist:"stereo"', ['total'], { onlyOn: ['total'] }],
   ['a quoted field term does not match part of a word', 'artist:"stere"', []],
