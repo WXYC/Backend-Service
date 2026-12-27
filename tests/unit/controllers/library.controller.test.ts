@@ -109,6 +109,7 @@ const mockUpdateOnStreaming = jest.fn<() => Promise<unknown>>();
 const mockUpdateArtworkUrl = jest.fn<() => Promise<unknown>>();
 const mockGetLabelById = jest.fn<(id: number) => Promise<{ id: number; label_name: string } | undefined>>();
 const mockSearchLibrary = jest.fn<() => Promise<{ results: unknown[]; total: number }>>();
+const mockSearchLibraryViewRows = jest.fn<() => Promise<unknown[]>>();
 
 // GET/PATCH /library/artists/:id + GET /library/artists/:id/releases (BS#2156).
 type ArtistCardMock = {
@@ -285,6 +286,7 @@ jest.mock('../../../apps/backend/services/library-search.service', () => ({
   parseEnumQueryList: () => undefined,
   parseRotationBinsQueryList: () => undefined,
   searchLibrary: mockSearchLibrary,
+  searchLibraryViewRows: mockSearchLibraryViewRows,
 }));
 
 const mockLookupMetadata = jest.fn<() => Promise<unknown>>();
@@ -488,6 +490,71 @@ describe('library.controller', () => {
   });
 
   describe('searchForAlbum', () => {
+    describe('which matcher answers', () => {
+      const original = process.env.CATALOG_SHARED_MATCHER_ENABLED;
+      const setFlag = (value: string | undefined) => {
+        if (value === undefined) {
+          delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+        } else {
+          process.env.CATALOG_SHARED_MATCHER_ENABLED = value;
+        }
+        resetSharedMatcherConfig();
+      };
+      const rows = [{ id: 1, artist_name: 'Juana Molina', album_title: 'DOGA', artwork_url: null }];
+      const search = async (query: object) => {
+        const res = mockResponse();
+        await searchForAlbum({ query } as unknown as Request, res, next);
+        return res;
+      };
+      const both = (text: string) => ({ artist_name: text, album_title: text });
+
+      beforeEach(() => {
+        jest.clearAllMocks();
+        mockFuzzySearchLibrary.mockResolvedValue(rows);
+        mockSearchLibraryViewRows.mockResolvedValue(rows);
+        mockEnrichWithArtwork.mockResolvedValue([]);
+        setFlag('true');
+      });
+      afterAll(() => setFlag(original));
+
+      it.each([
+        ['text alone', both('stereolab'), ['stereolab', undefined, undefined]],
+        ['text as typed, with `n`', { ...both(' artist:Cat '), n: '50' }, [' artist:Cat ', 50, undefined]],
+        ['punctuation only', both('&'), ['&', undefined, undefined]],
+        ['text with on_streaming', { ...both('stereolab'), on_streaming: 'false' }, ['stereolab', undefined, false]],
+      ])('sends identical %s to the shared matcher', async (_label, query, args) => {
+        const res = await search(query);
+
+        expect(mockSearchLibraryViewRows).toHaveBeenCalledWith(...args);
+        expect(mockFuzzySearchLibrary).not.toHaveBeenCalled();
+        expect(mockEnrichWithArtwork).toHaveBeenCalledWith(rows);
+        expect(res.json).toHaveBeenCalledWith(rows);
+      });
+
+      it.each([
+        ['differing text', { artist_name: 'Stereolab', album_title: 'Dots and Loops' }],
+        ['text differing only in case', { artist_name: 'Stereolab', album_title: 'stereolab' }],
+        ['artist_name alone', { artist_name: 'Stereolab' }],
+        ['album_title alone', { album_title: 'DOGA' }],
+        ['blank text', both('   ')],
+        ['empty text', both('')],
+        ['on_streaming alone', { on_streaming: 'false' }],
+      ])('keeps %s on the old path', async (_label, query) => {
+        await search(query);
+
+        expect(mockFuzzySearchLibrary).toHaveBeenCalled();
+        expect(mockSearchLibraryViewRows).not.toHaveBeenCalled();
+      });
+
+      it.each([undefined, 'false', '1'])('keeps identical text on the old path with the flag %j', async (flag) => {
+        setFlag(flag);
+        await search(both('stereolab'));
+
+        expect(mockFuzzySearchLibrary).toHaveBeenCalledWith('stereolab', 'stereolab', undefined, undefined);
+        expect(mockSearchLibraryViewRows).not.toHaveBeenCalled();
+      });
+    });
+
     it('returns local search results without waiting for enrichment to resolve', async () => {
       const searchResults = [{ id: 1, artist_name: 'Autechre', album_title: 'Confield', artwork_url: null }];
       mockFuzzySearchLibrary.mockResolvedValue(searchResults);

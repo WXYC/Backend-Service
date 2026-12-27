@@ -14,6 +14,8 @@ There is a second, independent reason to settle the quoted case specifically. A 
 
 ## Decision
 
+This section holds for the request line, and for `GET /library` while `CATALOG_SHARED_MATCHER_ENABLED` is off or the request is not one text in both fields; [the amendment below](#amendment-get-library-on-the-shared-matcher) covers the rest.
+
 The catalog free-text surface (`GET /library`, `searchLibraryByTsvector` in [`apps/backend/services/library.service.ts`](../../apps/backend/services/library.service.ts)) retires all three operators. Two of them **were** advertised to DJs, in a modal that is already three-fifths wrong, so this is a deliberate removal of working behaviour rather than the tidying-away of something nobody knew about. It is worth doing anyway: the operators were never specified as a contract, no test pins them, a hand-built builder has to decide their fate regardless, and leaving that decision implicit is what produced the #2709 inversion. What the removal buys is a contract that is true; what it costs is two tips that must come out of dj-site's modal, tracked as WXYC/dj-site#1662. That ticket is the other half of this decision: until it lands, the modal describes behaviour the surface no longer has. The three decisions:
 
 <!-- @rule id=catalog-tsquery-no-exclusion enforced-by=tests/integration/library.search-prefix-tsvector.spec.js added=2026-09-28 incidents=#2709 -->
@@ -39,6 +41,16 @@ WXYC/Backend-Service#2726 moved the flowsheet surface's own tsvector branch onto
 **WXYC/Backend-Service#2712 gave the flowsheet surface its own reader of `buildPrefixTsquery(value).tsquery`** — the prefixed half this ADR's catalog surface already used — but only in a second, fallback search tier (`'prefix'`), tried only when the default whole-word tier (`'word'`) finds nothing, and only for one condition per query: the "typing term" `buildWhereClause`'s `findTypingTermIndex` names (`search.service.ts`). This is not a fourth retired operator and does not change anything this ADR decided: `:*` is appended by the builder based on the condition's POSITION in the parsed query (last eligible bare term), never by a literal `*` the DJ typed — a literal `*` is still in `TSQUERY_METACHARACTERS` and is still neutralized to a token separator on both surfaces, so `elect*` still lexes to plain `'elect'` on flowsheet exactly as it does on the catalog (see the ADR's opening measurement). The three retirements above — leading `-`, bare `or`, quoted phrase — are unaffected: #2712 changes which of `tsquery`/`exactTsquery` a condition's PREDICATE reads, and only in the fallback tier, not how `buildPrefixTsquery` tokenizes or sanitizes its input, and not the `'word'` tier at all (byte-identical to this ADR's own era). See `docs/playlist-search/README.md`'s "Tiered matching and the cascade" section for the mechanism.
 
 **WXYC/Backend-Service#2712 adds a third tier, `'substring'`, tried after `'prefix'` finds nothing.** It touches none of this ADR's decisions either: it never calls `buildPrefixTsquery` at all for a condition it widens — it OR's that condition's existing `'word'`-tier predicate (built the same way, same sanitizer, same three retirements) against the four-column ILIKE-contains predicate the trigram fallback already used. The widened predicate is substring matching (plain ILIKE), not a new tsquery operator and not pg_trgm similarity — see `docs/playlist-search/README.md`'s "Tiered matching and the cascade" section for the fallback-cost reasoning.
+
+## Amendment: GET /library on the shared matcher
+
+Decided by WXYC/Backend-Service#3747, and it settles what the quoted bullet above left as a separate, unmade decision. With `CATALOG_SHARED_MATCHER_ENABLED` on, a `GET /library` request whose `artist_name` and `album_title` are the same non-blank text is searched by the matcher behind `GET /library/query`, and read by its parser. So that classic and modern search alike, the text means there what it means as `q`.
+
+<!-- @rule id=catalog-shared-matcher-operators enforced-by=tests/integration/library.search-prefix-tsvector.spec.js added=2026-12-26 -->
+
+- **With the flag on, `GET /library` has the shared parser's operators.** A quoted term is the whole value, case ignored; upper-case `OR` and `NOT` are operators, and `artist:`, `album:` and `label:` scope a term. A lower-case `or` is still a word and a leading `-` is still not exclusion.
+
+The costs are accepted: a name holding `OR`, `NOT` or one of those prefixes in that spelling is read as syntax, and a query over 16 terms with `NOT`, `OR`, a field or a quoted term is a 400 here too. A quoted term, and so a name typed wholly inside quote marks, is compared as a whole value only, never as part of a name; for a single quoted term that value is the text between the marks or the text as typed (next section). Text that leaves no term (`NOT &`) returns nothing, not the browse page `GET /library/query` gives. Differing fields, a single field and the request line keep the decision above.
 
 ## A mixed quoted query on the shared matcher
 

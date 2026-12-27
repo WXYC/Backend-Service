@@ -303,6 +303,14 @@ type AlbumQueryParams = {
  *
  * Auth: `requirePermissions({ catalog: ['read'] })` — DJ role or above.
  *
+ * With `CATALOG_SHARED_MATCHER_ENABLED` on, identical, non-blank `artist_name`
+ * and `album_title` go to `librarySearchService.searchLibraryViewRows`: the
+ * matcher and fallbacks `GET /library/query` runs, ranked by relevance, so the
+ * two experiences return the same records in the same order. The text is parsed
+ * as that endpoint's `q`, so field terms, quotes, `NOT` and `OR` work, and a
+ * query over 16 terms with one of them is a 400 (ADR 0015). Everything else,
+ * and every request with the flag off, goes as follows.
+ *
  * Delegates to `libraryService.fuzzySearchLibrary(artist_name, album_title,
  * n, on_streaming)`: both fields identical (dj-site's Search-Both mode)
  * routes through the full tsvector + trigram + CTA/LML cascade
@@ -347,7 +355,17 @@ export const searchForAlbum: RequestHandler = async (req: Request<object, object
   // Absent `n` stays `undefined` so `fuzzySearchLibrary`'s own default applies (BS#3587).
   const n = parseCountQueryParam(query.n, 'n');
 
-  const response = await libraryService.fuzzySearchLibrary(query.artist_name, query.album_title, n, onStreaming);
+  // One text in both fields is the catalog search box, which the shared matcher answers while its flag is on. The
+  // switch is here and not in `fuzzySearchLibrary`, which the request line also reaches with a listener's text.
+  const { artist_name, album_title } = query;
+  const isSharedSearch =
+    getCatalogSharedMatcherConfig().enabled &&
+    typeof artist_name === 'string' &&
+    artist_name === album_title &&
+    artist_name.trim() !== '';
+  const response = isSharedSearch
+    ? await librarySearchService.searchLibraryViewRows(artist_name, n, onStreaming)
+    : await libraryService.fuzzySearchLibrary(artist_name, album_title, n, onStreaming);
   // BS#1828: artwork enrichment is fire-and-forget, off the response path
   // entirely — search returns local catalog rows immediately. A slow/rate-
   // limited LML can no longer show up as catalog-search latency. The detached

@@ -3063,6 +3063,8 @@ paths:
   /library:
     get:
       summary: Search for album
+      description: >-
+        While CATALOG_SHARED_MATCHER_ENABLED is on, identical, non-blank artist_name and album_title are searched by the matcher behind GET /library/query, ranked as its relevance sort: the same records in the same order. The text is read as that endpoint's q (artist:/album:/label: prefixes, quoted exact match, NOT, OR), and text that leaves no term returns an empty array. Every other request is unaffected.
       parameters:
         - name: artist_name
           in: query
@@ -3095,7 +3097,8 @@ paths:
         '400':
           description: >-
             No search parameter was given, or `n` is not a single integer from 1 to 100
-            (`abc`, `0`, `2.5`, `101`, or a repeated key; BS#3587).
+            (`abc`, `0`, `2.5`, `101`, or a repeated key; BS#3587). Or, while CATALOG_SHARED_MATCHER_ENABLED is on and
+            artist_name equals album_title, the text holds more than 16 terms and uses NOT, OR, a field or a quoted term.
 
     post:
       summary: Add new album

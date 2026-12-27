@@ -23,6 +23,7 @@ import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/typ
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
 import { planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
+import { checkLibraryArtistNameHealth } from './library-artist-name-assertion.service.js';
 import WxycError from '../utils/error.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import { missingSql } from '../utils/library-missing.js';
@@ -214,6 +215,51 @@ const CATALOG_ROW_PROJECTION_COLUMNS = {
 /** Raw SQL projection emitted from {@link CATALOG_ROW_PROJECTION_COLUMNS}. */
 const CATALOG_ROW_PROJECTION = rawProjection(CATALOG_ROW_PROJECTION_COLUMNS);
 
+/**
+ * The columns `GET /library/`'s row has and `GET /library/query`'s does not, added to the projection for the former
+ * only. The `satisfies` keeps them to exactly {@link CatalogSearchOmittedViewColumns}.
+ */
+const VIEW_ONLY_PROJECTION_COLUMNS = {
+  alphabetical_name: library_artist_view.alphabetical_name,
+  // Not a view column, so read from `library`, as `GET /library/`'s own projection does.
+  legacy_release_id: sql`(SELECT ${library.legacy_release_id} FROM ${library} WHERE ${library.id} = ${library_artist_view.id})`,
+  discogs_artist_id: library_artist_view.discogs_artist_id,
+  musicbrainz_artist_id: library_artist_view.musicbrainz_artist_id,
+  wikidata_qid: library_artist_view.wikidata_qid,
+  spotify_artist_id: library_artist_view.spotify_artist_id,
+  apple_music_artist_id: library_artist_view.apple_music_artist_id,
+  bandcamp_id: library_artist_view.bandcamp_id,
+} as const satisfies Record<CatalogSearchOmittedViewColumns, Column | SQL>;
+
+/**
+ * Fills the view-only columns of the matcher's rows once the page is chosen. Selected with the match, they give a
+ * query that matches nothing a far worse plan than `GET /library/query` gets.
+ *
+ * A matcher row is one that lacks them, whatever its tags: the fallbacks tag a matcher row they also found with
+ * `matched_via`. A fallback row is selected whole, where a NULL column reads as `null` rather than `undefined`.
+ */
+async function addViewOnlyColumns(rows: TaggedLibraryViewEntry[]): Promise<void> {
+  const matched = rows.filter((row) => row.legacy_release_id === undefined);
+  if (matched.length === 0) return;
+  const ids = matched.map((row) => row.id);
+  const found = (await db.execute(
+    sql`SELECT ${library_artist_view.id}, ${rawProjection(VIEW_ONLY_PROJECTION_COLUMNS)}
+        FROM ${library_artist_view}
+        WHERE ${library_artist_view.id} IN (${sql.join(
+          ids.map((id) => sql`${id}`),
+          sql`, `
+        )})`
+  )) as unknown as Record<string, unknown>[];
+  const byId = new Map(found.map((columns) => [columns.id, columns]));
+  for (const row of matched) {
+    const columns = byId.get(row.id);
+    Object.assign(
+      row,
+      Object.fromEntries(Object.keys(VIEW_ONLY_PROJECTION_COLUMNS).map((key) => [key, columns?.[key] ?? null]))
+    );
+  }
+}
+
 // Sort keys for an outer ORDER BY after a UNION ALL: once the union closes, the
 // outer query sees the combined column set by SELECT alias, not by underlying
 // table, so these are bare names. A qualified `library_artist_view.col`
@@ -282,6 +328,47 @@ export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<
   return isPlainTextQuery(conditions);
 }
 
+/** What sorting and merging read from a row, whichever shape the endpoint returns. */
+type SortableRow = {
+  id: number;
+  artist_name: string | null;
+  album_title: string;
+  plays: number | null;
+  add_date: Date | string;
+  matched_via?: TrackMatchHint[];
+  matched_via_alias?: ArtistMatchHint[];
+};
+
+/** How one endpoint selects a catalog row and returns it. */
+type RowFormat<T extends SortableRow> = {
+  projection: SQL;
+  fromRaw: (row: RawRow) => T;
+  fromCascade: (row: TaggedLibraryViewEntry) => T;
+  /** Whether a query that leaves no term is answered with the browse page. */
+  browses: boolean;
+};
+
+/**
+ * `GET /library/`'s search while the shared matcher is on: the first page under `relevance`, as
+ * `library_artist_view` rows. It is the matcher and the fallbacks `GET /library/query` runs, so both return the same
+ * records in the same order. Text that leaves no term (`NOT &`) returns nothing rather than a browse page.
+ *
+ * @param q The text of both search fields, parsed as `GET /library/query`'s `q` is.
+ * @param limit Maximum albums returned.
+ * @throws {WxycError} 400 as {@link searchLibrary} does, for a query over the term limit.
+ */
+export async function searchLibraryViewRows(
+  q: string,
+  limit = 5,
+  on_streaming?: boolean
+): Promise<TaggedLibraryViewEntry[]> {
+  await checkLibraryArtistNameHealth();
+  const params: LibraryQueryParams = { q, page: 0, limit, sort: 'relevance', order: 'asc', on_streaming };
+  const { results } = await searchCatalog(params, VIEW_ROW_FORMAT);
+  await addViewOnlyColumns(results);
+  return results;
+}
+
 /**
  * Search the catalog with parsed query conditions, enum filters, sort,
  * and offset pagination. Reads `library_artist_view` so callers get the
@@ -303,6 +390,14 @@ export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<
 export async function searchLibrary(
   params: LibraryQueryParams
 ): Promise<{ results: AlbumSearchResultRow[]; total: number }> {
+  return searchCatalog(params, QUERY_ROW_FORMAT);
+}
+
+/** {@link searchLibrary} for any row shape. */
+async function searchCatalog<T extends SortableRow>(
+  params: LibraryQueryParams,
+  format: RowFormat<T>
+): Promise<{ results: T[]; total: number }> {
   const sharedMatcher = getCatalogSharedMatcherConfig().enabled;
   if (params.sort === 'relevance' && !sharedMatcher) {
     params = { ...params, sort: 'album', order: 'asc' };
@@ -318,6 +413,7 @@ export async function searchLibrary(
     conditions = words.map((value) => ({ operator: 'AND', field: 'all', value, exact: false, negated: false }));
     params = { ...params, q: words.join(' ') };
   }
+  if (!format.browses && branches.length === 0) return { results: [], total: 0 };
   await validateEnumFilters(params.genres, params.formats);
   // Alias is keyed on the raw `q` (matched as a single string in the
   // alias_hits CTE). Read once per request so a `getConfig()` invalidation
@@ -354,18 +450,18 @@ export async function searchLibrary(
   // BS#3741: the flat-first path, with the alias records. It is final for a name match and for a query the fallbacks
   // cannot serve. Alias records alone still take the fallbacks, and with no record at all the view query below runs.
   if (sharedMatcher && conditions.length > 0) {
-    if (branches.length === 0) return searchLibrary({ ...params, q: '' });
+    if (branches.length === 0) return searchCatalog({ ...params, q: '' }, format);
     const search = (page: number, limit: number, planned = branches) =>
       searchFlatFirst(
         planned,
         { ...params, page, limit },
-        { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin },
+        { projection: format.projection, joins: albumPlaysJoin },
         typedQuery,
         aliasActive ? aliasConfig : undefined
       );
     const flat = await search(params.page, params.limit);
     const answerFrom = ({ rows, total }: typeof flat) => ({
-      results: (rows as RawRow[]).map(toAlbumSearchResultRow),
+      results: (rows as RawRow[]).map(format.fromRaw),
       total,
     });
     // Names filed with quote marks inside them (`Eddie "Lockjaw" Davis`) read as a whole-value term, so a mixed query
@@ -385,7 +481,7 @@ export async function searchLibrary(
       // A first page as large as the whole answer holds it in order: exact variants' records, then the aliases.
       const whole = async () =>
         (flat.total > flat.rows.length ? (await search(0, flat.total)).rows : flat.rows) as FlatAliasRow[];
-      return (await withFallbacks(params, conditions, whole)) ?? answer;
+      return (await withFallbacks(params, conditions, format, whole)) ?? answer;
     }
   }
   const filterWhere = buildFilterClause(params);
@@ -455,8 +551,8 @@ export async function searchLibrary(
     // `library.service.ts` can't drift on what counts as an alias match.
     const cte = buildAliasHitsCte(params.q, aliasConfig.minSimilarity);
 
-    const branchAProjection = sql`${CATALOG_ROW_PROJECTION}${ALIAS_HITS_PROJECTION_NULLS}`;
-    const branchBProjection = sql`${CATALOG_ROW_PROJECTION}${ALIAS_HITS_PROJECTION}`;
+    const branchAProjection = sql`${format.projection}${ALIAS_HITS_PROJECTION_NULLS}`;
+    const branchBProjection = sql`${format.projection}${ALIAS_HITS_PROJECTION}`;
 
     const branchAFrom = branchAWhere
       ? sql`FROM ${library_artist_view} ${albumPlaysJoin} WHERE ${branchAWhere}`
@@ -511,7 +607,7 @@ export async function searchLibrary(
       : sql`FROM ${library_artist_view} ${albumPlaysJoin}`;
     const orderBy = sql`${sortOrder}, id ASC`;
     const innerSelect = sql`
-      SELECT ${CATALOG_ROW_PROJECTION}
+      SELECT ${format.projection}
       ${fromClause}
     `;
     dataQuery = sql`
@@ -532,7 +628,7 @@ export async function searchLibrary(
 
   const [dataRows, countRows] = await Promise.all([db.execute(dataQuery), db.execute(countQuery)]);
 
-  const results = (dataRows as unknown as RawRow[]).map(toAlbumSearchResultRow);
+  const results = (dataRows as unknown as RawRow[]).map(format.fromRaw);
   const countRow = (countRows as unknown as { total: number; total_non_alias?: number }[])[0];
   const total = countRow?.total ?? 0;
   // BS#1885: alias-branch hits must not count toward "primary search found
@@ -557,7 +653,7 @@ export async function searchLibrary(
   const trimmed = params.q.trim();
   if (!passesCascadeGate(trimmed, conditions)) return { results, total };
 
-  const cascadeResults = await runCascade(params, trimmed);
+  const cascadeResults = await runCascade(params, trimmed, format);
   if (cascadeResults.length === 0) return { results, total };
   // Today's pure-fallback path (zero primary rows at all — alias OFF or
   // alias ON with no alias hits either), unchanged.
@@ -611,27 +707,28 @@ type FlatAliasRow = RawRow & { page_family: number };
  * records, then the fallback rows, then the other alias records, each record once. The fallback list is bounded by the
  * page size but may belong on any page, so every page asks for it. `undefined` when the fallbacks add nothing.
  */
-async function withFallbacks(
+async function withFallbacks<T extends SortableRow>(
   params: LibraryQueryParams,
   conditions: SearchCondition<CatalogField>[],
+  format: RowFormat<T>,
   whole: () => Promise<FlatAliasRow[]>
-): Promise<{ results: AlbumSearchResultRow[]; total: number } | undefined> {
+): Promise<{ results: T[]; total: number } | undefined> {
   const trimmed = params.q.trim();
   // Cascade rows are never known-missing (BS#1552).
   if (params.missing === true || !passesCascadeGate(trimmed, conditions)) return undefined;
-  const cascade = await runCascade(params, trimmed);
+  const cascade = await runCascade(params, trimmed, format);
   if (cascade.length === 0) return undefined;
 
   const rows = await whole();
   const fallbackById = new Map(cascade.map((row) => [row.id, row]));
   const exact = rows
     .filter((row) => row.page_family === 0)
-    .map(toAlbumSearchResultRow)
+    .map(format.fromRaw)
     .map((row) => {
       const matched_via = fallbackById.get(row.id)?.matched_via;
       return matched_via ? { ...row, matched_via } : row;
     });
-  const others = rows.filter((row) => row.page_family !== 0).map(toAlbumSearchResultRow);
+  const others = rows.filter((row) => row.page_family !== 0).map(format.fromRaw);
   const exactIds = new Set(exact.map((row) => row.id));
   const aliasById = new Map(others.map((row) => [row.id, row]));
   const fallbacks = cascade
@@ -645,7 +742,11 @@ async function withFallbacks(
   return { results: merged.slice(offset, offset + params.limit), total: merged.length };
 }
 
-async function runCascade(params: LibraryQueryParams, q: string): Promise<AlbumSearchResultRow[]> {
+async function runCascade<T extends SortableRow>(
+  params: LibraryQueryParams,
+  q: string,
+  format: RowFormat<T>
+): Promise<T[]> {
   const cascade: TaggedLibraryViewEntry[] = await runCatalogTrackSearchCascade(q, params.limit, params.on_streaming);
   if (cascade.length === 0) return [];
 
@@ -672,7 +773,7 @@ async function runCascade(params: LibraryQueryParams, q: string): Promise<AlbumS
   });
   if (filtered.length === 0) return [];
 
-  const projected = filtered.map(taggedRowToAlbumSearchResultRow);
+  const projected = filtered.map(format.fromCascade);
   // Before the sort: `relevance` orders these rows by plays.
   if (params.sort === 'relevance') {
     await readAlbumPlays(projected);
@@ -684,7 +785,7 @@ async function runCascade(params: LibraryQueryParams, q: string): Promise<AlbumS
  * Set each row's `plays` from the `album_plays` MV, 0 for an album with no row there. Cascade rows arrive carrying
  * `library.plays`, which nothing maintains (BS#2401).
  */
-async function readAlbumPlays(rows: AlbumSearchResultRow[]): Promise<void> {
+async function readAlbumPlays(rows: SortableRow[]): Promise<void> {
   const counts = await db
     .select({ album_id: album_plays.album_id, plays: album_plays.plays })
     .from(album_plays)
@@ -723,14 +824,14 @@ async function readAlbumPlays(rows: AlbumSearchResultRow[]): Promise<void> {
  * `relevance` rows here carry no text rank: plays, highest first (`null` counts
  * as 0), then `id`, whatever `order` says.
  */
-function sortAlbumRows(
-  rows: AlbumSearchResultRow[],
+function sortAlbumRows<T extends SortableRow>(
+  rows: T[],
   params: Pick<LibraryQueryParams, 'sort' | 'order'>,
-  isAliasOnly: (row: AlbumSearchResultRow) => boolean = () => false
-): AlbumSearchResultRow[] {
+  isAliasOnly: (row: T) => boolean = () => false
+): T[] {
   const { sort, order } = params;
   const direction = order === 'asc' ? 1 : -1;
-  const compare = (a: AlbumSearchResultRow, b: AlbumSearchResultRow): number => {
+  const compare = (a: T, b: T): number => {
     if (sort === 'relevance') {
       return (b.plays ?? 0) - (a.plays ?? 0);
     }
@@ -767,11 +868,12 @@ const SECONDARY_SORT_KEYS: Record<ColumnSort, SortableKey> = {
   date: 'artist_name',
 };
 
-function compareSortable(a: string | number | null, b: string | number | null): number {
+function compareSortable(a: Date | string | number | null, b: Date | string | number | null): number {
   if (a === b) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
   if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (a instanceof Date && b instanceof Date) return a.getTime() - b.getTime();
   return String(a).localeCompare(String(b));
 }
 
@@ -915,18 +1017,88 @@ function toAlbumSearchResultRow(row: RawRow): AlbumSearchResultRow {
     discogsUnavailableNote: row.discogs_unavailable_note,
     lastDiscogsRecheckAt: row.last_discogs_recheck_at,
   };
-  if (
-    row.alias_max_sim !== null &&
-    row.alias_max_sim !== undefined &&
-    row.alias_matched_variant &&
-    row.alias_matched_source
-  ) {
-    projected.matched_via_alias = [
-      { matched_variant: row.alias_matched_variant, source: row.alias_matched_source as ArtistSearchAliasSource },
-    ];
-  }
+  const alias = aliasHint(row);
+  if (alias) projected.matched_via_alias = alias;
   return projected;
 }
+
+/** The `matched_via_alias` a row from an alias branch carries. */
+function aliasHint(row: RawRow): ArtistMatchHint[] | undefined {
+  if (
+    row.alias_max_sim === null ||
+    row.alias_max_sim === undefined ||
+    !row.alias_matched_variant ||
+    !row.alias_matched_source
+  ) {
+    return undefined;
+  }
+  return [{ matched_variant: row.alias_matched_variant, source: row.alias_matched_source as ArtistSearchAliasSource }];
+}
+
+/**
+ * The `library_artist_view` row `GET /library/` serializes. Every field is named, so that the paging and alias columns
+ * of a matcher row, and `urls`, cannot reach the wire, and a NULL stays NULL.
+ */
+function toViewRow(row: RawRow): TaggedLibraryViewEntry {
+  const view = row as RawRow & Pick<LibraryArtistViewEntry, CatalogSearchOmittedViewColumns>;
+  const projected: TaggedLibraryViewEntry = {
+    id: view.id,
+    code_letters: view.code_letters,
+    code_artist_number: view.code_artist_number,
+    code_comp_letter: view.code_comp_letter,
+    code_number: view.code_number,
+    code_volume_letters: view.code_volume_letters,
+    artist_name: view.artist_name as string,
+    alphabetical_name: view.alphabetical_name,
+    album_title: view.album_title,
+    format_name: view.format_name,
+    genre_name: view.genre_name,
+    genre_id: view.genre_id,
+    rotation_bin: view.rotation_bin as LibraryArtistViewEntry['rotation_bin'],
+    // A raw row carries its timestamps as Postgres text, which is not the ISO form `GET /library/` sends.
+    add_date: new Date(view.add_date),
+    label: view.label,
+    label_id: view.label_id,
+    on_streaming: view.on_streaming,
+    album_artist: view.album_artist,
+    plays: view.plays as number,
+    artwork_url: view.artwork_url,
+    discogs_artist_id: view.discogs_artist_id,
+    musicbrainz_artist_id: view.musicbrainz_artist_id,
+    wikidata_qid: view.wikidata_qid,
+    spotify_artist_id: view.spotify_artist_id,
+    apple_music_artist_id: view.apple_music_artist_id,
+    bandcamp_id: view.bandcamp_id,
+    artist_id: view.artist_id,
+    legacy_release_id: view.legacy_release_id,
+    discogs_unavailable: view.discogs_unavailable,
+    discogs_unavailable_note: view.discogs_unavailable_note,
+    last_discogs_recheck_at: view.last_discogs_recheck_at === null ? null : new Date(view.last_discogs_recheck_at),
+    card_id: view.card_id,
+    card_bin: view.card_bin as LibraryArtistViewEntry['card_bin'],
+    card_number: view.card_number,
+    card_name: view.card_name,
+  };
+  const alias = aliasHint(row);
+  if (alias) projected.matched_via_alias = alias;
+  return projected;
+}
+
+const QUERY_ROW_FORMAT: RowFormat<AlbumSearchResultRow> = {
+  projection: CATALOG_ROW_PROJECTION,
+  fromRaw: toAlbumSearchResultRow,
+  fromCascade: taggedRowToAlbumSearchResultRow,
+  browses: true,
+};
+
+const VIEW_ROW_FORMAT: RowFormat<TaggedLibraryViewEntry> = {
+  // The match selects what `GET /library/query` does; `addViewOnlyColumns` adds the rest to the page.
+  projection: CATALOG_ROW_PROJECTION,
+  fromRaw: toViewRow,
+  // A fallback row is already a view row. Copied, because its `plays` is rewritten.
+  fromCascade: (row) => ({ ...row }),
+  browses: false,
+};
 
 function buildWhereClause(conditions: SearchCondition<CatalogField>[]): SQL | null {
   if (conditions.length === 0) return null;
