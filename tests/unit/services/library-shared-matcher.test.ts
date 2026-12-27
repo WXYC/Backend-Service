@@ -315,7 +315,7 @@ describe('shared catalog matcher', () => {
       ['artist:"Cat Power"', `(${term('artist_name', 'Cat Power')})`],
       ['"Juana Molina"', anyColumn('Juana Molina')],
       ['artist:!!!', `(${term('artist_name', '%!!!%')})`],
-      ['label:50%', `(${term('label', '%50\\%%')})`],
+      ['label:50%', `(${term('label', '%50\\%%')} OR library.label ~* (^|[^[:alnum:]])50([^[:alnum:]]|$))`],
       ['NOT artist:Stereolab', `(${term('artist_name', '%Stereolab%')}) IS NOT TRUE`],
       ['NOT label:Sonamos', `(${term('label', '%Sonamos%')}) IS NOT TRUE`],
       ['NOT "Juana Molina"', `${anyColumn('Juana Molina')} IS NOT TRUE`],
@@ -325,6 +325,48 @@ describe('shared catalog matcher', () => {
       expect(data).toContain(`matched AS MATERIALIZED (SELECT library.id, 1 AS level FROM WHERE ${predicate})`);
       expect(wordCtes(data)).toBe(0);
       expect(data.indexOf('library_artist_view')).toBeGreaterThan(data.indexOf('LIMIT'));
+    });
+
+    describe('a bare field word with punctuation', () => {
+      const wholeWords = (column: string, ...words: string[]) =>
+        `library.${column} ~* (^|[^[:alnum:]])${words.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
+
+      it.each([
+        ['artist:You!', 'artist_name', 'You!', ['You']],
+        ['album:You!', 'album_title', 'You!', ['You']],
+        ['label:You!', 'label', 'You!', ['You']],
+        ['artist:Ping-Pong', 'artist_name', 'Ping-Pong', ['Ping', 'Pong']],
+        ["album:Don't", 'album_title', "Don't", ['Don', 't']],
+        ['album:Don’t', 'album_title', 'Don’t', ['Don', 't']],
+        ['label:(Nilüfer),', 'label', '(Nilüfer),', ['Nilüfer']],
+      ])('%j also matches its letters and digits as whole words', async (q, column, value, words) => {
+        const data = await flat(q);
+
+        expect(data).toContain(`WHERE (${term(column, `%${value}%`)} OR ${wholeWords(column, ...words)}))`);
+      });
+
+      it.each(['artist:Nilüfer', 'artist:!!!', 'artist:"You!"', '"You!"', 'NOT artist:You!', 'NOT label:Ping-Pong'])(
+        '%j keeps the substring or whole-value test alone',
+        async (q) => {
+          expect(await flat(q)).not.toContain('~*');
+        }
+      );
+
+      it('keeps artist:You! and artist:You as two terms', async () => {
+        const data = await flat('artist:You! artist:You');
+
+        expect(data).toContain(
+          `WHERE (${term('artist_name', '%You!%')} OR ${wholeWords('artist_name', 'You')}) ` +
+            `AND (${term('artist_name', '%You%')}))`
+        );
+      });
+
+      it('adds nothing with the flag off', async () => {
+        delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+        resetSharedMatcherConfig();
+
+        expect((await statementsFor('artist:You!')).join(' ')).not.toContain('~*');
+      });
     });
 
     it.each([
