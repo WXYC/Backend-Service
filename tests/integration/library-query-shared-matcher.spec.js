@@ -77,7 +77,8 @@ const SYNTAX_CASES = [
   ['a quoted field term is whole-value', 'label:"drag city"', ['eureka', 'love']],
   ['a quoted bare term is whole-value', '"Juana Molina"', ['doga', 'son']],
   ['a field-only query with no match', 'artist:autechre', []],
-  ['a quoted field term does not match part of a value', 'artist:"stereo"', []],
+  ['a quoted field term matches whole words of a value', 'artist:"stereo"', ['total'], { onlyOn: ['total'] }],
+  ['a quoted field term does not match part of a word', 'artist:"stere"', []],
   ['a field term mixed with a word', 'juana label:domino', ['son']],
   ['NOT a quoted field term', 'Stereolab NOT artist:"Cat Power"', ['dots', 'transient']],
   ['OR field terms', 'Stereolab OR artist:Cat artist:Power', ['dots', 'moon', 'transient'], { onlyOff: ['drift'] }],
@@ -721,7 +722,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['still part of a longer word', (f) => `${f}ng-Po`, ['hyphen']],
       ['an apostrophe left out is another word', (f) => `${f}Dont`, []],
       ['every term must hold', (f) => `${f}You! ${f}Yanya`, []],
-      ['a quoted term is the whole value', (f) => `${f}"Godspeed You! Black Emperor"`, ['inner']],
+      ['a quoted term is its words together', (f) => `${f}"Godspeed You! Black Emperor"`, ['inner', 'filed']],
       ['a negated term excludes the typed substring only', (f) => `NOT ${f}You!`, without(ALL, 'inner')],
     ];
     // An album title is never empty.

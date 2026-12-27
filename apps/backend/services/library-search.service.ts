@@ -28,7 +28,7 @@ import { buildCard, type RotationCardWire } from '../utils/rotation-card.js';
 import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/types.js';
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
-import { fallbackFilter, planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
+import { fallbackFilter, planBranches, searchFlatFirst, type CatalogTerm } from './library-shared-matcher.service.js';
 import { checkLibraryArtistNameHealth } from './library-artist-name-assertion.service.js';
 import { getServicesPostHogClient } from '../utils/posthog.js';
 import WxycError from '../utils/error.js';
@@ -328,16 +328,13 @@ function withoutQuotes(conditions: SearchCondition<CatalogField>[]): SearchCondi
 }
 
 /**
- * For a query of one positive quoted term without a field, the text as typed, marks included, as a second exact value:
- * some names are filed wholly in quote marks, or with only an opening one.
+ * For a query of one positive quoted term without a field, the text as typed, marks included, as a second value,
+ * compared whole only: some names are filed wholly in quote marks, or with only an opening one.
  */
-function withTypedText(
-  conditions: SearchCondition<CatalogField>[],
-  typedQuery: string
-): SearchCondition<CatalogField>[] {
+function withTypedText(conditions: SearchCondition<CatalogField>[], typedQuery: string): CatalogTerm[] {
   const [only, ...others] = conditions;
   if (!only || others.length > 0 || only.field !== 'all' || !only.exact || only.negated) return conditions;
-  return [only, { ...only, operator: 'OR', value: typedQuery.trim() }];
+  return [only, { ...only, operator: 'OR', value: typedQuery.trim(), whole: true }];
 }
 
 export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<CatalogField>[]): boolean {

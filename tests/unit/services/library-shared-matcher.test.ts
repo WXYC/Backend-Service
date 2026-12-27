@@ -437,20 +437,30 @@ describe('shared catalog matcher', () => {
     const foldOf = (text: string) =>
       `translate(replace(replace(replace(normalize("wxyc_schema"."fold_artist_name"(${text}::text), NFC), 'ß', 'ss'), 'æ', 'ae'), 'œ', 'oe'), 'øłđ', 'old')`;
     const spellings = (text: string) => (/^[ -~\t\n\r]*$/.test(text) ? [text] : [text, foldOf(text)]);
-    const anyColumn = (pattern: string) =>
-      `(${['artist_name', 'album_title', 'label'].map((c) => term(c, pattern)).join(' OR ')})`;
     const flat = async (q: string) => (await statementsFor(q))[0].replace(/\s+/g, ' ');
+    // A quoted term's test of one column: the trigram narrowing, then the words of the name against those of the value.
+    const asWords = (text: string) =>
+      `' ' || NULLIF(btrim(regexp_replace(lower(normalize(${text}, NFC)), '[^[:alnum:]]+', ' ', 'g')), '') || ' '`;
+    const quoted = (columns: string[], value: string) =>
+      [
+        ...columns.map((column) => term(column, value)),
+        ...columns.map(
+          (column) =>
+            `(${term(column, `%${value.split(' ').join('%')}%`)} AND strpos(${asWords(`library.${column}`)}, ${asWords(`${value}::text`)}) > 0)`
+        ),
+      ].join(' OR ');
+    const everyName = ['artist_name', 'album_title', 'label', 'alternate_artist_name'];
 
     it.each([
       ['artist:Stereolab', `(${term('artist_name', '%Stereolab%')})`],
       ['album:Aluminum', `(${term('album_title', '%Aluminum%')})`],
       ['label:Sonamos', `(${term('label', '%Sonamos%')})`],
-      ['artist:"Cat Power"', `(${term('artist_name', 'Cat Power')})`],
+      ['artist:"Cat Power"', `(${quoted(['artist_name'], 'Cat Power')})`],
       ['artist:!!!', `(${term('artist_name', '%!!!%')})`],
       ['label:50%', `(${term('label', '%50\\%%')} OR library.label ~* (^|[^[:alnum:]])50([^[:alnum:]]|$))`],
       ['NOT artist:Stereolab', `(${term('artist_name', '%Stereolab%')}) IS NOT TRUE`],
       ['NOT label:Sonamos', `(${term('label', '%Sonamos%')}) IS NOT TRUE`],
-      ['NOT "Juana Molina"', `${anyColumn('Juana Molina')} IS NOT TRUE`],
+      ['NOT "Juana Molina"', `(${quoted(everyName, 'Juana Molina')}) IS NOT TRUE`],
     ])('%j alone matches on library by %s, at one level', async (q, predicate) => {
       const data = await flat(q);
 
@@ -540,7 +550,7 @@ describe('shared catalog matcher', () => {
         'Stereolab NOT artist:"Cat Power"',
         1,
         'SELECT w0.id, w0.level FROM w0 INNER JOIN ON library.id = w0.id ' +
-          `WHERE (${term('artist_name', 'Cat Power')}) IS NOT TRUE)`,
+          `WHERE (${quoted(['artist_name'], 'Cat Power')}) IS NOT TRUE)`,
       ],
       [
         'Stereolab NOT Transient',
@@ -820,7 +830,7 @@ describe('shared catalog matcher', () => {
       expect(data).toContain("to_tsquery('simple', 'Juana' & 'Molina')");
     });
 
-    it.each(['artist:stereolab', '"Juana Molina"', 'NOT artist:stereolab'])(
+    it.each(['artist:stereolab', 'NOT "Juana Molina"', 'NOT artist:stereolab'])(
       '%j has no bare word, so every record scores 0',
       async (q) => {
         const [data] = await run(q);
@@ -897,13 +907,28 @@ describe('shared catalog matcher', () => {
         expect(data).toContain("to_tsquery('simple', 'word17')");
       });
 
-      it.each(['artist:stereolab', '"Juana Molina"', 'Juana label:Sonamos', 'Juana NOT Son', 'Juana OR Stereolab'])(
-        '%j is more than bare words, so no name is compared',
+      it.each([
+        '"Juana Molina"',
+        'artist:"Juana Molina"',
+        'Juana "DOGA"',
+        'Juana OR "Stereolab"',
+        'Stereolab OR artist:"Cat Power"',
+      ])('%j compares names with its quoted terms, ahead of the level', async (q) => {
+        const [data] = await run(q);
+
+        expect(data).toContain('matched.name_group');
+        expect(data).toContain('AS page_name_group');
+        // Bare words beside the quoted term, such as a name filed with quote marks: the typed text is compared too.
+        expect(data.includes('LEAST(matched.name_group, CASE')).toBe(q === 'Juana "DOGA"');
+        expect(data).toContain('ORDER BY page_name_group ASC, page_level ASC');
+      });
+
+      it.each(['artist:stereolab', 'NOT "Juana Molina"', 'Juana label:Sonamos', 'Juana NOT Son', 'Juana OR Stereolab'])(
+        '%j is more than bare words and quotes no name, so no name is compared',
         async (q) => {
           const [data] = await run(q);
 
           expect(data).not.toContain('page_name_group');
-          expect(data).not.toContain('regexp_replace');
         }
       );
 

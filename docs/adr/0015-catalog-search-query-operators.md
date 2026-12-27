@@ -48,20 +48,32 @@ Decided by WXYC/Backend-Service#3747, and it settles what the quoted bullet abov
 
 <!-- @rule id=catalog-shared-matcher-operators enforced-by=tests/integration/library.search-prefix-tsvector.spec.js added=2026-12-26 -->
 
-- **With the flag on, `GET /library` has the shared parser's operators.** A quoted term is the whole value, case ignored; upper-case `OR` and `NOT` are operators, and `artist:`, `album:` and `label:` scope a term. A lower-case `or` is still a word and a leading `-` is still not exclusion.
+- **With the flag on, `GET /library` has the shared parser's operators.** A quoted term is its words together and in order in one name ([below](#quoted-terms-on-the-shared-matcher)); upper-case `OR` and `NOT` are operators, and `artist:`, `album:` and `label:` scope a term. A lower-case `or` is still a word and a leading `-` is still not exclusion.
 
-The costs are accepted: a name holding `OR`, `NOT` or one of those prefixes in that spelling is read as syntax, and a query over 16 terms with `NOT`, `OR`, a field or a quoted term is a 400 here too. A quoted term, and so a name typed wholly inside quote marks, is compared as a whole value only, never as part of a name; for a single quoted term that value is the text between the marks or the text as typed (next section). Text that leaves no term (`NOT &`) returns nothing, not the browse page `GET /library/query` gives. Differing fields, a single field and the request line keep the decision above.
+The costs are accepted: a name holding `OR`, `NOT` or one of those prefixes in that spelling is read as syntax, and a query over 16 terms with `NOT`, `OR`, a field or a quoted term is a 400 here too. A quoted term, and so a name typed wholly inside quote marks, is compared as one phrase (next two sections). Text that leaves no term (`NOT &`) returns nothing, not the browse page `GET /library/query` gives. Differing fields, a single field and the request line keep the decision above.
 
 ## A mixed quoted query on the shared matcher
 
-With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a whole-value match, and some artist names and album titles are filed with quote marks inside them (`Eddie "Lockjaw" Davis`). Read by the shared parser, such a name matches nothing. The maintainer decided on 2026-12-26 that the matcher searches again with the quote marks removed, rather than accepting the loss. A name typed exactly as it is filed, quote marks included, is found, with one known exception: a mixed quoted query whose first search names something is not searched again, so the whole typed name is not looked for. `Alphonse "Boisec" Ardoin` returns the one record titled `Boisec`, and not the other records filed under that artist name.
+With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a phrase, and some artist names and album titles are filed with quote marks inside them (`Eddie "Lockjaw" Davis`). Read by the shared parser, such a name is split into a phrase and the words around it, which need not all match. The maintainer decided on 2026-12-26 that the matcher searches again with the quote marks removed, rather than accepting the loss. A first search that names something stands: it already holds every name with the quoted words together and the others anywhere, the name as filed among them. The second search is for a query whose first names nothing.
 
 <!-- @rule id=catalog-shared-matcher-unquoted-retry enforced-by=tests/integration/library-shared-matcher-quotes.spec.js added=2026-12-26 -->
 
 - **A mixed quoted query with no name match is searched once more as bare words.** It applies only to a query whose terms are all positive, joined by `AND` and without a field, with at least one term quoted and at least one bare. It runs at most once, before any fallback. Alias records alone do not stop it. Its answer stands when it names a record, or when the first answer is empty and it holds alias records, such as an artist's variant filed with quote marks; otherwise the first answer stands. Quoted blanks leave no word, and are not searched again. A query with `NOT`, `OR` or a field term is never searched again: the words of a quoted phrase could take it past the 16-term limit, and the second search would refuse a query the first accepted. A query that is entirely quoted is not searched again.
-- **One quoted term also matches the text as typed.** Some titles are filed wholly in quote marks, or with only an opening one. For a query of one positive quoted term without a field, the matcher also takes the typed text, quote marks included, as a whole value, so such a title is found when typed as filed. `"Lockjaw"` still finds only a name that is `Lockjaw` or `"Lockjaw"`.
+- **One quoted term also matches the text as typed.** Some titles are filed wholly in quote marks, or with only an opening one. For a query of one positive quoted term without a field, the matcher also takes the typed text, quote marks included, as a whole value, so such a title is found when typed as filed. The typed text is compared as a whole value only, and never ranks a record.
 
 The quoted values are split into words and are not parsed again, so a quoted `OR` or `artist:` stays text. Exact names are still compared with the query as typed, which puts a name filed with the quote marks first. The fallbacks still see the quoted term, so they do not run.
+
+## Quoted terms on the shared matcher
+
+Decided by the maintainer on 2026-12-27 (WXYC/Backend-Service#3939). Until then a quoted term had to be a whole name, so `"Jesus Price"` found nothing for the record _Jesus Price Superstar_, which the classic catalog's old search, ignoring the marks, does find.
+
+<!-- @rule id=catalog-shared-matcher-quoted-phrase enforced-by=tests/integration/library-shared-matcher-phrases.spec.js added=2026-12-27 -->
+
+- **A quoted term is its words, together and in order, anywhere in one name.** The names are the artist name, album title, label and alternate artist name, or the one a field names; each is tested alone, so no phrase runs from one into the next. Words are runs of letters and digits, split the same way in the typed and the filed text, so `"ac dc"` finds "AC/DC" and `"d'angelo"` finds "D’Angelo", but `"acdc"` finds neither "AC/DC" nor a part of a word. It also compares as a whole value, which is all a term with no letter or digit (`"!!!"`) does. The rule holds inside `OR` and after `NOT`, which therefore excludes every name holding the phrase. Under `relevance`, a name equal to the quoted text comes first, then one equal apart from accents, punctuation and spaces, then the rest; for a term without a field those two compare artist name, album title and alternate artist name, not label.
+
+The accepted catch: `"Love"` also finds "Love Supreme", so quotes no longer limit a search to one exact name. Quoted terms still match no other name's similarity, no closest spelling and no LML lookup (WXYC/Backend-Service#2702).
+
+The name test does not read `library.search_doc`, whose parser keeps "AC/DC" and "R.E.M." as one word each. The trigram indexes find the names holding the term's runs of letters and digits in order, and only those are split into words.
 
 ## Accents on the shared matcher
 
