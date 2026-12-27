@@ -11,6 +11,7 @@ export * from './rotation-bin.js';
 export * from './rotation-snapshot.js';
 export * from './normalize-artist-name.js';
 export * from './fold-artist-name.js';
+export * from './fold-text.js';
 export * from './normalize-album-title.js';
 export * from './freetext-norm.js';
 export * from './ny-time.js';

@@ -4,11 +4,12 @@
  * with the number of matches.
  *
  * The words are compared in SQL, by the text search that the track levels use on `library_track_index`: each track's
- * title and credits are vectorized with the configuration `jobs/library-track-index` builds `search_doc` with. Case,
- * accents and punctuation therefore count here exactly as they do on one track's text.
+ * title and credits are folded and vectorized as `jobs/library-track-index` builds `search_doc`. Case, accents and
+ * punctuation therefore count here exactly as they do on one track's text: accents and case do not. The hint is the
+ * track as stored.
  */
 import { sql, type SQL } from 'drizzle-orm';
-import { db, library, library_track_data } from '@wxyc/database';
+import { db, foldedTerm, foldedText, library, library_track_data } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 
 /** Enough for the DJ site to show its three chips and count the rest as "+N more", with the payload bounded. */
@@ -36,11 +37,11 @@ export type HintTerm = { word: string; query: string; inNames: SQL };
 
 /**
  * The longest lexeme the database reads from a word. A track holding the word holds every one of its lexemes, each as
- * the start of a word of its text, so a track whose lowercased text lacks this one cannot match. Asking the database
+ * the start of a word of its text, so a track whose folded text lacks this one cannot match. Asking the database
  * keeps that true of any word, however the text search splits it.
  */
 const needle = (word: string): SQL =>
-  sql`(SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ${word}))) AS parsed(lexeme)
+  sql`(SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ${foldedTerm(word)}))) AS parsed(lexeme)
     ORDER BY length(lexeme) DESC LIMIT 1)`;
 
 /**
@@ -50,6 +51,7 @@ const needle = (word: string): SQL =>
  * order, the release's. Tracks with one title and credit give one hint.
  *
  * A track's text is vectorized only if it holds some word's {@link needle}: vectorizing is most of the read's cost.
+ * Only text beyond ASCII is folded, which costs more than lowercasing.
  *
  * @param ids Records that matched on a track level. Nothing is read for none.
  * @param terms The words to look for.
@@ -59,12 +61,13 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
   const hints = new Map<number, TrackMatchHint[]>();
   if (ids.length === 0 || terms.length === 0) return hints;
 
-  const gapped = terms.some(({ word }) => !ONLY_LETTERS.test(word));
+  // Composed first: a decomposed accent is a combining mark, not a letter.
+  const gapped = terms.some(({ word }) => !ONLY_LETTERS.test(word.normalize('NFC')));
   const between = gapped ? ` ${GAP_WORD} ` : ' ';
   // A `<` is blanked: the text search would read a tag, which may hold spaces, and drop it.
-  const parsed = sql`to_tsvector('simple', replace(text, '<', ' '))`;
+  const parsed = sql`to_tsvector('simple', replace(folded, '<', ' '))`;
   const vector = gapped ? sql`ts_delete(${parsed}, ${GAP_WORD}::text)` : parsed;
-  const holds = ({ query }: HintTerm) => sql`doc @@ to_tsquery('simple', ${query})`;
+  const holds = ({ query }: HintTerm) => sql`doc @@ to_tsquery('simple', ${foldedTerm(query)})`;
   const held = sql.join(
     terms.map((term) => sql`(${holds(term)})::int`),
     sql` + `
@@ -79,7 +82,7 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
     sql` + `
   );
   const mayHold = sql.join(
-    terms.map((term) => sql`strpos(lower(text), ${needle(term.word)}) > 0`),
+    terms.map((term) => sql`strpos(folded, ${needle(term.word)}) > 0`),
     sql` OR `
   );
   const best = sql`lacking DESC, hits DESC, (position IS NULL) ASC, position_key ASC, ord ASC`;
@@ -106,6 +109,10 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
             FROM jsonb_array_elements_text(track->'artist_credits') WITH ORDINALITY AS credit(name, n)
           ) AS credits
           CROSS JOIN LATERAL (SELECT concat_ws(${between}, track->>'title', credits.credited) AS text) AS joined
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN octet_length(text) = length(text) THEN lower(text) ELSE ${foldedText(sql`text`)} END AS folded
+            OFFSET 0
+          ) AS folding
           CROSS JOIN LATERAL (
             SELECT ${vector} AS doc WHERE ${mayHold} OFFSET 0
           ) AS vectorized

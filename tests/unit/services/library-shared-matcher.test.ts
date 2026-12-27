@@ -1303,7 +1303,7 @@ describe('shared catalog matcher', () => {
         const { statements } = await search('Orb', [pageRow(2, 4)]);
 
         expect(statements[1]).toContain("unnest(tsvector_to_array(to_tsvector('simple', Orb)))");
-        expect(statements[1]).toContain('strpos(lower(');
+        expect(statements[1]).toContain('strpos(folded, (SELECT lexeme');
       });
 
       it.each([

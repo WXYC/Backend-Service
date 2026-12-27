@@ -1285,6 +1285,7 @@ export { ADVISORY_LOCK_KEYS, RETIRED_ADVISORY_LOCK_KEYS } from '../../shared/dat
 // leading-anchored compilation rule on top of this exact fold so the SQL
 // candidate net and the TS arbiter can't drift.
 export { foldArtistName } from '../../shared/database/src/fold-artist-name.js';
+export { foldedText, foldedTerm } from '../../shared/database/src/fold-text.js';
 
 // Same pure-module-path rationale: `intArrayLiteral` (BS#2010) has no
 // runtime deps either, so the unit tests for its six call sites see the
