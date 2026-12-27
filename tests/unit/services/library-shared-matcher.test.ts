@@ -157,6 +157,51 @@ describe('shared catalog matcher', () => {
       expect(occurrences(data, `ILIKE %${word}% ESCAPE`)).toBe(terms);
     });
 
+    it.each([
+      // the longest run of ASCII punctuation
+      ['o)))', '%)))%'],
+      ['+a++', '%++%'],
+      ["k's", "%'%"],
+      ['b%_', '%\\%\\_%'],
+    ])('a short word %j is first looked for by its punctuation, case-sensitively', async (word, run) => {
+      const [data] = await statementsFor(word);
+
+      for (const column of ['artist_name', 'album_title', 'label', 'alternate_artist_name']) {
+        expect(data).toContain(`library.${column} LIKE ${run} ESCAPE`);
+      }
+    });
+
+    it.each(["O'Rourke", 'ⓐⓑⓒ', 'Jessica'])('%j gets no punctuation test', async (word) => {
+      const [data] = await statementsFor(word);
+
+      expect(data).not.toMatch(/ LIKE /);
+    });
+
+    const narrowed = /library\.id = ANY\(ARRAY\(SELECT id FROM (w\d+)\)\)/g;
+
+    it.each([
+      ['Sunn o)))', 1],
+      ['o))) Sunn', 1],
+      ['Sunn NOT o)))', 1],
+      ['Sunn o))) OR Sunn R&B', 2],
+      // no longer word, or not the same one in every branch naming the short word
+      ['o)))', 0],
+      ['of o)))', 0],
+      ['Sunn o))) OR o)))', 0],
+      ['Sunn o))) OR Boris o)))', 0],
+      // a plain short word has no substring term to narrow
+      ['Sunn of', 0],
+    ])('%j narrows %i short-word scans to what a longer word matched', async (q, scans) => {
+      const [data, count] = await statementsFor(q);
+
+      for (const sql of [data, count]) {
+        const found = [...sql.matchAll(narrowed)];
+        expect(found).toHaveLength(scans);
+        // a WITH query reads only the ones before it
+        for (const match of found) expect(sql.indexOf(`${match[1]} AS MATERIALIZED`)).toBeLessThan(match.index);
+      }
+    });
+
     it.each(['NOT &', '& OR -'])('a query of operators and ignored words (%j) behaves as an empty query', async (q) => {
       const [data, count] = await statementsFor(q);
 
@@ -603,7 +648,10 @@ describe('shared catalog matcher', () => {
         const query = 'Hall & Oates::text';
         // A name is normalized only when it starts as the query does: every level is compared, so this is what
         // keeps a broad query from normalizing three names per record.
-        const startsLike = `'^[[:punct:][:space:]]*' || regexp_replace(left(${loose(query)}, 8), '(.)', '\\1[[:punct:][:space:]]*', 'g')`;
+        // Every character that is not a letter or digit is escaped: which ones count as punctuation, and so were
+        // already removed, depends on the collation.
+        const escaped = `regexp_replace(left(${loose(query)}, 8), '([^[:alnum:]])', '\\\\\\1', 'g')`;
+        const startsLike = `'^[[:punct:][:space:]]*' || regexp_replace(${escaped}, '(\\\\?.)', '\\1[[:punct:][:space:]]*', 'g')`;
         const candidate = (name: string) => `CASE WHEN lower(${name}) ~ (${startsLike}) THEN ${loose(name)} END`;
 
         expect(data).toContain(
@@ -678,7 +726,10 @@ describe('shared catalog matcher', () => {
       (await statementsFor(q, overrides)).map((s) => s.replace(/\s+/g, ' '));
     const anyName = (pattern: string) =>
       `(${['artist_name', 'album_title', 'label', 'alternate_artist_name']
-        .map((column) => `library.${column} ILIKE ${pattern} ESCAPE '\\'`)
+        .map(
+          (column) =>
+            `(library.${column} LIKE ${pattern} ESCAPE '\\') AND library.${column} ILIKE ${pattern} ESCAPE '\\'`
+        )
         .join(' OR ')})`;
 
     it.each([
@@ -707,6 +758,7 @@ describe('shared catalog matcher', () => {
       const [data] = await flat('!!!', { sort: 'album' });
 
       expect(data).toContain(anyName('%!!!%'));
+      expect(data).toContain('matched AS MATERIALIZED');
       expect(data).not.toContain('page_name_group');
     });
 
