@@ -34,11 +34,14 @@ const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<u
 const BASE = { page: 0, limit: 20, sort: 'album', order: 'asc' } as const;
 const occurrences = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
 
-/** Runs `searchLibrary` with every `db.execute` answering `[]` and returns each rendered statement, in call order. */
+/**
+ * Runs `searchLibrary` with every `db.execute` answering `[]` and returns each rendered statement, in call order. It
+ * asks for the second page, where the matcher's empty page is followed by its count statement.
+ */
 async function statementsFor(q: string, overrides: Partial<Parameters<typeof searchLibrary>[0]> = {}) {
   execute.mockReset();
   execute.mockResolvedValue([]);
-  await searchLibrary({ ...BASE, q, ...overrides });
+  await searchLibrary({ ...BASE, page: 1, q, ...overrides });
   return execute.mock.calls.map((call) => renderSql(call[0]));
 }
 
@@ -96,16 +99,36 @@ describe('shared catalog matcher', () => {
       resetSharedMatcherConfig();
     });
 
-    it('runs one data statement and one count statement, and stops there when the match found rows', async () => {
+    it.each([0, 1])('answers page %i from one statement, which carries total and found', async (page) => {
       execute.mockReset();
-      execute
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([{ total: 3 }])
-        .mockResolvedValue([]);
-      const result = await searchLibrary({ ...BASE, q: 'Juana Molina' });
+      execute.mockResolvedValueOnce([{ id: 1, page_total: 3, page_found: 3 }]).mockResolvedValue([]);
+      const result = await searchLibrary({ ...BASE, page, q: 'Juana Molina' });
 
-      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledTimes(1);
       expect(result.total).toBe(3);
+    });
+
+    it.each([
+      [0, 1, 0],
+      [1, 2, 3],
+    ])('counts an empty page %i with %i statement(s)', async (page, statements, total) => {
+      execute.mockReset();
+      execute.mockResolvedValueOnce([]).mockResolvedValue([{ total: 3, found: 3 }]);
+      const result = await searchLibrary({ ...BASE, page, q: 'artist:Stereolab' });
+
+      expect(execute).toHaveBeenCalledTimes(statements);
+      expect(result.total).toBe(total);
+    });
+
+    it.each([
+      ['with several families', 'Juana', 'name_count + alias_count + track_count AS page_total'],
+      ['with one', 'artist:Juana', 'COUNT(*) OVER ()::int AS page_total'],
+    ])('%s, the page statement counts the records', async (_label, q, fragment) => {
+      process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
+      resetTrackIndexConfig();
+      const [data] = await statementsFor(q);
+
+      expect(data.replace(/\s+/g, ' ')).toContain(fragment);
     });
 
     it('builds a MATERIALIZED match CTE ranked by the weakest word', async () => {
@@ -313,7 +336,7 @@ describe('shared catalog matcher', () => {
     const flat = async (overrides: object, q = 'Juana') => {
       execute.mockReset();
       execute.mockResolvedValue([]);
-      await searchLibrary({ ...BASE, q, ...overrides });
+      await searchLibrary({ ...BASE, page: 1, q, ...overrides });
       return execute.mock.calls.slice(0, 2).map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
     };
     const missing =
@@ -629,16 +652,23 @@ describe('shared catalog matcher', () => {
     it.each([
       ['a name match stops them', { total: 3, found: 1 }, 0],
       ['alias records alone do not', { total: 3, found: 0 }, 1],
-    ])('%s', async (_label, counts, runs) => {
+    ])('%s', async (_label, { total, found }, runs) => {
       const cascade = jest.mocked(runCatalogTrackSearchCascade);
       cascade.mockClear();
       execute.mockReset();
-      execute.mockResolvedValueOnce([]).mockResolvedValueOnce([counts]).mockResolvedValue([]);
+      // `total` rows on the page, so the fallbacks' merge needs no second read
+      const rows = Array.from({ length: total }, (_, id) => ({
+        id,
+        page_family: 1,
+        page_total: total,
+        page_found: found,
+      }));
+      execute.mockResolvedValueOnce(rows).mockResolvedValue([]);
       const result = await searchLibrary({ ...BASE, q: 'Stereolab' });
 
       expect(cascade).toHaveBeenCalledTimes(runs);
       expect(result.total).toBe(3);
-      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledTimes(1);
     });
 
     it('keeps buildAliasHitsCte, which the other two call sites use, as it was', () => {
@@ -1044,7 +1074,10 @@ describe('shared catalog matcher', () => {
       resetSharedMatcherConfig();
     });
 
-    /** Answers each pass's count statement in turn, and every other statement with no rows. */
+    /**
+     * Answers each pass in turn with its counts: on the first page, its page statement with one row carrying them, or
+     * no row when the pass holds nothing; past it, with no row, and then its count statement.
+     */
     async function passes(
       q: string,
       counts: { total: number; found?: number }[],
@@ -1052,10 +1085,12 @@ describe('shared catalog matcher', () => {
       page = 0
     ) {
       execute.mockReset();
-      let pass = 0;
-      execute.mockImplementation((query) =>
-        Promise.resolve(renderSql(query).includes('AS total') ? [counts[pass++] ?? { total: 0 }] : [])
-      );
+      let passed = 0;
+      execute.mockImplementation((query) => {
+        if (renderSql(query).includes('AS total')) return Promise.resolve([counts[passed - 1] ?? { total: 0 }]);
+        const { total, found = total } = counts[passed++] ?? { total: 0 };
+        return Promise.resolve(page === 0 && total > 0 ? [{ page_total: total, page_found: found }] : []);
+      });
       const answer = await searchLibrary({ ...BASE, q, sort, page });
       const statements = execute.mock.calls.map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
       return { answer, statements, data: statements.filter((s) => !s.includes('AS total')) };
@@ -1087,7 +1122,7 @@ describe('shared catalog matcher', () => {
       const { answer, statements, data } = await passes('cat "Moon Pix"', [{ total: 0 }, { total: 0 }]);
 
       expect(data).toHaveLength(2);
-      expect(statements).toHaveLength(4);
+      expect(statements).toHaveLength(2);
       expect(answer).toEqual({ results: [], total: 0 });
       expect(runCatalogTrackSearchCascade).not.toHaveBeenCalled();
     });
@@ -1114,9 +1149,9 @@ describe('shared catalog matcher', () => {
     );
 
     it('runs no second pass when the quoted values leave no word', async () => {
-      const { answer, statements } = await passes('" " \t " "', [{ total: 0 }]);
+      const { answer, data } = await passes('" " \t " "', [{ total: 0 }]);
 
-      expect(statements.filter((s) => s.includes('AS total'))).toHaveLength(1);
+      expect(data).toHaveLength(1);
       expect(answer).toEqual({ results: [], total: 0 });
     });
 
@@ -1146,9 +1181,9 @@ describe('shared catalog matcher', () => {
       ['it has a field term', 'artist:Cat "Moon Pix" power', 0],
       ['it has a quoted field term', 'album:"Moon Pix" cat', 0],
     ])('searches once when %s: %j', async (_label, q, total) => {
-      const { statements } = await passes(q, [{ total }]);
+      const { data } = await passes(q, [{ total }]);
 
-      expect(statements.filter((s) => s.includes('AS total'))).toHaveLength(1);
+      expect(data).toHaveLength(1);
     });
 
     it('cuts to the latest 16 words after the split, rather than refusing them', async () => {
@@ -1231,7 +1266,7 @@ describe('shared catalog matcher', () => {
       const [data] = await flat('Stereolab');
 
       expect(data).toContain('CASE WHEN matched.level > 3 THEN 2 ELSE 0 END AS page_family');
-      expect(data).toContain('COUNT(*) FILTER (WHERE page_family = 2) AS track_count');
+      expect(data).toContain('COUNT(*) FILTER (WHERE page_family = 2)::int AS track_count');
       expect(data).toContain('WHERE page_family = 2');
       expect(data).not.toContain('asa.');
     });
@@ -1277,7 +1312,7 @@ describe('shared catalog matcher', () => {
     });
 
     it('keeps the pre-#3741 single SELECT over library_artist_view for a bare-word query', async () => {
-      const [data, count, ...rest] = await statementsFor('Juana Molina');
+      const [data, count, ...rest] = await statementsFor('Juana Molina', { page: 0 });
 
       expect(rest).toEqual([]);
       expect(data).not.toContain('MATERIALIZED');
