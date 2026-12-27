@@ -9,7 +9,9 @@ import {
   DEVICE_SESSION_TTL_MS,
   applyDeviceApproveRoleGate,
   applyDeviceTokenSessionTtl,
+  STEP_UP_SIGN_IN_PATHS,
   capSessionUpdateAgainstDeviceFlow,
+  revokeSteppedUpDeviceSession,
   stampRoleCeilingOnDeviceSession,
 } from '../../../shared/authentication/src/device-authorization';
 
@@ -166,5 +168,74 @@ describe('stampRoleCeilingOnDeviceSession', () => {
     expect(stampRoleCeilingOnDeviceSession({ ...data, roleCeiling }, { path: '/device/token' })).toEqual({
       data: { ...data, roleCeiling: 'dj' },
     });
+  });
+});
+
+describe('revokeSteppedUpDeviceSession (BS#3862)', () => {
+  const newSession = { user: { id: 'user-1' } };
+  const qrSession = { session: { token: 'qr-token', roleCeiling: 'dj' }, user: { id: 'user-1' } };
+  let deleteSession: jest.Mock<(token: string) => Promise<void>>;
+  let onError: jest.Mock<(error: unknown) => void>;
+
+  beforeEach(() => {
+    deleteSession = jest.fn(() => Promise.resolve());
+    onError = jest.fn();
+  });
+
+  it('covers every password and emailed-code sign-in route', () => {
+    expect(STEP_UP_SIGN_IN_PATHS).toEqual(['/sign-in/username', '/sign-in/email', '/sign-in/email-otp']);
+  });
+
+  it("deletes the same user's capped session", async () => {
+    const read = jest.fn(() => Promise.resolve(qrSession));
+
+    await revokeSteppedUpDeviceSession(newSession, read, deleteSession, onError);
+
+    expect(deleteSession).toHaveBeenCalledWith('qr-token');
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the request carried no session', null],
+    ['the carried session is uncapped', { ...qrSession, session: { token: 'password-token', roleCeiling: null } }],
+    ['the carried session belongs to someone else', { ...qrSession, user: { id: 'user-2' } }],
+  ])('deletes nothing when %s', async (_case, replaced) => {
+    await revokeSteppedUpDeviceSession(newSession, () => Promise.resolve(replaced), deleteSession, onError);
+
+    expect(deleteSession).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  // A failed sign-in creates no session; the carried one must survive it.
+  it.each([null, undefined])('does not even read the carried session when the new session is %s', async (none) => {
+    const read = jest.fn(() => Promise.resolve(qrSession));
+
+    await revokeSteppedUpDeviceSession(none, read, deleteSession, onError);
+
+    expect(read).not.toHaveBeenCalled();
+    expect(deleteSession).not.toHaveBeenCalled();
+  });
+
+  // The sign-in has already succeeded by now, so neither failure may surface.
+  it('reports a failed read and resolves', async () => {
+    const error = new Error('read failed');
+
+    await expect(
+      revokeSteppedUpDeviceSession(newSession, () => Promise.reject(error), deleteSession, onError)
+    ).resolves.toBeUndefined();
+
+    expect(onError).toHaveBeenCalledWith(error);
+    expect(deleteSession).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed delete and resolves', async () => {
+    const error = new Error('delete failed');
+    deleteSession.mockRejectedValue(error);
+
+    await expect(
+      revokeSteppedUpDeviceSession(newSession, () => Promise.resolve(qrSession), deleteSession, onError)
+    ).resolves.toBeUndefined();
+
+    expect(onError).toHaveBeenCalledWith(error);
   });
 });

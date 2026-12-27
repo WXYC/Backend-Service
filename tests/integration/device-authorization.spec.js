@@ -8,9 +8,10 @@
  * gets `access_denied` at /device/approve — the row is un-claimed and a
  * legitimate DJ can approve the same user_code), the deny path (a DJ
  * rejects their own pending code, browser sees `access_denied`), the
- * `slow_down` polling contract (RFC 8628 §3.5), and the rolling-refresh
+ * `slow_down` polling contract (RFC 8628 §3.5), the rolling-refresh
  * guard (getSession must not walk a 12h device-flow session back out to
- * the 7d default).
+ * the 7d default), and the step-up sign-in that replaces a QR session
+ * (BS#3862).
  *
  * Coordinates with: shared/authentication/src/auth.definition.ts (plugin
  * registration + hooks + session.update.before cap),
@@ -146,6 +147,26 @@ function tokenFromCookie(cookie) {
   const match = cookie.match(/(?:__Secure-)?better-auth\.session_token=([^;]+)/);
   if (!match) throw new Error(`No session_token cookie in: ${cookie}`);
   return decodeURIComponent(match[1]).split('.')[0];
+}
+
+// Emailed-code sign-in: requests a code, reads it back, redeems it.
+async function emailCodeSignIn(authBaseUrl, sql, email, extraHeaders = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  const sendRes = await fetch(`${authBaseUrl}/email-otp/send-verification-otp`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ email, type: 'sign-in' }),
+  });
+  if (sendRes.status !== 200) throw new Error(`OTP send failed for ${email}: ${sendRes.status}`);
+  // Stored as `<otp>:<attempts>`, in plain text outside production.
+  const [{ value }] = await sql.unsafe(`SELECT value FROM auth_verification WHERE identifier = $1`, [
+    `sign-in-otp-${email}`,
+  ]);
+  return fetch(`${authBaseUrl}/sign-in/email-otp`, {
+    method: 'POST',
+    headers: { ...headers, ...extraHeaders },
+    body: JSON.stringify({ email, otp: value.split(':')[0] }),
+  });
 }
 
 // Full QR flow: `username` approves, the browser's poll returns the session.
@@ -303,23 +324,7 @@ describe('QR device-authorization (ADR 0008)', () => {
     );
 
     test('an emailed-code session is not capped', async () => {
-      const email = 'test_dj1@wxyc.org';
-      const headers = { 'Content-Type': 'application/json' };
-      const sendRes = await fetch(`${authBaseUrl}/email-otp/send-verification-otp`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ email, type: 'sign-in' }),
-      });
-      expect(sendRes.status).toBe(200);
-      // Stored as `<otp>:<attempts>`, in plain text outside production.
-      const [{ value }] = await sql.unsafe(`SELECT value FROM auth_verification WHERE identifier = $1`, [
-        `sign-in-otp-${email}`,
-      ]);
-      const res = await fetch(`${authBaseUrl}/sign-in/email-otp`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ email, otp: value.split(':')[0] }),
-      });
+      const res = await emailCodeSignIn(authBaseUrl, sql, 'test_dj1@wxyc.org');
       expect(res.status).toBe(200);
       const { token } = await res.json();
       createdTokens.push(token);
@@ -640,7 +645,6 @@ describe('QR device-authorization (ADR 0008)', () => {
         ['/organization/list-members?organizationId=' + dj2.organizationId],
         ['/update-user', { appSkin: 'modern-light' }],
         ['/email-otp/send-verification-otp', { email: 'test_dj1@wxyc.org', type: 'sign-in' }],
-        ['/sign-in/username', { username: 'test_dj1', password: 'testpassword123' }],
         ['/revoke-session', { token: 'bs3859-no-such-token' }],
         ['/sign-out', {}],
       ];
@@ -648,7 +652,16 @@ describe('QR device-authorization (ADR 0008)', () => {
         const res = await call(headers, path, body);
         expect([path, res.status]).toEqual([path, 200]);
       }
-      await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [tokenFromCookie(session.approverCookie)]);
+      // A step-up sign-in deletes the QR session it carries (BS#3862), so it gets a QR session of its own.
+      const steppingUp = await qrSignIn(authBaseUrl, 'test_dj1');
+      const signedIn = await call(headersFor('cookie', steppingUp), '/sign-in/username', {
+        username: 'test_dj1',
+        password: 'testpassword123',
+      });
+      expect(signedIn.status).toBe(200);
+      await sql.unsafe(`DELETE FROM auth_session WHERE token = ANY($1::text[])`, [
+        [tokenFromCookie(session.approverCookie), tokenFromCookie(steppingUp.approverCookie), signedIn.body.token],
+      ]);
       // A left-over code would be read in place of the next one by the emailed-code test above.
       await sql.unsafe(`DELETE FROM auth_verification WHERE identifier = 'sign-in-otp-test_dj1@wxyc.org'`);
     });
@@ -693,6 +706,117 @@ describe('QR device-authorization (ADR 0008)', () => {
         await sql.unsafe(`UPDATE auth_user SET capabilities = $1 WHERE username = $2`, [capabilities, username]);
         await sql.unsafe(`DELETE FROM auth_session WHERE token = ANY($1)`, [sessions]);
       }
+    });
+  });
+
+  // BS#3862: signing in again with a password or an emailed code, without
+  // signing out, replaces the QR session the request carried.
+  describe('step-up sign-in (BS#3862)', () => {
+    const createdTokens = [];
+    const password = 'testpassword123';
+    const signInBy = {
+      username: (username, headers) => postSignIn('/sign-in/username', { username, password }, headers),
+      email: (username, headers) => postSignIn('/sign-in/email', { email: `${username}@wxyc.org`, password }, headers),
+      'emailed code': (username, headers) => emailCodeSignIn(authBaseUrl, sql, `${username}@wxyc.org`, headers),
+    };
+
+    function postSignIn(route, body, headers) {
+      return fetch(`${authBaseUrl}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+    }
+
+    // What a browser (cookie) or an API client (bearer) sends with the sign-in.
+    const carrying = (transport, { token, cookie }) => ({
+      Origin: new URL(authBaseUrl).origin,
+      ...(transport === 'cookie' ? { Cookie: cookie } : { Authorization: `Bearer ${token}` }),
+    });
+
+    async function qrSession(username) {
+      const qr = await qrSignIn(authBaseUrl, username);
+      createdTokens.push(qr.token, tokenFromCookie(qr.approverCookie));
+      return qr;
+    }
+
+    const sessionRows = (token) => sql.unsafe(`SELECT role_ceiling FROM auth_session WHERE token = $1`, [token]);
+
+    afterEach(async () => {
+      for (const token of createdTokens.splice(0)) {
+        await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [token]);
+      }
+    });
+
+    test.each(
+      ['username', 'email', 'emailed code'].flatMap((method) => [
+        [method, 'cookie'],
+        [method, 'bearer'],
+      ])
+    )('a sign-in by %s carrying the QR %s replaces the QR session with an uncapped one', async (method, transport) => {
+      const qr = await qrSession('test_station_manager');
+
+      const res = await signInBy[method]('test_station_manager', carrying(transport, qr));
+
+      expect(res.status).toBe(200);
+      const cookie = res.headers
+        .getSetCookie()
+        .map((c) => c.split(';')[0].trim())
+        .join('; ');
+      const token = tokenFromCookie(cookie);
+      createdTokens.push(token);
+      expect(await sessionRows(qr.token)).toHaveLength(0);
+      expect(await sessionRows(token)).toEqual([{ role_ceiling: null }]);
+
+      const jwtRes = await fetch(`${authBaseUrl}/token`, { headers: { Cookie: cookie } });
+      expect(jwtRes.status).toBe(200);
+      const jwt = (await jwtRes.json()).token;
+      const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8'));
+      expect(claims.role).toBe('stationManager');
+      expect(claims.roleCeiling ?? null).toBeNull();
+    });
+
+    test.each(['cookie', 'bearer'])(
+      "another user's sign-in carrying a QR %s leaves that QR session alone",
+      async (transport) => {
+        const qr = await qrSession('test_dj1');
+
+        const res = await signInBy.username('test_dj2', carrying(transport, qr));
+
+        expect(res.status).toBe(200);
+        createdTokens.push((await res.json()).token);
+        expect(await sessionRows(qr.token)).toEqual([{ role_ceiling: 'dj' }]);
+      }
+    );
+
+    test('a failed sign-in leaves the QR session alone', async () => {
+      const qr = await qrSession('test_dj1');
+
+      const res = await postSignIn(
+        '/sign-in/username',
+        { username: 'test_dj1', password: 'not-the-password' },
+        carrying('cookie', qr)
+      );
+
+      expect(res.status).toBe(401);
+      expect(await sessionRows(qr.token)).toHaveLength(1);
+    });
+
+    // The expiry is pulled in first, so a read that rolled the carried session
+    // forward would show.
+    test('a sign-in carrying an uncapped session of the same user leaves it as it was', async () => {
+      const cookie = await signIn(authBaseUrl, 'test_dj1');
+      const earlier = tokenFromCookie(cookie);
+      createdTokens.push(earlier);
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+      await sql.unsafe(`UPDATE auth_session SET expires_at = $1 WHERE token = $2`, [expiresAt, earlier]);
+
+      const res = await signInBy.username('test_dj1', carrying('cookie', { cookie }));
+
+      expect(res.status).toBe(200);
+      createdTokens.push((await res.json()).token);
+      const [row] = await sql.unsafe(`SELECT expires_at FROM auth_session WHERE token = $1`, [earlier]);
+      expect(new Date(row.expires_at).getTime()).toBe(expiresAt.getTime());
     });
   });
 
