@@ -14,6 +14,8 @@ import type { TrackMatchHint } from '@wxyc/shared/dtos';
 import {
   parseSearchQuery,
   CATALOG_PARSER_CONFIG,
+  CATALOG_TRACK_PARSER_CONFIG,
+  type CatalogColumnField,
   type CatalogField,
   type SearchCondition,
 } from './search-parser.service.js';
@@ -28,6 +30,7 @@ import { buildCard, type RotationCardWire } from '../utils/rotation-card.js';
 import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/types.js';
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
+import { getConfig as getTrackIndexConfig } from '../config/catalogTrackIndexMatch.js';
 import { fallbackFilter, planBranches, searchFlatFirst, type CatalogTerm } from './library-shared-matcher.service.js';
 import { checkLibraryArtistNameHealth } from './library-artist-name-assertion.service.js';
 import { getServicesPostHogClient } from '../utils/posthog.js';
@@ -134,7 +137,7 @@ export type AlbumSearchResultRow = {
   lastDiscogsRecheckAt: Date | string | null;
 };
 
-const FIELD_COLUMNS: Record<CatalogField, SQL> = {
+const FIELD_COLUMNS: Record<CatalogColumnField, SQL> = {
   artist_name: sql`${library_artist_view.artist_name}`,
   album_title: sql`${library_artist_view.album_title}`,
   label: sql`${library_artist_view.label}`,
@@ -420,7 +423,8 @@ async function searchCatalog<T extends SortableRow>(
   if (params.sort === 'relevance' && !sharedMatcher) {
     params = { ...params, sort: 'album', order: 'asc' };
   }
-  let conditions = parseSearchQuery(params.q, CATALOG_PARSER_CONFIG);
+  const tracksSearchable = sharedMatcher && getTrackIndexConfig().enabled;
+  let conditions = parseSearchQuery(params.q, tracksSearchable ? CATALOG_TRACK_PARSER_CONFIG : CATALOG_PARSER_CONFIG);
   // A cut below rewrites `params.q`; names are still compared with everything typed.
   const typedQuery = params.q;
   // Planned before any database work, so a query over the term limit is refused without costing any.
@@ -476,7 +480,9 @@ async function searchCatalog<T extends SortableRow>(
         { ...params, page, limit },
         { projection: format.projection, joins: albumPlaysJoin },
         typedQuery,
-        aliasActive ? aliasConfig : undefined
+        aliasActive ? aliasConfig : undefined,
+        // The second search below is decided, and judged, by name matches.
+        mixesQuotedAndBare(conditions)
       );
     const flat = await search(params.page, params.limit);
     const answerFrom = ({ rows, total, trackHints }: typeof flat) => ({
@@ -489,14 +495,14 @@ async function searchCatalog<T extends SortableRow>(
     });
     // A name filed with quote marks inside it (`Eddie "Lockjaw" Davis`) reads as a phrase and words around it, which the
     // first search finds. A mixed query that names nothing is searched once more as bare words, which need not be
-    // together, before any fallback. Alias records alone do not stop it.
-    // Its answer stands if it names a record, or if it holds alias records and the first answer is empty.
-    if (flat.found === 0 && mixesQuotedAndBare(conditions)) {
+    // together, before any fallback. Neither alias records nor track matches stop it.
+    // Its answer stands if it names a record, or if it holds other records and the first answer is empty.
+    if (flat.named === 0 && mixesQuotedAndBare(conditions)) {
       // Quoted blanks leave no word to search, and an empty plan is not a query.
       const unquoted = planBranches(withoutQuotes(conditions));
       if (unquoted.length > 0) {
         const retry = await search(params.page, params.limit, unquoted);
-        if (retry.found > 0 || (flat.total === 0 && retry.total > 0)) return answerFrom(retry);
+        if (retry.named > 0 || (flat.total === 0 && retry.total > 0)) return answerFrom(retry);
       }
     }
     const answer = answerFrom(flat);
@@ -1202,12 +1208,14 @@ function buildWhereClause(conditions: SearchCondition<CatalogField>[]): SQL | nu
 
 function buildConditionFragment(condition: SearchCondition<CatalogField>): SQL | null {
   const { field, value, exact, negated } = condition;
+  // Only the shared matcher parses `track:`, and it answers every query it parses.
+  if (field === 'track') return null;
   const fragment = field === 'all' ? buildAllFieldMatch(value, exact) : buildColumnMatch(field, value, exact);
   // `label` is nullable: `NOT (NULL)` is NULL and would drop unlabeled records, while `NULL IS NOT TRUE` keeps them.
   return negated ? sql`(${fragment}) IS NOT TRUE` : fragment;
 }
 
-function buildColumnMatch(field: CatalogField, value: string, exact: boolean): SQL {
+function buildColumnMatch(field: CatalogColumnField, value: string, exact: boolean): SQL {
   const col = FIELD_COLUMNS[field];
   if (exact) {
     return ilikeEscaped(col, value, 'exact');

@@ -29,13 +29,14 @@ jest.mock('@sentry/node', () => ({
   getActiveSpan: () => spanInstance,
 }));
 
-import { searchLibrary } from '../../../apps/backend/services/library-search.service';
+import { isPlainTextQuery, searchLibrary } from '../../../apps/backend/services/library-search.service';
 import {
   runCatalogTrackSearchCascade,
   searchLibraryByTrigramBoth,
 } from '../../../apps/backend/services/library.service';
 import { buildAliasHitsCte } from '../../../apps/backend/utils/alias-hits';
 import { normalizeQueryWords } from '../../../apps/backend/services/library-shared-matcher.service';
+import { CATALOG_TRACK_PARSER_CONFIG, parseSearchQuery } from '../../../apps/backend/services/search-parser.service';
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
 import { resetConfig as resetTrackIndexConfig } from '../../../apps/backend/config/catalogTrackIndexMatch';
@@ -1349,7 +1350,7 @@ describe('shared catalog matcher', () => {
       expect(data.includes('THEN 4 ELSE 5 END AS level')).toBe(starts);
     });
 
-    it.each(['!!!', '( )', 'artist:Stereolab', '"Juana Molina"', 'NOT artist:Stereolab', 'NOT &'])(
+    it.each(['!!!', '( )', 'artist:Stereolab', 'album:"Moon Pix"', 'NOT artist:Stereolab', 'NOT &', 'track:'])(
       '%j reads no track table',
       async (q) => {
         for (const sql of await statementsFor(q)) {
@@ -1357,6 +1358,76 @@ describe('shared catalog matcher', () => {
         }
       }
     );
+
+    it('reads tracks for a quoted term as a phrase, in a CTE of its own beside the names', async () => {
+      const [data] = await flat('"Jungle Lion"');
+
+      expect(data).toContain('AS MATERIALIZED (SELECT library.id, 1 AS level FROM WHERE');
+      expect(data).toContain(
+        "SELECT library_track_index.library_id AS id, 4 AS level FROM WHERE library_track_index.search_doc @@ phraseto_tsquery('simple', Jungle Lion) AND NOT EXISTS (SELECT 1 FROM t0n"
+      );
+      expect(data).toContain('page_turn');
+    });
+
+    it.each(['AC/DC', 'd.o.a.', 'rock-n-roll'])(
+      'searches %j in tracks as typed, and with its punctuation read as spaces',
+      async (value) => {
+        const [data] = await flat(`track:"${value}"`);
+
+        expect(data).toContain(
+          `(phraseto_tsquery('simple', ${value}) || phraseto_tsquery('simple', ${value.replace(/\W+/g, ' ').trim()}))`
+        );
+      }
+    );
+
+    it('reads only the track index for a track: word, with no names CTE', async () => {
+      const [data] = await flat('track:jungle');
+
+      expect(data).toContain(`${wholeOrStart('jungle')} AS level FROM WHERE`);
+      expect(data).not.toContain('ILIKE');
+      expect(data).toContain('page_turn');
+    });
+
+    it.each(['!!!', '½'])(
+      'compares %j, which the track index cannot hold, with whole titles and credits',
+      async (value) => {
+        const [data] = await flat(`track:"${value}"`);
+
+        expect(data).toContain('jsonb_path_exists(library_track_data.tracks');
+        expect(data).not.toContain('library_track_index');
+      }
+    );
+
+    it('excludes by id, so that a record with no track data is kept', async () => {
+      const [data] = await flat('Stereolab NOT track:jungle');
+
+      expect(data).toContain('NOT EXISTS (SELECT 1 FROM t');
+    });
+
+    it('runs no fallback for a track: term, which is not plain text', async () => {
+      execute.mockReset();
+      execute.mockResolvedValue([]);
+      await searchLibrary({ ...BASE, q: 'track:jungle' });
+
+      expect(isPlainTextQuery(parseSearchQuery('track:jungle', CATALOG_TRACK_PARSER_CONFIG))).toBe(false);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(runCatalogTrackSearchCascade).not.toHaveBeenCalled();
+    });
+
+    it('counts each track: term toward the term limit', async () => {
+      await expect(
+        statementsFor('track:a '.concat(Array.from({ length: 16 }, (_, i) => `w${i}`).join(' ')))
+      ).rejects.toThrow('at most 16');
+    });
+
+    it('parses track: as a bare word with the track flag off', async () => {
+      delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+      resetTrackIndexConfig();
+      const [data] = await flat('track:jungle');
+
+      expect(data).toContain("to_tsquery('simple', 'track:jungle')");
+      expect(data).not.toContain('library_track');
+    });
 
     it('reads tracks for an excluded word, with no track family when no word is required', async () => {
       const [data] = await flat('NOT live');

@@ -7,8 +7,9 @@
  *      are read as a chain, each among the records holding those before it. A record matches a branch when it holds
  *      every word of it and passes its other terms, and ranks there by its weakest word, the highest of those
  *      levels. It matches the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
- *      membership only; a branch with no word puts every match on level 1. A query with no letter or digit has no
- *      word: each of its terms is a substring of a name or the label, on level 1.
+ *      membership only, but for those that read tracks (below); a branch with no word and none of them puts every
+ *      match on level 1. A query with no letter or digit has no word: each of its terms is a substring of a name or
+ *      the label, on level 1.
  *   2. Filter, order, page and count on `library`, in one statement: each row of the page carries the counts. A sort
  *      reorders records within a level, never across levels.
  *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}), and for a query of bare words
@@ -33,6 +34,12 @@
  * names are not, so each name test is made as {@link inEitherSpelling} makes it. Alias variants are compared as filed:
  * by similarity with the text as typed, and as a whole value with it or its fold.
  *
+ * Behind the same flag, a quoted term without a field also holds in one track title or credit that has its words
+ * together and in order, on level 4 where no name holds it, and a `track:` term holds in track data alone: quoted, on
+ * level 4; unquoted, as a word does, on level 4 or 5. Each is read into a CTE of record ids of its own and joined to
+ * its branch by id (see {@link trackRows}), so a branch ranks by the weakest of these and its words. `NOT` excludes
+ * the records in that CTE, so a record with no track data is kept.
+ *
  * A record on level 4 or 5 is in the third family, tracks, unless an alias variant brings it in too: then it is an
  * alias match, or under `relevance` with an exact variant, one of the names. Either way the page's copy of it gets
  * track hints (see `library-track-hints.service.ts`); a record whose names hold every word gets none.
@@ -51,14 +58,15 @@ import {
   album_plays,
   artist_search_alias,
   library_track_index,
+  library_track_data,
   foldedTerm,
   foldedText,
 } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
-import { readTrackHints } from './library-track-hints.service.js';
+import { readTrackHints, type HintTerm } from './library-track-hints.service.js';
 import { readAccentedRecords, type AccentedRecords } from './library-accented-records.service.js';
 import type { ColumnSort, LibraryQueryParams } from './library-search.service.js';
-import type { CatalogField, SearchCondition } from './search-parser.service.js';
+import type { CatalogColumnField, CatalogField, SearchCondition } from './search-parser.service.js';
 import { escapeLikePattern, ilikeEscaped, ilikePattern, likePattern } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 import { missingSql } from '../utils/library-missing.js';
@@ -112,7 +120,7 @@ export type FlatBranch = {
   words: string[];
   /** Words a record must not hold at any level. */
   excluded: string[];
-  /** Field and quoted terms, negated or not (see {@link termPredicate}). */
+  /** Field and quoted terms, negated or not (see {@link termPredicate} and {@link trackRows}). */
   terms: CatalogTerm[];
   /** Set when no term of the query has a letter or digit: `words` are then substrings, not words. */
   substrings?: true;
@@ -120,7 +128,7 @@ export type FlatBranch = {
   cut?: true;
 };
 
-const FLAT_COLUMNS: Record<CatalogField, Column> = {
+const FLAT_COLUMNS: Record<CatalogColumnField, Column> = {
   artist_name: library.artist_name,
   album_title: library.album_title,
   label: library.label,
@@ -227,7 +235,15 @@ function quotedNameTests(value: string, columns: Column[], accented: Accented): 
 /** The names a quoted term without a field is looked for in. */
 const QUOTED_COLUMNS = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
 
-function termPredicate({ field, value, exact, negated, whole }: CatalogTerm, records: AccentedRecords): SQL {
+/** A term names can answer: any but `track:`. */
+type NameTerm = CatalogTerm & { field: CatalogColumnField | 'all' };
+
+const isNameTerm = (term: CatalogTerm): term is NameTerm => term.field !== 'track';
+
+/** A term the track data can answer: a `track:` term, or a quoted one without a field, but for the typed text. */
+const readsTracks = (t: CatalogTerm): boolean => t.field === 'track' || (t.field === 'all' && t.exact && !t.whole);
+
+function termPredicate({ field, value, exact, negated, whole }: NameTerm, records: AccentedRecords): SQL {
   const accented = records(value);
   const everywhere = exact ? QUOTED_COLUMNS : Object.values(FLAT_COLUMNS);
   const columns = field === 'all' ? everywhere : [FLAT_COLUMNS[field]];
@@ -455,6 +471,71 @@ const trackQuery = (word: string): string =>
 const holdsTrack = (query: string): SQL =>
   sql`${library_track_index.search_doc} @@ to_tsquery('simple', ${foldedTerm(query)})`;
 
+/** A quoted value's runs of letters and digits, one space apart, so that punctuation splits it as it splits names. */
+const apartAtPunctuation = (value: string): string =>
+  value
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
+    .trim();
+
+/**
+ * A quoted value as track data is searched for it: its words next to each other, as the text search reads the value as
+ * typed, which finds a title typed as it is stored (`AC/DC` is one word to it), or with its punctuation read as spaces,
+ * which finds those words filed apart. `<` is blanked as it is in the indexed text.
+ */
+function phraseQuery(value: string): SQL {
+  const typed = value.replace(/[<≮]/g, ' ');
+  const apart = apartAtPunctuation(typed);
+  const phrase = (text: string) => sql`phraseto_tsquery('simple', ${foldedTerm(text)})`;
+  return apart === typed ? phrase(typed) : sql`(${phrase(typed)} || ${phrase(apart)})`;
+}
+
+/** A letter or a decimal digit. The text search reads no other number, such as `½`. */
+const HAS_TRACK_WORD = /[\p{L}\p{Nd}]/u;
+
+/** A quoted value the track index holds nothing of. */
+const isWordless = (term: CatalogTerm): boolean => term.exact && !HAS_TRACK_WORD.test(term.value);
+
+/**
+ * The `(id, level)` rows of the records whose track data answers a term, less those in `besides`. A quoted value with
+ * no letter or decimal digit (`!!!`, `½`) equals a whole title or credit, as it equals a whole name: that reads every record's
+ * track list.
+ */
+function trackRows(term: CatalogTerm, besides?: SQL): SQL {
+  const { value, exact } = term;
+  let table: typeof library_track_index | typeof library_track_data = library_track_index;
+  let level = sql`4`;
+  let test: SQL;
+  if (isWordless(term)) {
+    table = library_track_data;
+    test = sql`jsonb_path_exists(${library_track_data.tracks}, '$[*] ? (@.title == $v || @.artist_credits[*] == $v)',
+      jsonb_build_object('v', ${value}::text))`;
+  } else if (exact) {
+    test = sql`${library_track_index.search_doc} @@ ${phraseQuery(value)}`;
+  } else {
+    const lexeme = toLexeme(value);
+    const query = trackQuery(value);
+    if (query !== lexeme) level = sql`CASE WHEN ${holdsTrack(lexeme)} THEN 4 ELSE 5 END`;
+    test = holdsTrack(query);
+  }
+  const unlisted = besides
+    ? sql` AND NOT EXISTS (SELECT 1 FROM ${besides} WHERE ${besides}.id = ${table.library_id})`
+    : sql``;
+  return sql`SELECT ${table.library_id} AS id, ${level} AS level FROM ${table} WHERE ${test}${unlisted}`;
+}
+
+/**
+ * The CTE `name`: the `(id, level)` rows of one term that reads tracks. A quoted term without a field holds the
+ * records whose names hold it too, on level 1, as a CTE of their own, `<name>n`. A negated term's rows are the track
+ * matches alone: its names are excluded by {@link termPredicate}.
+ */
+function trackTermMatches(name: SQL, term: CatalogTerm, records: AccentedRecords): SQL {
+  if (term.negated || !isNameTerm(term)) return sql`${name} AS MATERIALIZED (${trackRows(term)})`;
+  const namesCte = sql`${name}n`;
+  return sql`${namesCte} AS MATERIALIZED (SELECT ${library.id}, 1 AS level FROM ${library} WHERE ${termPredicate(term, records)}),
+    ${name} AS MATERIALIZED (SELECT * FROM ${namesCte} UNION ALL ${trackRows(term, namesCte)})`;
+}
+
 /**
  * `library.search_doc` over the folded names, as its generated column builds it: the same weights, and the same gaps
  * between the names, so that no phrase runs from one into the next.
@@ -571,7 +652,8 @@ function nameGroup(
 }
 
 /** The quoted terms that name records: the positive ones, but for the typed text (see {@link CatalogTerm}). */
-const quotedNames = (terms: CatalogTerm[]): CatalogTerm[] => terms.filter((t) => t.exact && !t.negated && !t.whole);
+const quotedNames = (terms: CatalogTerm[]): NameTerm[] =>
+  terms.filter(isNameTerm).filter((t) => t.exact && !t.negated && !t.whole);
 
 /**
  * A branch's {@link nameGroup} for its quoted terms, the best over them, or 3 with none. A field term compares its
@@ -686,32 +768,78 @@ function matchedCte(
         undefined
       );
 
+  // One CTE per track term, shared by the branches that hold it.
+  const termLink = (term: CatalogTerm): SQL => {
+    const key = JSON.stringify([term.field, term.exact, term.negated, term.value.toLowerCase()]);
+    let name = links.get(key);
+    if (!name) {
+      name = sql.raw(`t${links.size}`);
+      links.set(key, name);
+      ctes.push(trackTermMatches(name, term, records));
+    }
+    return name;
+  };
+
   const similar: SQL[] = [];
   const grouped = scored && branches.some((b) => quotedNames(b.terms).length > 0);
   const selects = branches.map(({ words, excluded, terms, substrings }) => {
-    const predicates = terms.map((term) => termPredicate(term, records));
+    const onTracks = tracks ? terms.filter(readsTracks) : [];
+    // A positive track term is its CTE alone; a negated quoted one still excludes by its names.
+    const predicates = terms
+      .filter(isNameTerm)
+      .filter((term) => term.negated || !onTracks.includes(term))
+      .map((term) => termPredicate(term, records));
     const held = substrings ? undefined : chain(words);
+    const termSets = onTracks.filter((term) => !term.negated).map(termLink);
+    const songExclusions = onTracks
+      .filter((term) => term.negated)
+      .map(termLink)
+      .map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`);
     // Only the records holding the branch's words can be excluded, except that variants' records need not hold them.
     const exclusions = excluded
       .map((word) => link(word, alias && words.length > 0 ? undefined : held).name)
       .map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`);
     const substringTests = substrings ? words.map((word) => nameSubstring(word, records)) : [];
-    const conditions = [...predicates, ...substringTests, ...exclusions];
+    const conditions = [...predicates, ...substringTests, ...exclusions, ...songExclusions];
     if (alias && !substrings && words.length > 0) {
       const test = aliasVariantMatches(words.join(' '), alias.minSimilarity);
-      similar.push(recordsByVariant(test, [...predicates, ...exclusions]));
+      const inSets = termSets.map((name) => sql`${library.id} IN (SELECT id FROM ${name})`);
+      similar.push(recordsByVariant(test, [...predicates, ...inSets, ...exclusions, ...songExclusions]));
     }
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
     const group = grouped ? sql`, ${quotedGroup(terms, records)} AS name_group` : sql``;
-    if (!held) {
+    // The branch's CTEs, joined by id: a record holds all of them, and ranks by the weakest.
+    const sources = held ? [held.name, ...termSets] : termSets;
+    if (sources.length === 0) {
       const scores = scored ? sql`, 0 AS exact_score, 0 AS album_score` : sql``;
       return sql`SELECT ${library.id}, 1 AS level${scores}${group} FROM ${library}${where}`;
     }
 
-    const { name } = held;
-    const onLibrary = conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${name}.id${where}` : sql``;
-    const scores = scored ? sql`, ${name}.exact_score, ${name}.album_score` : sql``;
-    return sql`SELECT ${name}.id, ${name}.level${scores}${group} FROM ${name}${onLibrary}`;
+    const [name, ...others] = sources;
+    const joins = sql.join(
+      others.map((other) => sql` INNER JOIN ${other} ON ${other}.id = ${name}.id`),
+      sql``
+    );
+    const level =
+      others.length === 0
+        ? sql`${name}.level`
+        : sql`GREATEST(${sql.join(
+            sources.map((source) => sql`${source}.level`),
+            sql`, `
+          )})`;
+    // The conditions and the name group read the record's columns.
+    const readsLibrary = conditions.length > 0 || (grouped && quotedNames(terms).length > 0);
+    const onLibrary = readsLibrary ? sql` INNER JOIN ${library} ON ${library.id} = ${name}.id${where}` : sql``;
+    let scores = sql``;
+    if (scored && !held) scores = sql`, 0 AS exact_score, 0 AS album_score`;
+    else if (scored && termSets.length === 0) scores = sql`, ${name}.exact_score, ${name}.album_score`;
+    // A track term can put a record whose names rank on a track level, where it scores 0.
+    else if (scored) {
+      const onNames = (score: SQL) => sql`CASE WHEN ${level} > ${LAST_NAME_LEVEL_SQL} THEN 0 ELSE ${score} END`;
+      scores = sql`, ${onNames(sql`${name}.exact_score`)} AS exact_score, ${onNames(sql`${name}.album_score`)} AS album_score`;
+    }
+    const leveled = others.length === 0 ? level : sql`${level} AS level`;
+    return sql`SELECT ${name}.id, ${leveled}${scores}${group} FROM ${name}${joins}${onLibrary}`;
   });
 
   const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
@@ -803,10 +931,19 @@ function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
 /** A page row's match: its level, NULL for an alias record, and whether a name or track matched at all. */
 type MatchedPageRow = { id: number; page_level: number | null; page_named?: boolean };
 
+/** A positive term that reads tracks, as the hints compare it. A `track:` term is never held by a name. */
+function termHint(term: CatalogTerm, records: AccentedRecords): HintTerm {
+  const { value, exact } = term;
+  const inNames = isNameTerm(term) ? termPredicate(term, records) : sql`FALSE`;
+  if (isWordless(term)) return { word: value, whole: true, inNames };
+  if (!exact) return { word: value, query: sql`to_tsquery('simple', ${foldedTerm(trackQuery(value))})`, inNames };
+  return { word: apartAtPunctuation(value) || value, query: phraseQuery(value), inNames };
+}
+
 /**
  * The hints of the page's records that matched on a track level: a level past the names, or none because an alias
- * variant brings the record in too. The words are those a record must hold, never excluded ones. `track:` and quoted
- * track terms, which are not parsed yet, add their terms here.
+ * variant brings the record in too. They are of the words a record must hold and the `track:` and quoted terms it must
+ * hold, never excluded ones.
  */
 function pageTrackHints(
   rows: MatchedPageRow[],
@@ -815,9 +952,17 @@ function pageTrackHints(
 ): Promise<Map<number, TrackMatchHint[]>> {
   const onTracks = rows.filter((r) => r.page_named && (r.page_level === null || r.page_level > LAST_NAME_LEVEL));
   const words = normalizeQueryWords(branches.flatMap((b) => b.words).join(' '));
+  const terms = distinctTerms(branches.flatMap((b) => b.terms).filter((t) => !t.negated && readsTracks(t)));
   return readTrackHints(
     onTracks.map((r) => r.id),
-    words.map((word) => ({ word, query: trackQuery(word), inNames: sql.join(nameTerms(word, records), sql` OR `) }))
+    [
+      ...words.map((word) => ({
+        word,
+        query: sql`to_tsquery('simple', ${foldedTerm(trackQuery(word))})`,
+        inNames: sql.join(nameTerms(word, records), sql` OR `),
+      })),
+      ...terms.map((term) => termHint(term, records)),
+    ]
   );
 }
 
@@ -840,13 +985,24 @@ export async function searchFlatFirst(
   params: LibraryQueryParams,
   view: { projection: SQL; joins: SQL },
   typedQuery: string = params.q,
-  alias?: AliasSearch
-): Promise<{ rows: unknown[]; total: number; found: number; trackHints?: Map<number, TrackMatchHint[]> }> {
+  alias?: AliasSearch,
+  countNames = false
+): Promise<{
+  rows: unknown[];
+  total: number;
+  found: number;
+  named: number;
+  trackHints?: Map<number, TrackMatchHint[]>;
+}> {
   const variants = alias && aliasTexts(branches, typedQuery, alias);
   const accented = await readAccentedRecords();
   const tracks = getTrackIndexConfig().enabled;
-  // Only a word a record must hold can put it on a track level; an excluded one just reads the tracks.
-  const trackFamily = tracks && branches.some((b) => !b.substrings && b.words.length > 0);
+  // Only what a record must hold can put it on a track level; an excluded word or term just reads the tracks.
+  const trackFamily =
+    tracks &&
+    branches.some((b) => (!b.substrings && b.words.length > 0) || b.terms.some((t) => !t.negated && readsTracks(t)));
+  // Without track levels every match is a name match, so `found` counts them.
+  const namesApart = countNames && trackFamily;
   const families = variants !== undefined || trackFamily;
   // The view inner-joins this membership, so it must bound the page and the count too, as the filters do.
   const predicates = [
@@ -984,7 +1140,9 @@ export async function searchFlatFirst(
         trackFamily ? sql` WHEN 1 THEN ${aliasShare} ELSE ${trackShare}` : sql` ELSE ${aliasShare}`
       } END
         THEN 0 ELSE 1 END AS page_turn,
-        name_count + alias_count${trackFamily ? sql` + track_count` : sql``} AS page_total, found_count AS page_found
+        name_count + alias_count${trackFamily ? sql` + track_count` : sql``} AS page_total, found_count AS page_found${
+          namesApart ? sql`, name_count AS page_names` : sql``
+        }
       FROM (${head(0)} UNION ALL ${head(1)}${trackFamily ? sql` UNION ALL ${head(2)}` : sql``}) AS heads CROSS JOIN sizes`;
   } else {
     // With one family every record is a name or track match.
@@ -1013,19 +1171,25 @@ export async function searchFlatFirst(
   const rows = (await db.execute(dataQuery)) as unknown as (MatchedPageRow & {
     page_total: number;
     page_found: number;
+    page_names?: number;
   })[];
   if (rows.length > 0) {
     const trackHints = trackFamily ? await pageTrackHints(rows, branches, accented) : undefined;
-    return { rows, total: rows[0].page_total, found: rows[0].page_found, trackHints };
+    const { page_total: total, page_found: found, page_names: named = found } = rows[0];
+    return { rows, total, found, named, trackHints };
   }
   // Every page row carries the counts, so only an empty page past the first needs them read: on the first, an empty
   // page is an empty answer.
-  if (params.page === 0) return { rows, total: 0, found: 0 };
+  if (params.page === 0) return { rows, total: 0, found: 0, named: 0 };
 
   const nameCount = variants ? sql`, COUNT(matched.level)::int AS found` : sql``;
-  const countQuery = sql`${matchedCte(branches, { alias: variants, tracks, trackFamily, records: accented })} SELECT COUNT(*)::int AS total${nameCount} ${from(sql``)}`;
-  const [counts] = (await db.execute(countQuery)) as unknown as { total: number; found?: number }[];
+  const byNameLevel = namesApart
+    ? sql`, COUNT(*) FILTER (WHERE matched.level <= ${LAST_NAME_LEVEL_SQL})::int AS named`
+    : sql``;
+  const countQuery = sql`${matchedCte(branches, { alias: variants, tracks, trackFamily, records: accented })} SELECT COUNT(*)::int AS total${nameCount}${byNameLevel} ${from(sql``)}`;
+  const [counts] = (await db.execute(countQuery)) as unknown as { total: number; found?: number; named?: number }[];
   const total = counts?.total ?? 0;
   // With no alias family, every record is a name or track match.
-  return { rows, total, found: counts?.found ?? total };
+  const found = counts?.found ?? total;
+  return { rows, total, found, named: counts?.named ?? found };
 }

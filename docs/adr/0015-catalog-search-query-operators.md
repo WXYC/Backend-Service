@@ -58,7 +58,7 @@ With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a phrase, and some ar
 
 <!-- @rule id=catalog-shared-matcher-unquoted-retry enforced-by=tests/integration/library-shared-matcher-quotes.spec.js added=2026-12-26 -->
 
-- **A mixed quoted query with no name match is searched once more as bare words.** It applies only to a query whose terms are all positive, joined by `AND` and without a field, with at least one term quoted and at least one bare. It runs at most once, before any fallback. Alias records alone do not stop it. Its answer stands when it names a record, or when the first answer is empty and it holds alias records, such as an artist's variant filed with quote marks; otherwise the first answer stands. Quoted blanks leave no word, and are not searched again. A query with `NOT`, `OR` or a field term is never searched again: the words of a quoted phrase could take it past the 16-term limit, and the second search would refuse a query the first accepted. A query that is entirely quoted is not searched again.
+- **A mixed quoted query with no name match is searched once more as bare words.** It applies only to a query whose terms are all positive, joined by `AND` and without a field, with at least one term quoted and at least one bare. It runs at most once, before any fallback. Neither alias records nor track matches stop it: only a name match does (levels 1 to 3), so that a name whose words are not where the query puts them is found when some track happens to match. Its answer stands when it names a record, or when the first answer is empty and it holds other records, such as an artist's variant filed with quote marks; otherwise the first answer stands. Quoted blanks leave no word, and are not searched again. A query with `NOT`, `OR` or a field term is never searched again: the words of a quoted phrase could take it past the 16-term limit, and the second search would refuse a query the first accepted. A query that is entirely quoted is not searched again.
 - **One quoted term also matches the text as typed.** Some titles are filed wholly in quote marks, or with only an opening one. For a query of one positive quoted term without a field, the matcher also takes the typed text, quote marks included, as a whole value, so such a title is found when typed as filed. The typed text is compared as a whole value only, and never ranks a record.
 
 The quoted values are split into words and are not parsed again, so a quoted `OR` or `artist:` stays text. Exact names are still compared with the query as typed, which puts a name filed with the quote marks first. The fallbacks still see the quoted term, so they do not run.
@@ -74,6 +74,22 @@ Decided by the maintainer on 2026-12-27 (WXYC/Backend-Service#3939). Until then 
 The accepted catch: `"Love"` also finds "Love Supreme", so quotes no longer limit a search to one exact name. Quoted terms still match no other name's similarity, no closest spelling and no LML lookup (WXYC/Backend-Service#2702).
 
 The name test does not read `library.search_doc`, whose parser keeps "AC/DC" and "R.E.M." as one word each. The trigram indexes find the names holding the term's runs of letters and digits in order, and only those are split into words. A term whose words all have one or two characters gives the indexes nothing to look up, so every record is read; the names as filed are then tested by regular expression before they are split, which lowers that cost but leaves it above that of the same words unquoted.
+
+## Quoted terms in song titles
+
+With `CATALOG_TRACK_INDEX_MATCH_ENABLED` on as well (WXYC/Backend-Service#3759), a quoted term without a field is also looked for in track titles and credits, and `track:` looks there alone, unquoted as a bare word does or quoted as a phrase.
+
+<!-- @rule id=catalog-shared-matcher-track-phrases enforced-by=tests/integration/library-shared-matcher-track-phrases.spec.js added=2026-12-27 -->
+
+- **A quoted term holds in one title or credit that has its words together and in order**, never across two. A title or credit typed as it is stored is found. Under `relevance`, a record found by the term in a name stays where the name puts it; one found only in a track is on level 4, in the track family.
+
+The phrase is read from `library_track_index.search_doc`, so punctuation is read as the text search reads it, not as the name test splits it. The value is searched both as typed and with each run of anything but letters and digits as a space, which leaves these differences from names:
+
+- A title filed `AC/DC`, `D.O.A.` or with another mark that the text search keeps inside one word is found by that spelling, but not by `ac dc` or `d o a`, nor by one half of it.
+- A title filed with a hyphen (`Rock-n-Roll`) is found by its words, spaced or hyphenated, but not by a phrase that runs from the word before it into its parts (`before rock n roll`); typing the hyphen finds it.
+- A number that is not a decimal digit, such as `½`, is not read: `"8½"` also finds a title with `8` alone.
+- A term with no letter or decimal digit (`"!!!"`, `"½"`) equals a whole title or credit, as it equals a whole name. The index holds nothing of it, so it reads every record's track list.
+- The text search stores at most 255 positions for a word in one record, none past 16,383, so a phrase in the later tracks of a very long track list can be missed.
 
 ## Accents on the shared matcher
 
