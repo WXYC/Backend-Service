@@ -15,6 +15,8 @@
  * Same shape as `device-authorization.ts`.
  */
 
+import { clampRoleToCeiling } from './auth.roles';
+
 /** A single `auth_member` row's role, or `undefined` when the user has no membership. */
 export type MemberRoleRow = { role: string } | undefined;
 
@@ -32,28 +34,45 @@ type WithCapabilities = { capabilities?: string[] | null };
  *
  * A membership row supplies `role`. Absent membership — or a failed lookup —
  * falls through to the caller's own fields.
+ *
+ * Under a session `roleCeiling` (BS#3858) none of that fallthrough applies:
+ * `role` is the membership role clamped to the ceiling (`member` with no row),
+ * capabilities are empty, and the payload says it was capped.
  */
 export async function buildJwtPayload<TUser extends { id?: string } & WithCapabilities>(
   user: TUser,
   fetchMemberRole: FetchMemberRole,
-  onError: (error: unknown) => void
-): Promise<TUser & { role?: string; capabilities: string[] }> {
-  const capabilities = user?.capabilities ?? [];
+  onError: (error: unknown) => void,
+  roleCeiling?: string | null
+): Promise<TUser & { role?: string; capabilities: string[]; roleCeiling?: 'dj' }> {
+  let memberRow: MemberRoleRow;
 
   if (user?.id) {
     try {
-      const memberRow = await fetchMemberRole(user.id);
-      if (memberRow) {
-        return { ...user, role: memberRow.role, capabilities };
-      }
+      memberRow = await fetchMemberRole(user.id);
     } catch (error) {
       onError(error);
     }
   }
 
-  // No organization membership, or the query failed.
-  return { ...user, capabilities };
+  if (roleCeiling !== null && roleCeiling !== undefined) {
+    // `user.role` is the admin flag, which the `admin` alias would clamp to 'dj', so only the membership row is read.
+    return { ...user, role: clampRoleToCeiling(memberRow?.role, roleCeiling), capabilities: [], roleCeiling: 'dj' };
+  }
+
+  const capabilities = user?.capabilities ?? [];
+  // With no organization membership, or a failed query, the user's own fields stand.
+  return memberRow ? { ...user, role: memberRow.role, capabilities } : { ...user, capabilities };
 }
+
+/**
+ * The jwt plugin's `definePayload`. better-auth hands it `{ session, user }`, and the session row keeps its
+ * additionalFields, `roleCeiling` among them.
+ */
+export const definePayloadFor =
+  (fetchMemberRole: FetchMemberRole, onError: (error: unknown) => void) =>
+  ({ user, session }: { user: { id: string } & Record<string, unknown>; session: Record<string, unknown> }) =>
+    buildJwtPayload(user, fetchMemberRole, onError, session.roleCeiling as string | null | undefined);
 
 /**
  * Build the `id_token` additional-info claim for the OIDC provider.

@@ -14,6 +14,7 @@ jest.mock('jose', () => ({
 
 import { jwtVerify, decodeJwt } from 'jose';
 import { requirePermissions, type RequiredPermissions } from '../../../shared/authentication/src/auth.middleware';
+import { WXYC_GRANTS } from '../../../shared/authentication/src/auth.roles';
 import type { Request, Response, NextFunction } from 'express';
 
 const mockedJwtVerify = jwtVerify as jest.MockedFunction<typeof jwtVerify>;
@@ -555,6 +556,51 @@ describe('requirePermissions middleware', () => {
 
       expect(next).toHaveBeenCalledTimes(1);
       expect(req.auth?.admittedByCapability).toBeUndefined();
+    });
+  });
+
+  // BS#3858: what a capped (QR) session's token is admitted to. Every station permission is enumerated from the grant
+  // data, so a new key that opens above `dj` is covered without an edit here.
+  describe('a token carrying roleCeiling', () => {
+    const permissions = Object.entries(WXYC_GRANTS.stationManager).flatMap(([resource, actions]) =>
+      (actions as readonly string[]).map((action) => {
+        const djActions = (WXYC_GRANTS.dj as unknown as Record<string, readonly string[]>)[resource];
+        return [`${resource}:${action}`, resource, action, djActions.includes(action)] as const;
+      })
+    );
+
+    it('has permissions on both sides of the DJ tier to check', () => {
+      expect(permissions.map(([, , , djHolds]) => djHolds)).toEqual(expect.arrayContaining([true, false]));
+    });
+
+    it.each(permissions)('%s', async (_label, resource, action, djHolds) => {
+      mockJwtPayload({ role: 'dj', roleCeiling: 'dj', capabilities: [] });
+      const { req, res, next } = createMocks('Bearer valid-token');
+
+      await requirePermissions({ [resource]: [action] })(req, res, next);
+
+      if (djHolds) {
+        expect(next).toHaveBeenCalledTimes(1);
+      } else {
+        expect(next).not.toHaveBeenCalled();
+        expect(res.status).toHaveBeenCalledWith(403);
+      }
+    });
+
+    // The second layer: a mint path that forgot to empty `capabilities` still admits nobody by capability.
+    it.each([
+      ['refuses', { roleCeiling: 'dj' }, 403],
+      ['admits, without roleCeiling,', {}, undefined],
+    ])('%s the same token on a capability route', async (_verb, claim, status) => {
+      mockJwtPayload({ role: 'dj', capabilities: ['archive_admin'], ...claim });
+      const { req, res, next } = createMocks('Bearer valid-token');
+      const middleware = requirePermissions({ flowsheet: ['manage'] }, { capability: 'archive_admin' });
+
+      await middleware(req, res, next);
+
+      expect(jest.mocked(res.status).mock.calls[0]?.[0]).toBe(status);
+      expect(next).toHaveBeenCalledTimes(status ? 0 : 1);
+      expect(req.auth?.admittedByCapability).toBe(status ? undefined : 'archive_admin');
     });
   });
 });

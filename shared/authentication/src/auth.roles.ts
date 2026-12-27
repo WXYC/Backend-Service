@@ -205,7 +205,7 @@ export const STATION_KEYS = Object.keys(stationStatement) as (keyof typeof stati
 
 const accessControl = createAccessControl(statement);
 
-import { canonicalizeRole, type WXYCRole } from '@wxyc/shared/auth-client/auth';
+import { canonicalizeRole, roleToAuthorization, type WXYCRole } from '@wxyc/shared/auth-client/auth';
 export type { WXYCRole } from '@wxyc/shared/auth-client/auth';
 export { roleToAuthorization, Authorization } from '@wxyc/shared/auth-client/auth';
 
@@ -465,6 +465,21 @@ export type ImplementedRole = keyof typeof WXYC_GRANTS;
  */
 export function normalizeRole(role: string): ImplementedRole | undefined {
   return canonicalizeRole(role);
+}
+
+/**
+ * The role a session capped at `ceiling` acts with (BS#3858). No ceiling leaves `role` as it is. Under one, it is the
+ * lower of the two by `roleToAuthorization`, and `member` when either is missing or unrecognised.
+ */
+export function clampRoleToCeiling<TRole extends string | null | undefined>(
+  role: TRole,
+  ceiling: string | null | undefined
+): TRole | ImplementedRole {
+  if (ceiling === null || ceiling === undefined) return role;
+  const held = role ? normalizeRole(role) : undefined;
+  const cap = normalizeRole(ceiling);
+  if (!held || !cap) return 'member';
+  return roleToAuthorization(held) < roleToAuthorization(cap) ? held : cap;
 }
 
 /**

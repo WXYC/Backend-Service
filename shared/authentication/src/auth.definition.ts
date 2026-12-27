@@ -50,7 +50,7 @@ import { buildLoginPage } from './oidc-login-page';
 import { buildResetUrl, rewriteUrlForFrontend } from './url-rewrite';
 import { accountSetupTokenExpiresInSeconds } from './account-setup-token';
 import { revokeOutstandingAccountSetupTokens } from './revoke-account-setup-tokens';
-import { buildJwtPayload, buildOidcUserInfoClaim, type MemberRoleRow } from './jwt-payload';
+import { definePayloadFor, buildOidcUserInfoClaim, type MemberRoleRow } from './jwt-payload';
 import {
   grantsAdminFlag,
   syncAdminFlagOnAddMember,
@@ -381,10 +381,9 @@ export const auth = betterAuth({
       // JWKS endpoint automatically exposed at /api/auth/jwks
       // Custom payload to include organization member role and capabilities
       jwt: {
-        definePayload: async ({ user }) =>
-          buildJwtPayload(user, selectMemberRole, (error) =>
-            console.error('[JWT] Failed to fetch member role:', error)
-          ),
+        definePayload: definePayloadFor(selectMemberRole, (error) =>
+          console.error('[JWT] Failed to fetch member role:', error)
+        ),
       },
     }),
     oidcProvider({

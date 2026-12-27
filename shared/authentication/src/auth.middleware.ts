@@ -14,6 +14,7 @@ export type WXYCAuthJwtPayload = JWTPayload & {
   banned?: boolean;
   banReason?: string | null;
   capabilities?: string[]; // Per-user grants independent of role (auth_user.capabilities)
+  roleCeiling?: 'dj'; // On a capped (QR) session's token: `role` is already clamped and `capabilities` admit nobody
   admittedByCapability?: string; // Set by requirePermissions only when a capability admitted a role that fell short
 };
 
@@ -236,7 +237,8 @@ export function requirePermissions(required: RequiredPermissions, options: Requi
       });
 
       if (!ok) {
-        if (options.capability && holdsCapability(payload, options.capability)) {
+        // A capped token is never admitted by capability (BS#3858), whatever its claim holds.
+        if (options.capability && payload.roleCeiling === undefined && holdsCapability(payload, options.capability)) {
           req.auth = { ...req.auth, admittedByCapability: options.capability };
           return next();
         }
