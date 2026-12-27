@@ -34,7 +34,7 @@ import {
 } from '@wxyc/database';
 import type { ColumnSort, LibraryQueryParams } from './library-search.service.js';
 import type { CatalogField, SearchCondition } from './search-parser.service.js';
-import { ilikeEscaped } from '../utils/sql-like.js';
+import { escapeLikePattern, ilikeEscaped } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 import { missingSql } from '../utils/library-missing.js';
 import { MAX_OPERANDS } from '../utils/tsquery.js';
@@ -50,6 +50,13 @@ const HAS_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 const HAS_PUNCTUATION_OR_SYMBOL = /[\p{P}\p{S}]/u;
 
 const lettersAndDigits = (word: string): number => word.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+
+/** A word that matches inside a name only because its punctuation counts, so no trigram index can find it. */
+const isShortPunctuated = (word: string): boolean =>
+  HAS_PUNCTUATION_OR_SYMBOL.test(word) && lettersAndDigits(word) < MIN_SUBSTRING_LENGTH;
+
+/** ASCII only: case mapping changes none of these, and turns no other character into one. */
+const ASCII_PUNCTUATION_RUNS = /[!-/:-@[-`{-~]+/g;
 
 /**
  * The bare words of a query that take part in matching. A word repeated in any case counts once, and a word
@@ -248,17 +255,28 @@ function filterPredicates(params: LibraryQueryParams): SQL[] {
 /** A quoted tsquery lexeme, so that `'`, `\`, `&` and the like are text rather than query syntax. */
 const toLexeme = (word: string): string => `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 
-/** `word` as a substring of an artist name, album title, label or alternate artist name. */
+/**
+ * `word` as a substring of an artist name, album title, label or alternate artist name. A short punctuated word
+ * scans every record, so each column is first tested for the word's longest punctuation run: a case-sensitive
+ * `LIKE`, which rejects most records far sooner than `ILIKE` and rejects none that `ILIKE` would keep.
+ */
 function nameSubstring(word: string): SQL {
   const columns = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
-  return sql`(${sql.join(
-    columns.map((column) => ilikeEscaped(column, word)),
-    sql` OR `
-  )})`;
+  const runs = isShortPunctuated(word) ? (word.match(ASCII_PUNCTUATION_RUNS) ?? []) : [];
+  const [run] = runs.sort((a, b) => b.length - a.length);
+  const holds = (column: Column) =>
+    run
+      ? sql`(${column} LIKE ${`%${escapeLikePattern(run)}%`} ESCAPE '\\') AND ${ilikeEscaped(column, word)}`
+      : ilikeEscaped(column, word);
+  return sql`(${sql.join(columns.map(holds), sql` OR `)})`;
 }
 
-/** One word's `(id, level)` rows: the best level at which each `library` record holds it. */
-function wordMatches(word: string): SQL {
+/**
+ * One word's `(id, level)` rows: the best level at which each `library` record holds it. `within` names the CTE of
+ * another word, to whose records the substring scan is limited. The ids are passed as an array: written as `IN
+ * (SELECT ...)`, Postgres joins them only after testing every record's names.
+ */
+function wordMatches(word: string, within?: SQL): SQL {
   const lexeme = toLexeme(word);
   const term = (level: number, predicate: SQL) =>
     sql`SELECT ${library.id}, ${sql.raw(String(level))} AS level FROM ${library} WHERE ${predicate}`;
@@ -269,7 +287,8 @@ function wordMatches(word: string): SQL {
   ];
   const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
   if (length >= MIN_SUBSTRING_LENGTH) {
-    terms.push(term(3, nameSubstring(word)));
+    const narrowed = within ? sql`${library.id} = ANY(ARRAY(SELECT id FROM ${within})) AND ` : sql``;
+    terms.push(term(3, sql`${narrowed}${nameSubstring(word)}`));
   }
   return sql`SELECT id, MIN(level) AS level FROM (${sql.join(terms, sql` UNION ALL `)}) AS terms GROUP BY id`;
 }
@@ -301,7 +320,8 @@ const NAME_PREFILTER_LENGTH = 8;
  * Every matched record is compared, so a name is normalized only if it starts as the query does once punctuation
  * and spaces are skipped: an anchored match fails on the first differing character, far cheaper than rewriting the
  * name. The pattern takes a fixed number of characters, since a long one is too complex for Postgres to compile.
- * Those characters are never punctuation, so none needs escaping.
+ * Each one that is not a letter or digit is escaped, with its backslash kept beside it: the collation decides which
+ * characters the normalization already removed.
  */
 function nameGroup(wholeQuery: string): SQL {
   const query = sql`${wholeQuery}::text`;
@@ -309,7 +329,8 @@ function nameGroup(wholeQuery: string): SQL {
   const oneOfNames = (value: SQL, ofName: (name: SQL) => SQL) =>
     sql`${value} IN (${sql.join(names.map(ofName), sql`, `)})`;
   const prefix = sql`left(${withoutPunctuation(query)}, ${sql.raw(String(NAME_PREFILTER_LENGTH))})`;
-  const startsAsQuery = sql`'^[[:punct:][:space:]]*' || regexp_replace(${prefix}, '(.)', '\\1[[:punct:][:space:]]*', 'g')`;
+  const escaped = sql`regexp_replace(${prefix}, '([^[:alnum:]])', '\\\\\\1', 'g')`;
+  const startsAsQuery = sql`'^[[:punct:][:space:]]*' || regexp_replace(${escaped}, '(\\\\?.)', '\\1[[:punct:][:space:]]*', 'g')`;
   const normalizedName = (name: SQL) =>
     sql`CASE WHEN lower(${name}) ~ (${startsAsQuery}) THEN ${withoutPunctuation(name)} END`;
   const equal = oneOfNames(sql`lower(${query})`, (name) => sql`lower(${name})`);
@@ -323,7 +344,7 @@ function nameGroup(wholeQuery: string): SQL {
  */
 function matchedCte(branches: FlatBranch[], scored = false): SQL {
   // One CTE per distinct word, shared by every branch and polarity that names it.
-  const wordCtes = new Map<string, { name: SQL; word: string }>();
+  const wordCtes = new Map<string, { name: SQL; word: string; within?: SQL }>();
   const cteFor = (word: string): SQL => {
     const key = word.toLowerCase();
     const cte = wordCtes.get(key) ?? { name: sql.raw(`w${wordCtes.size}`), word };
@@ -359,12 +380,31 @@ function matchedCte(branches: FlatBranch[], scored = false): SQL {
     return sql`SELECT ${names[0]}.id, ${level} AS level${scores} FROM ${names[0]}${joins}${onLibrary}`;
   });
 
+  // A short punctuated word is scanned for only among the records a longer word matched, when every branch naming
+  // it (to hold it or to exclude it) holds that same word: no other record could use the answer.
+  const anchors = new Map<string, string | undefined>();
+  for (const { words, excluded, substrings } of branches) {
+    if (substrings) continue;
+    const anchor = words.find((word) => lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH)?.toLowerCase();
+    for (const word of [...words, ...excluded]) {
+      const key = word.toLowerCase();
+      anchors.set(key, anchors.has(key) && anchors.get(key) !== anchor ? undefined : anchor);
+    }
+  }
+  for (const [key, cte] of wordCtes) {
+    const anchor = anchors.get(key);
+    if (anchor && isShortPunctuated(cte.word)) cte.within = cteFor(anchor);
+  }
+
   const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
   const matched =
     selects.length === 1
       ? selects[0]
       : sql`SELECT id, MIN(level) AS level${bestScores} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
-  const ctes = [...wordCtes.values()].map(({ name, word }) => sql`${name} AS MATERIALIZED (${wordMatches(word)}), `);
+  // A `WITH` query reads only those before it, so the narrowed words come last.
+  const ctes = [...wordCtes.values()]
+    .sort((a, b) => Number(Boolean(a.within)) - Number(Boolean(b.within)))
+    .map(({ name, word, within }) => sql`${name} AS MATERIALIZED (${wordMatches(word, within)}), `);
   return sql`WITH ${sql.join(ctes, sql``)}matched AS MATERIALIZED (${matched})`;
 }
 
