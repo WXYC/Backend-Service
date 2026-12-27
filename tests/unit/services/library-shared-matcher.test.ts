@@ -213,30 +213,15 @@ describe('shared catalog matcher', () => {
       expect(data).not.toMatch(/ LIKE /);
     });
 
-    const narrowed = /library\.id = ANY\(ARRAY\(SELECT id FROM (w\d+)\)\)/g;
+    it.each(['o))) Sunn', 'of o)))', 'Sunn o))) OR o)))'])(
+      '%j reads a short word by joining the chain, never through an array of its ids',
+      async (q) => {
+        const [data] = await statementsFor(q);
 
-    it.each([
-      ['Sunn o)))', 1],
-      ['o))) Sunn', 1],
-      ['Sunn NOT o)))', 1],
-      ['Sunn o))) OR Sunn R&B', 2],
-      ['of o)))', 1],
-      ['Sunn o))) OR o)))', 1],
-      ['Sunn o))) OR Boris o)))', 2],
-      // no longer word to chain to
-      ['o)))', 0],
-      // a plain short word has no substring term to narrow
-      ['Sunn of', 0],
-    ])('%j narrows %i short-word scans to what a longer word matched', async (q, scans) => {
-      const [data, count] = await statementsFor(q);
-
-      for (const sql of [data, count]) {
-        const found = [...sql.matchAll(narrowed)];
-        expect(found).toHaveLength(scans);
-        // a WITH query reads only the ones before it
-        for (const match of found) expect(sql.indexOf(`${match[1]} AS MATERIALIZED`)).toBeLessThan(match.index);
+        // `= ANY` over the ids of a common word is checked one by one for every record
+        expect(data).not.toContain('ANY(ARRAY(');
       }
-    });
+    );
 
     it('chains the words of a branch, longest first, each reading only what the ones before it hold', async () => {
       const [data] = await statementsFor('of Stereolab Dots');
