@@ -241,6 +241,29 @@ export function isPlainTextQuery(conditions: SearchCondition<CatalogField>[]): b
   return conditions.every((c) => c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND');
 }
 
+/**
+ * Whether the shared matcher may search a query again with its quote marks removed: positive terms joined by `AND`,
+ * none with a field, at least one quoted and one bare. With `NOT`, `OR` or a field, the words of a quoted phrase could
+ * pass the term limit, and the second search would refuse a query the first accepted.
+ */
+function mixesQuotedAndBare(conditions: SearchCondition<CatalogField>[]): boolean {
+  return (
+    conditions.every((c) => c.field === 'all' && !c.negated && c.operator === 'AND') &&
+    conditions.some((c) => c.exact) &&
+    conditions.some((c) => !c.exact)
+  );
+}
+
+/** Each value split into bare words. Not parsed again, where a quoted `OR` or `artist:` would become syntax. */
+function withoutQuotes(conditions: SearchCondition<CatalogField>[]): SearchCondition<CatalogField>[] {
+  return conditions.flatMap((condition) =>
+    condition.value
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((value) => ({ ...condition, value, exact: false }))
+  );
+}
+
 export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<CatalogField>[]): boolean {
   if (trimmedQ.length < MIN_CASCADE_QUERY_LENGTH) return false;
   return isPlainTextQuery(conditions);
@@ -319,16 +342,26 @@ export async function searchLibrary(
   // cannot serve. Alias records alone still take the fallbacks, and with no record at all the view query below runs.
   if (sharedMatcher && conditions.length > 0) {
     if (branches.length === 0) return searchLibrary({ ...params, q: '' });
-    const search = (page: number, limit: number) =>
+    const search = (page: number, limit: number, planned = branches) =>
       searchFlatFirst(
-        branches,
+        planned,
         { ...params, page, limit },
         { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin },
         typedQuery,
         aliasActive ? aliasConfig : undefined
       );
     const flat = await search(params.page, params.limit);
-    const answer = { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
+    const answerFrom = ({ rows, total }: typeof flat) => ({
+      results: (rows as RawRow[]).map(toAlbumSearchResultRow),
+      total,
+    });
+    // Names filed with quote marks inside them (`Eddie "Lockjaw" Davis`) read as a whole-value term, so a mixed query
+    // that names nothing is searched once more as bare words, before any fallback. Alias records alone do not stop it.
+    if (flat.found === 0 && mixesQuotedAndBare(conditions)) {
+      const retry = await search(params.page, params.limit, planBranches(withoutQuotes(conditions)));
+      if (retry.found > 0) return answerFrom(retry);
+    }
+    const answer = answerFrom(flat);
     if (flat.found > 0 || !isPlainTextQuery(conditions)) return answer;
     if (flat.total > 0) {
       // A first page as large as the whole answer holds it in order: exact variants' records, then the aliases.

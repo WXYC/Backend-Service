@@ -40,6 +40,16 @@ WXYC/Backend-Service#2726 moved the flowsheet surface's own tsvector branch onto
 
 **WXYC/Backend-Service#2712 adds a third tier, `'substring'`, tried after `'prefix'` finds nothing.** It touches none of this ADR's decisions either: it never calls `buildPrefixTsquery` at all for a condition it widens — it OR's that condition's existing `'word'`-tier predicate (built the same way, same sanitizer, same three retirements) against the four-column ILIKE-contains predicate the trigram fallback already used. The widened predicate is substring matching (plain ILIKE), not a new tsquery operator and not pg_trgm similarity — see `docs/playlist-search/README.md`'s "Tiered matching and the cascade" section for the fallback-cost reasoning.
 
+## A mixed quoted query on the shared matcher
+
+With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a whole-value match, and some artist names and album titles are filed with quote marks inside them (`Eddie "Lockjaw" Davis`). Read by the shared parser, such a name matches nothing. The maintainer decided on 2026-12-26 that the matcher searches again with the quote marks removed, rather than accepting the loss.
+
+<!-- @rule id=catalog-shared-matcher-unquoted-retry enforced-by=tests/integration/library-shared-matcher-quotes.spec.js added=2026-12-26 -->
+
+- **A mixed quoted query with no name match is searched once more as bare words.** It applies only to a query whose terms are all positive, joined by `AND` and without a field, with at least one term quoted and at least one bare. It runs at most once, before any fallback. Alias records alone do not stop it, and if it names nothing either the first answer stands. A query with `NOT`, `OR` or a field term is never searched again: the words of a quoted phrase could take it past the 16-term limit, and the second search would refuse a query the first accepted. A query that is entirely quoted keeps its whole-value meaning.
+
+The quoted values are split into words and are not parsed again, so a quoted `OR` or `artist:` stays text. Exact names are still compared with the query as typed, which puts a name filed with the quote marks first. The fallbacks still see the quoted term, so they do not run.
+
 ## The mechanic: quoting already retires it — do not strip, and do not sanitize
 
 Retiring `-` needs **no new code**, and both obvious implementations are wrong. What actually kills the operator is the builder quoting every token: `to_tsquery` then never sees a bare `-` in operator position, and when it re-lexes the quoted token it discards a leading `-` as a blank (`ts_debug('simple','-transient')` → `blank '-'` + `asciiword transient`). That is the same discard described above, and it is why #2709 produced a _required_ term instead of a preserved `!`. The operator is dead by construction.

@@ -1018,6 +1018,93 @@ describe('shared catalog matcher', () => {
     });
   });
 
+  describe('flag on, a mixed quoted query that matches nothing', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+    });
+
+    /** Answers each pass's count statement in turn, and every other statement with no rows. */
+    async function passes(
+      q: string,
+      counts: { total: number; found?: number }[],
+      sort: 'album' | 'relevance' = 'album'
+    ) {
+      execute.mockReset();
+      let pass = 0;
+      execute.mockImplementation((query) =>
+        Promise.resolve(renderSql(query).includes('AS total') ? [counts[pass++] ?? { total: 0 }] : [])
+      );
+      const answer = await searchLibrary({ ...BASE, q, sort });
+      const statements = execute.mock.calls.map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
+      return { answer, statements, data: statements.filter((s) => !s.includes('AS total')) };
+    }
+
+    it.each([
+      ['Eddie "Lockjaw" Davis', ['Eddie', 'Lockjaw', 'Davis']],
+      ['cat "Moon Pix"', ['cat', 'Moon', 'Pix']],
+      ['cat "moon OR artist:pix NOT"', ['cat', 'moon', 'OR', 'artist:pix', 'NOT']],
+    ])('searches %j once more as bare words', async (q, words) => {
+      const { answer, data } = await passes(q, [{ total: 0 }, { total: 3 }]);
+
+      expect(data).toHaveLength(2);
+      expect(answer.total).toBe(3);
+      for (const word of words) {
+        expect(data[1]).toContain(`to_tsquery('simple', '${word}')`);
+      }
+      expect(data[1]).not.toContain(`to_tsquery('simple', '"`);
+      expect(data[1].match(/\bw\d+ AS MATERIALIZED/g)).toHaveLength(words.length);
+    });
+
+    it('compares exact names with the query as typed', async () => {
+      const { data } = await passes('Eddie "Lockjaw" Davis', [{ total: 0 }, { total: 1 }], 'relevance');
+
+      expect(data[1]).toContain('lower(Eddie "Lockjaw" Davis::text)');
+    });
+
+    it('keeps the first answer, and runs no fallback, when the second pass matches nothing either', async () => {
+      const { answer, statements, data } = await passes('cat "Moon Pix"', [{ total: 0 }, { total: 0 }]);
+
+      expect(data).toHaveLength(2);
+      expect(statements).toHaveLength(4);
+      expect(answer).toEqual({ results: [], total: 0 });
+      expect(runCatalogTrackSearchCascade).not.toHaveBeenCalled();
+    });
+
+    it('is not stopped by alias records alone, and keeps them when the second pass names nothing', async () => {
+      const { answer, data } = await passes('cat "Moon Pix"', [
+        { total: 2, found: 0 },
+        { total: 5, found: 0 },
+      ]);
+
+      expect(data).toHaveLength(2);
+      expect(answer.total).toBe(2);
+    });
+
+    it.each([
+      ['it matches', 'cat "Moon Pix"', 1],
+      ['it is entirely quoted', '"Lockjaw"', 0],
+      ['it has NOT', 'cat NOT "Moon Pix"', 0],
+      ['it has OR', 'cat OR "Moon Pix"', 0],
+      ['it has a field term', 'artist:Cat "Moon Pix" power', 0],
+      ['it has a quoted field term', 'album:"Moon Pix" cat', 0],
+    ])('searches once when %s: %j', async (_label, q, total) => {
+      const { statements } = await passes(q, [{ total }]);
+
+      expect(statements.filter((s) => s.includes('AS total'))).toHaveLength(1);
+    });
+
+    it('cuts to the latest 16 words after the split, rather than refusing them', async () => {
+      const words = Array.from({ length: 20 }, (_, i) => `word${i + 1}`);
+      const { answer, data } = await passes(`"${words.join(' ')}" Stereolab`, [{ total: 0 }, { total: 1 }]);
+
+      expect(answer.total).toBe(1);
+      expect(data[1].match(/\bw\d+ AS MATERIALIZED/g)).toHaveLength(16);
+      expect(data[1]).not.toContain(`to_tsquery('simple', 'word5')`);
+      expect(data[1]).toContain(`to_tsquery('simple', 'word6')`);
+    });
+  });
+
   describe('flag off', () => {
     it.each(
       ['', 'Juana Molina', 'artist:Stereolab'].flatMap((q) => [
