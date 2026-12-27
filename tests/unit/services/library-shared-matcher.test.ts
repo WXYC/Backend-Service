@@ -352,6 +352,29 @@ describe('shared catalog matcher', () => {
         }
       );
 
+      // U+FE0F, which an emoji carries, is a combining mark: invisible, and no letter or digit.
+      it('leaves out a run of combining marks only', async () => {
+        const value = 'You!\u2764\ufe0f';
+
+        expect(await flat(`artist:${value}`)).toContain(
+          `WHERE (${term('artist_name', `%${value}%`)} OR ${wholeWords('artist_name', 'You')}))`
+        );
+      });
+
+      const letters = (runs: number) => Array<string>(runs).fill('a').join('-');
+
+      it.each([
+        ['64 characters', `${'a'.repeat(62)}-b`, true],
+        ['65 characters', `${'a'.repeat(63)}-b`, false],
+        ['16 runs', letters(16), true],
+        ['17 runs', letters(17), false],
+      ])('adds the whole-word test up to its cap: %s', async (_label, value, added) => {
+        const data = await flat(`label:${value}`);
+
+        expect(data.includes('~*')).toBe(added);
+        expect(data).toContain(term('label', `%${value}%`));
+      });
+
       it('keeps artist:You! and artist:You as two terms', async () => {
         const data = await flat('artist:You! artist:You');
 
