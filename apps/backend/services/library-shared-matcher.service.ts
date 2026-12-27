@@ -17,8 +17,8 @@
  *
  * With aliases on, the records of an artist with a matching `artist_search_alias` variant join as a second family
  * after the name matches, with room for them reserved on the first page (see {@link firstPageShares}). Under
- * `relevance`, a variant that is exactly the typed query instead places its artist's records among the names, after
- * level 1.
+ * `relevance`, records named as the whole query take their places before that room is reserved, and a variant that
+ * is exactly the typed query instead places its artist's records among the names, after level 1.
  *
  * A query is limited to `MAX_OPERANDS` terms (see {@link planBranches}), because each one costs a match or a scan.
  *
@@ -529,15 +529,24 @@ function matchedCte(
 }
 
 /**
- * The first page's share of each family, `[names, aliases, tracks]`, from their counts. One place in ten is kept for
- * aliases and one for tracks, so none under ten; places the names leave empty go to aliases, then tracks. The pages
- * after the first hold the remaining names, then the remaining aliases, then the remaining tracks.
+ * The first page's share of each family, `[names, aliases, tracks]`, from their counts. `exact`, the names that equal
+ * the whole query (see {@link nameGroup}), take their places first. One place in ten is then kept for aliases and one
+ * for tracks, so none under ten; when the exact names leave fewer than both, tracks get up to half, rounded down, and
+ * aliases the rest. Places the names leave empty go to aliases, then tracks. The pages after the first hold the
+ * remaining names, then the remaining aliases, then the remaining tracks.
  */
-export function firstPageShares(pageSize: number, names: SQL, aliases: SQL, tracks: SQL): [SQL, SQL, SQL] {
+export function firstPageShares(
+  pageSize: number,
+  names: SQL,
+  aliases: SQL,
+  tracks: SQL,
+  exact: SQL = sql`0`
+): [SQL, SQL, SQL] {
   const size = sql`${pageSize}::int`;
   const reserve = sql`${Math.floor(pageSize / 10)}::int`;
-  const aliasReserve = sql`LEAST(${reserve}, ${aliases})`;
-  const trackReserve = sql`LEAST(${reserve}, ${tracks})`;
+  const left = sql`GREATEST(${size} - ${exact}, 0)`;
+  const aliasReserve = sql`LEAST(${reserve}, ${aliases}, ${left} - LEAST(${reserve}, ${tracks}, ${left} / 2))`;
+  const trackReserve = sql`LEAST(${reserve}, ${tracks}, ${left} - ${aliasReserve})`;
   const nameShare = sql`LEAST(${names}, ${size} - ${aliasReserve} - ${trackReserve})`;
   const aliasShare = sql`LEAST(${aliases}, ${size} - ${nameShare} - ${trackReserve})`;
   const trackShare = sql`LEAST(${tracks}, ${size} - ${nameShare} - ${aliasShare})`;
@@ -635,6 +644,8 @@ export async function searchFlatFirst(
   let keys: SQL;
   // Sorts ahead of the level.
   let lead = sql``;
+  // Set when the rows carry `page_name_group`.
+  let byName = false;
   // A record on no name level that a variant brings in is an alias match, whether or not it is on a track level.
   const noName = trackFamily
     ? sql`(matched.level IS NULL OR matched.level > ${LAST_NAME_LEVEL_SQL})`
@@ -658,6 +669,7 @@ export async function searchFlatFirst(
     // Names are compared with the query as typed, and only for bare words: field, quoted and negated terms never
     // affect rank, and neither side of an `OR` is the whole query.
     if (isBareWords(branches)) {
+      byName = true;
       // A track match is ranked by level and plays, so its names are not compared.
       const named = nameGroup(typedQuery.trim());
       const group = trackFamily
@@ -705,7 +717,9 @@ export async function searchFlatFirst(
       params.limit,
       sql`name_count`,
       sql`alias_count`,
-      trackCount
+      trackCount,
+      // Below 3, the name equals the query; every such record is in the names family.
+      byName ? sql`exact_count` : undefined
     );
     // A row on this page is among its family's first `reach`, so only those are sorted and ranked.
     const reach = (params.page + 1) * params.limit;
@@ -720,6 +734,11 @@ export async function searchFlatFirst(
         SELECT COUNT(*) FILTER (WHERE page_named)::int AS found_count,
                COUNT(*) FILTER (WHERE page_family = 0)::int AS name_count,
                COUNT(*) FILTER (WHERE page_family = 1)::int AS alias_count${
+                 byName
+                   ? sql`,
+               COUNT(*) FILTER (WHERE page_name_group < 3)::int AS exact_count`
+                   : sql``
+               }${
                  trackFamily
                    ? sql`,
                COUNT(*) FILTER (WHERE page_family = 2)::int AS track_count`
