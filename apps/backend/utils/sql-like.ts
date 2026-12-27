@@ -38,6 +38,26 @@ export type LikeWrap =
   /** `value` — whole-value match, still case-insensitive. */
   | 'exact';
 
+/** The `LIKE` pattern that matches the caller's user-supplied `value` literally, wildcards placed by `wrap`. */
+export function likePattern(value: string, wrap: LikeWrap): string {
+  const escaped = escapeLikePattern(value);
+  switch (wrap) {
+    case 'prefix':
+      return `${escaped}%`;
+    case 'suffix':
+      return `%${escaped}`;
+    case 'contains':
+      return `%${escaped}%`;
+    case 'exact':
+      return escaped;
+  }
+}
+
+/** `column ILIKE pattern` for a pattern from {@link likePattern}, or an expression built from one. */
+export function ilikePattern(column: SQLWrapper, pattern: string | SQL): SQL {
+  return sql`${column} ILIKE ${pattern} ESCAPE '\\'`;
+}
+
 /**
  * Build a case-insensitive `ILIKE` predicate whose right-hand pattern treats
  * the caller's user-supplied `value` literally: metacharacters are escaped
@@ -47,16 +67,7 @@ export type LikeWrap =
  * `column` may be a Drizzle column or any `sql` fragment.
  */
 export function ilikeEscaped(column: SQLWrapper, value: string, wrap: LikeWrap = 'contains'): SQL {
-  const escaped = escapeLikePattern(value);
-  const pattern =
-    wrap === 'prefix'
-      ? `${escaped}%`
-      : wrap === 'suffix'
-        ? `%${escaped}`
-        : wrap === 'contains'
-          ? `%${escaped}%`
-          : escaped;
-  return sql`${column} ILIKE ${pattern} ESCAPE '\\'`;
+  return ilikePattern(column, likePattern(value, wrap));
 }
 
 /**

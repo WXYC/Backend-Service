@@ -63,6 +63,18 @@ With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a whole-value match, 
 
 The quoted values are split into words and are not parsed again, so a quoted `OR` or `artist:` stays text. Exact names are still compared with the query as typed, which puts a name filed with the quote marks first. The fallbacks still see the quoted term, so they do not run.
 
+## Accents on the shared matcher
+
+With `CATALOG_SHARED_MATCHER_ENABLED` on, a name is found by whichever spelling is typed and whichever is filed (WXYC/Backend-Service#3931). This is a rule about which records match, so it holds for every term the matcher reads.
+
+<!-- @rule id=catalog-shared-matcher-accents enforced-by=tests/integration/library-query-shared-matcher-name-accents.spec.js added=2026-12-27 -->
+
+- **Accents are ignored in names, typed or filed.** Artist name, album title, label, alternate artist name, track titles and credits are compared with accents folded (`foldedText`, `shared/database/src/fold-text.ts`), for bare words, field terms, quoted terms and the terms under `NOT` alike. The typed spelling also matches everything it would without the fold. Under `relevance` the order is the one punctuation already has: a name equal to the typed text comes first, then a name equal once accents, punctuation and spaces are ignored, then the rest.
+
+Alias variants are not folded: a variant matches by similarity, or as a whole value, on the text as typed. The closest-spelling and other fallbacks are unchanged too. They run only when no name or track matches, so a search that accents alone had kept from a name now answers with the name and does not reach them.
+
+Names are stored as filed. The typed word is folded in the query, which reaches every name filed in ASCII. A record filed with any other character is also compared folded on its own side; no index or column marks these, so the matcher reads their ids and folded names once and keeps them until the catalog watermark is written again (`library-accented-records.service.ts`).
+
 ## The mechanic: quoting already retires it — do not strip, and do not sanitize
 
 Retiring `-` needs **no new code**, and both obvious implementations are wrong. What actually kills the operator is the builder quoting every token: `to_tsquery` then never sees a bare `-` in operator position, and when it re-lexes the quoted token it discards a leading `-` as a blank (`ts_debug('simple','-transient')` → `blank '-'` + `asciiword transient`). That is the same discard described above, and it is why #2709 produced a _required_ term instead of a preserved `!`. The operator is dead by construction.

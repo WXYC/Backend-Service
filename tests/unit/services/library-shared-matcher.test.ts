@@ -13,6 +13,13 @@ jest.mock('../../../apps/backend/services/library.service', () => ({
   runCatalogTrackSearchCascade: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
 }));
 
+// No record is accented unless a test says so: the read is a statement of its own, which would shift every count here.
+const readAccentedRecords = jest.fn<() => Promise<(typed: string) => string | undefined>>();
+readAccentedRecords.mockResolvedValue(() => undefined);
+jest.mock('../../../apps/backend/services/library-accented-records.service', () => ({
+  readAccentedRecords: () => readAccentedRecords(),
+}));
+
 type SpanLike = { setAttribute: jest.Mock; setAttributes: jest.Mock };
 type SpanOpts = { name: string; op: string; attributes?: Record<string, unknown> };
 const spanInstance: SpanLike = { setAttribute: jest.fn(), setAttributes: jest.fn() };
@@ -386,6 +393,38 @@ describe('shared catalog matcher', () => {
     });
   });
 
+  describe('flag on, accented records', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+      knownEnums();
+    });
+
+    const only = 'library.id = ANY({1,2}::int[])';
+
+    it.each(['Stereolab', 'artist:Stereolab', 'NOT "Juana Molina"', '!!!'])(
+      '%j folds the stored names of the accented records alone',
+      async (q) => {
+        readAccentedRecords.mockResolvedValueOnce(() => '{1,2}');
+        const [data] = await statementsFor(q);
+        const statement = data.replace(/\s+/g, ' ');
+
+        expect(statement).toContain(only);
+        expect(statement).toContain('"fold_artist_name"(library.');
+      }
+    );
+
+    it.each(['Stereolab', 'artist:Stereolab', '!!!'])(
+      '%j folds no name when no accented record can hold it',
+      async (q) => {
+        const [data] = await statementsFor(q);
+
+        expect(data).not.toContain('fold_artist_name');
+        expect(data).not.toContain('::int[]');
+      }
+    );
+  });
+
   describe('flag on, query syntax', () => {
     beforeEach(() => {
       process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
@@ -394,6 +433,10 @@ describe('shared catalog matcher', () => {
 
     const wordCtes = (sql: string): number => sql.match(/\bw\d+ AS MATERIALIZED/g)?.length ?? 0;
     const term = (column: string, pattern: string) => `library.${column} ILIKE ${pattern} ESCAPE '\\'`;
+    // What a text with a character outside ASCII is also compared as.
+    const foldOf = (text: string) =>
+      `translate(replace(replace(replace(normalize("wxyc_schema"."fold_artist_name"(${text}::text), NFC), 'ß', 'ss'), 'æ', 'ae'), 'œ', 'oe'), 'øłđ', 'old')`;
+    const spellings = (text: string) => (/^[ -~\t\n\r]*$/.test(text) ? [text] : [text, foldOf(text)]);
     const anyColumn = (pattern: string) =>
       `(${['artist_name', 'album_title', 'label'].map((c) => term(c, pattern)).join(' OR ')})`;
     const flat = async (q: string) => (await statementsFor(q))[0].replace(/\s+/g, ' ');
@@ -418,7 +461,13 @@ describe('shared catalog matcher', () => {
 
     describe('a bare field word with punctuation', () => {
       const wholeWords = (column: string, ...words: string[]) =>
-        `library.${column} ~* (^|[^[:alnum:]])${words.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
+        spellings(`(^|[^[:alnum:]])${words.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`)
+          .map((pattern) => `library.${column} ~* ${pattern}`)
+          .join(' OR ');
+      const terms = (column: string, pattern: string) =>
+        spellings(pattern)
+          .map((spelling) => term(column, spelling))
+          .join(' OR ');
 
       it.each([
         ['artist:You!', 'artist_name', 'You!', ['You']],
@@ -431,7 +480,7 @@ describe('shared catalog matcher', () => {
       ])('%j also matches its letters and digits as whole words', async (q, column, value, words) => {
         const data = await flat(q);
 
-        expect(data).toContain(`WHERE (${term(column, `%${value}%`)} OR ${wholeWords(column, ...words)}))`);
+        expect(data).toContain(`WHERE (${terms(column, `%${value}%`)} OR ${wholeWords(column, ...words)}))`);
       });
 
       it.each(['artist:Nilüfer', 'artist:!!!', 'artist:"You!"', '"You!"', 'NOT artist:You!', 'NOT label:Ping-Pong'])(
@@ -446,7 +495,7 @@ describe('shared catalog matcher', () => {
         const value = 'You!\u2764\ufe0f';
 
         expect(await flat(`artist:${value}`)).toContain(
-          `WHERE (${term('artist_name', `%${value}%`)} OR ${wholeWords('artist_name', 'You')}))`
+          `WHERE (${terms('artist_name', `%${value}%`)} OR ${wholeWords('artist_name', 'You')}))`
         );
       });
 
@@ -544,7 +593,11 @@ describe('shared catalog matcher', () => {
       const data = await flat(`Pratt NOT Back${space}Baby`);
 
       expect(wordCtes(data)).toBe(1);
-      expect(data).toContain(`${anyColumn(`%Back${space}Baby%`.replace(/\s+/g, ' '))} IS NOT TRUE`);
+      // A no-break space is outside ASCII, so that value is also compared folded.
+      const tests = spellings(`%Back${space}Baby%`).flatMap((pattern) =>
+        ['artist_name', 'album_title', 'label'].map((column) => term(column, pattern))
+      );
+      expect(data).toContain(`(${tests.join(' OR ')}) IS NOT TRUE`.replace(/\s+/g, ' '));
     });
 
     it('treats a query left with only ignored words as an empty one', async () => {
