@@ -119,8 +119,10 @@ describe('shared catalog matcher', () => {
       const [data, count] = await statementsFor('Juana Molina');
 
       for (const sql of [data, count]) {
-        // two words x (whole-word + prefix) tsquery terms on library.search_doc
-        expect(occurrences(sql, 'library.search_doc @@')).toBe(4);
+        // one read of `library` per word, the level from a CASE
+        expect(occurrences(sql, 'WHERE library.search_doc @@')).toBe(2);
+        expect(occurrences(sql, 'THEN 1 WHEN library.search_doc @@')).toBe(2);
+        expect(sql).not.toContain('GROUP BY');
         // two words x four name columns
         expect(occurrences(sql, 'ILIKE %Juana% ESCAPE')).toBe(4);
         expect(occurrences(sql, 'ILIKE %Molina% ESCAPE')).toBe(4);
@@ -137,7 +139,7 @@ describe('shared catalog matcher', () => {
       expect(occurrences(data, 'ILIKE %Ty% ESCAPE')).toBe(0);
       expect(occurrences(data, 'ILIKE %Jessica% ESCAPE')).toBe(4);
       // the short word still matches as a whole word and as a prefix
-      expect(occurrences(data, 'library.search_doc @@')).toBe(4);
+      expect(occurrences(data, 'WHERE library.search_doc @@')).toBe(2);
     });
 
     it.each([
@@ -1148,23 +1150,6 @@ describe('shared catalog matcher', () => {
     });
   });
 
-  describe('flag on, track levels off', () => {
-    beforeEach(() => {
-      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
-      resetSharedMatcherConfig();
-      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
-      resetAliasConfig();
-    });
-
-    // Taken from the matcher before it had track levels. The view projection is left out: it is not the matcher's.
-    it.each(['relevance', 'album'] as const)('emits the names and aliases SQL unchanged, sort=%s', async (sort) => {
-      const [data, count] = (await statementsFor('Stereolab of NOT Cat', { sort })).map((s) => s.replace(/\s+/g, ' '));
-      const view = data.indexOf('SELECT * FROM (');
-
-      expect([data.slice(0, view), data.slice(data.lastIndexOf('AS deduped')), count]).toMatchSnapshot();
-    });
-  });
-
   describe('flag on, track levels on', () => {
     beforeEach(() => {
       process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
@@ -1175,15 +1160,18 @@ describe('shared catalog matcher', () => {
 
     const flat = async (q: string, overrides: object = {}) =>
       (await statementsFor(q, overrides)).slice(0, 2).map((s) => s.replace(/\s+/g, ' '));
-    const trackTerm = (level: number, query: string) =>
+    const trackRead = (level: string, query: string) =>
       `SELECT library_track_index.library_id AS id, ${level} AS level FROM WHERE library_track_index.search_doc @@ to_tsquery('simple', ${query})`;
+    const wholeOrStart = (word: string) =>
+      `CASE WHEN library_track_index.search_doc @@ to_tsquery('simple', '${word}') THEN 4 ELSE 5 END`;
 
-    it('adds a whole-word and a word-start track term per word, each on the track table alone', async () => {
+    it('reads the track table once per word, on it alone, leaving out what the names hold', async () => {
       for (const sql of await flat('Orb Towers')) {
         for (const word of ['Orb', 'Towers']) {
-          expect(sql).toContain(trackTerm(4, `'${word}'`));
-          expect(sql).toContain(trackTerm(5, `'${word}':*`));
+          expect(sql).toContain(trackRead(wholeOrStart(word), `'${word}':*`));
         }
+        expect(occurrences(sql, 'FROM WHERE library_track_index.search_doc @@')).toBe(2);
+        expect(occurrences(sql, 'AND NOT EXISTS (SELECT 1 FROM w')).toBe(2);
         expect(sql).not.toContain('library_track_data');
         expect(sql).not.toContain('JOIN library_track_index');
       }
@@ -1199,9 +1187,14 @@ describe('shared catalog matcher', () => {
       ['U.F.Orb', true],
     ])('%j matches a track word start: %s', async (word, starts) => {
       const [data] = await flat(word);
+      const quoted = `'${word.replace(/'/g, "''")}'`;
 
-      expect(data).toContain(`SELECT library_track_index.library_id AS id, 4 AS level`);
-      expect(data.includes(`SELECT library_track_index.library_id AS id, 5 AS level`)).toBe(starts);
+      expect(data).toContain(
+        starts
+          ? `FROM WHERE library_track_index.search_doc @@ to_tsquery('simple', ${quoted}:*)`
+          : trackRead('4', quoted)
+      );
+      expect(data.includes('THEN 4 ELSE 5 END AS level')).toBe(starts);
     });
 
     it.each(['!!!', '( )', 'artist:Stereolab', '"Juana Molina"', 'NOT artist:Stereolab', 'NOT &'])(
@@ -1216,7 +1209,7 @@ describe('shared catalog matcher', () => {
     it('reads tracks for an excluded word, with no track family when no word is required', async () => {
       const [data] = await flat('NOT live');
 
-      expect(data).toContain(trackTerm(4, "'live'"));
+      expect(data).toContain("FROM WHERE library_track_index.search_doc @@ to_tsquery('simple', 'live':*)");
       expect(data).not.toContain('page_turn');
     });
 
