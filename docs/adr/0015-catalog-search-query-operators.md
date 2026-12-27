@@ -75,7 +75,7 @@ Alias variants are compared as filed, and only one direction is covered (WXYC/Ba
 
 <!-- @rule id=catalog-shared-matcher-accented-variant enforced-by=tests/integration/library-query-shared-matcher-name-accents.spec.js added=2026-12-27 -->
 
-- **An accented query is exactly a variant filed plain.** A variant matches as a whole value when it equals the text as typed or its fold, so `Hüsker Dü` finds the variant `Husker Du`, ranks its artist as it does for that spelling, and reports it in `matched_via_alias`. A variant filed with an accent is not found by the plain spelling: that needs the stored side folded. Similarity still compares the text as typed.
+- **An accented query is exactly a variant filed plain.** A variant matches as a whole value when it equals the text as typed or its fold, so `Hüsker Dü` finds the variant `Husker Du`, ranks its artist as it does for that spelling, and reports it in `matched_via_alias`. When the variant equal to the text as typed is filed too and matches, it is the one reported (a decomposed query counts its composed form as typed). A variant filed with an accent is not found by the plain spelling: that needs the stored side folded. Similarity still compares the text as typed.
 
 The closest-spelling and other fallbacks are unchanged too. They run only when no name or track matches, so a search that accents alone had kept from a name now answers with the name and does not reach them.
 
