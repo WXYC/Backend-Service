@@ -320,15 +320,16 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
     }
     await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
+    // A limit above the table's size keeps every match on the one page, whatever other specs leave behind.
     const queries = [
-      ...CASES.map(([, q]) => ({ q, levels: true })),
+      ...CASES.map(([, q]) => ({ q, levels: true, limit: 100000 })),
       { q: 'stereo', limit: 2 },
       { q: 'stereo', limit: 2, page: 1 },
       { q: 'stereo', limit: 2, page: 500 },
       { q: BARE, sort: 'plays', order: 'desc' },
       { q: BARE, sort: 'plays', order: 'desc', limit: 4 },
       { q: BARE, sort: 'plays', order: 'desc', limit: 4, page: 1 },
-      { q: 'juana', rotation_bins: ['S'] },
+      { q: 'juana', rotation_bins: ['S'], limit: 100000 },
     ];
     // The limit is above the table's size, so a NOT-only query returns every probe it keeps.
     const syntax = SYNTAX_CASES.map(([, q, , , params]) => ({ q, limit: 100000, ...params }));
@@ -543,10 +544,11 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       }
       await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
-      const queries = RELEVANCE.map(([, q]) => ({ q, sort: 'relevance' }));
+      // Both sorts must hold every match, or other specs' records push different ones off each page.
+      const queries = RELEVANCE.map(([, q]) => ({ q, sort: 'relevance', limit: 100000 }));
       relevance = search(queries, 'true');
       byPlays = search(
-        RELEVANCE.map(([, q]) => ({ q, sort: 'plays', order: 'desc' })),
+        RELEVANCE.map(([, q]) => ({ q, sort: 'plays', order: 'desc', limit: 100000 })),
         'true'
       );
       empty = search(
