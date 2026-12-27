@@ -603,6 +603,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['straight', "Don't Look Back"],
       ['curly', 'Don’t Look Back'],
       ['accented', 'Nilüfer Yanya'],
+      ['seventeen', 'a-b-c-d-e-f-g-h-i-j-k-l-m-n-o-p-q'],
       ['empty', null],
     ];
     const ALL = VALUES.map(([key]) => key);
@@ -622,6 +623,10 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['a straight apostrophe', (f) => `${f}Don't`, ['straight', 'curly']],
       ['a curly apostrophe', (f) => `${f}Don’t`, ['straight', 'curly']],
       ['an accented name', (f) => `${f}(NILÜFER-yanya),`, ['accented']],
+      ['an emoji with an invisible variation selector', (f) => `${f}You!\u2764\ufe0f`, ['inner', 'filed']],
+      ['16 runs, the most compared as whole words', (f) => `${f}a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p`, ['seventeen']],
+      ['17 runs match as typed only', (f) => `${f}a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q`, []],
+      ['17 runs as typed', (f) => `${f}a-b-c-d-e-f-g-h-i-j-k-l-m-n-o-p-q`, ['seventeen']],
       ['still part of a longer word', (f) => `${f}ng-Po`, ['hyphen']],
       ['an apostrophe left out is another word', (f) => `${f}Dont`, []],
       ['every term must hold', (f) => `${f}You! ${f}Yanya`, []],

@@ -75,14 +75,24 @@ const FLAT_COLUMNS: Record<CatalogField, Column> = {
 };
 
 /**
+ * The longest field word, and the most runs of letters and digits in one, that are also compared as whole words. A
+ * longer word keeps the substring test alone: the pattern's cost grows with both and nothing else limits `q`, so one
+ * word of a few thousand characters would use up the statement timeout. Real names stay far below them.
+ */
+const MAX_WHOLE_WORD_LENGTH = 64;
+const MAX_WHOLE_WORD_RUNS = 16;
+
+/**
  * The case-insensitive regular expression for a word's letters and digits as whole words, with any punctuation or
  * spaces between them and around them, so `You!` finds "You" but not "Bayou" and `Ping-Pong` finds "Ping Pong".
- * Undefined when it could find nothing the substring test does not: a word of only letters and digits, or one with
- * neither. The runs hold no regular expression syntax, so nothing needs escaping.
+ * Undefined when the word has no letter or digit, when it has nothing else (the substring test already finds all
+ * this would), or when it is over a cap. A run of combining marks alone, such as an emoji's variation selector, is
+ * no word. The runs hold no regular expression syntax, so nothing needs escaping.
  */
 function wholeWordsPattern(word: string): string | undefined {
-  const runs = word.match(/[\p{L}\p{M}\p{N}]+/gu);
-  if (!runs || runs[0] === word || !/[\p{L}\p{N}]/u.test(word)) return undefined;
+  if (word.length > MAX_WHOLE_WORD_LENGTH) return undefined;
+  const runs = word.match(/[\p{L}\p{M}\p{N}]+/gu)?.filter((run) => /[\p{L}\p{N}]/u.test(run)) ?? [];
+  if (runs.length === 0 || runs.length > MAX_WHOLE_WORD_RUNS || runs[0] === word) return undefined;
   return `(^|[^[:alnum:]])${runs.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
 }
 
@@ -91,7 +101,9 @@ function termPredicate({ field, value, exact, negated }: SearchCondition<Catalog
   const tests = columns.map((column) => ilikeEscaped(column, value, exact ? 'exact' : 'contains'));
   // A negated or quoted term keeps to the text as typed: the wider test would also exclude more.
   const pattern = exact || negated ? undefined : wholeWordsPattern(value);
-  // `~*`, not a `tsvector` test: it can use the trigram indexes, and the tokenizer keeps "AC/DC" as one word.
+  // `~*`, not a `tsvector` test: the tokenizer keeps "AC/DC" and "R.E.M." as one word each. The trigram indexes serve
+  // it only when some run gives them trigrams; when every run has one or two characters (`R&B`, `of,`), or is CJK,
+  // the column is read in full.
   if (pattern) tests.push(...columns.map((column) => sql`${column} ~* ${pattern}`));
   const match = sql`(${sql.join(tests, sql` OR `)})`;
   // `label` and `artist_name` are nullable: `NOT (NULL)` would drop those records, `IS NOT TRUE` keeps them.
