@@ -307,7 +307,7 @@ describe('shared catalog matcher alias family', () => {
     expect(off[1]).toEqual({ total: 0, rows: [] });
   });
 
-  // [rule, page size, names, aliases, tracks, the first page's share of each]
+  // [rule, page size, names, aliases, tracks, the first page's share of each, exact names (0 when left out)]
   const SHARES = [
     ['the worked case', 50, 10, 20, 30, [10, 20, 20]],
     ['names fill the page', 50, 100, 20, 30, [40, 5, 5]],
@@ -317,13 +317,20 @@ describe('shared catalog matcher alias family', () => {
     ['n under 10', 9, 100, 5, 5, [9, 0, 0]],
     ['N = 0', 25, 0, 100, 100, [0, 23, 2]],
     ['empty', 50, 0, 0, 0, [0, 0, 0]],
+    ['few exact names keep five and five', 50, 100, 20, 30, [40, 5, 5], 40],
+    ['exact names come before the reserves', 50, 100, 20, 30, [44, 3, 3], 44],
+    ['an odd place goes to aliases', 50, 100, 20, 30, [49, 1, 0], 49],
+    ['with no alias, tracks take what is left', 50, 100, 0, 30, [47, 0, 3], 47],
+    ['with no track, aliases take what is left', 50, 100, 20, 0, [47, 3, 0], 47],
+    ['one track leaves the rest to aliases', 50, 100, 20, 1, [44, 5, 1], 44],
+    ['more exact names than the page', 50, 100, 20, 30, [50, 0, 0], 60],
   ];
 
   describe('first-page shares', () => {
     let shares;
 
     beforeAll(() => {
-      shares = run({ shares: SHARES.map(([, ...row]) => row.slice(0, 4)) }).shares;
+      shares = run({ shares: SHARES.map(([, ...row]) => [...row.slice(0, 4), row[5] ?? 0]) }).shares;
     }, 200000);
 
     test.each(SHARES.map((row, index) => [row[0], row[5], index]))('%s: %j', (_rule, expected, index) => {
