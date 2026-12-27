@@ -1,0 +1,75 @@
+/**
+ * The shared catalog matcher's second pass for a mixed quoted query, against Postgres: names filed with quote marks
+ * inside them are found, and a quoted query that matches something, or is entirely quoted, keeps its first answer.
+ */
+const { getTestDb } = require('../utils/db');
+const { runTsxDriver } = require('../utils/run-tsx-driver');
+
+const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
+const ROCK = 11;
+const CD = 1;
+
+// [key, artist, album]
+const PROBES = [
+  ['quartet', 'Eddie Lockjaw Davis Quartet', 'Hearin Lockjaw'],
+  ['filed', 'Eddie "Lockjaw" Davis', 'Cookbook'],
+  ['moon', 'Cat Power', 'Moon Pix'],
+];
+
+// [rule, flag, query, expected probes in result order]
+const CASES = [
+  ['finds a name filed with quote marks, exact name first', 'true', 'Eddie "Lockjaw" Davis', ['filed', 'quartet']],
+  ['an entirely quoted query is not searched again', 'true', '"Lockjaw"', []],
+  ['a mixed query that matches keeps its whole-value term', 'true', 'cat "Moon Pix"', ['moon']],
+  ['flag off is unchanged', 'false', 'Eddie "Lockjaw" Davis', []],
+];
+
+describe('shared catalog matcher, quote marks inside names', () => {
+  const sql = getTestDb();
+  const artistIds = [];
+  const ids = {};
+  const answers = {};
+
+  beforeAll(async () => {
+    for (const [index, [key, artist, album]] of PROBES.entries()) {
+      const [row] = await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".artists (artist_name, alphabetical_name, code_letters)
+         VALUES ($1, $1, 'ZP') RETURNING id`,
+        [artist]
+      );
+      artistIds.push(row.id);
+      await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+         VALUES ($1, $2, $3)`,
+        [row.id, ROCK, 1900 + index]
+      );
+      const [record] = await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".library (artist_id, genre_id, format_id, album_title, code_number, artist_name)
+         VALUES ($1, $2, $3, $4, 1, $5) RETURNING id`,
+        [row.id, ROCK, CD, album, artist]
+      );
+      ids[key] = record.id;
+    }
+    for (const flag of ['true', 'false']) {
+      const cases = CASES.filter(([, caseFlag]) => caseFlag === flag);
+      const results = runTsxDriver(
+        'tests/utils/run-shared-matcher-search.ts',
+        [JSON.stringify(cases.map(([, , q]) => ({ q, sort: 'relevance' })))],
+        { marker: 'SEARCH_RESULT', timeoutMs: 120000, env: { CATALOG_SHARED_MATCHER_ENABLED: flag } }
+      );
+      cases.forEach(([rule], index) => (answers[rule] = results[index]));
+    }
+  }, 300000);
+
+  afterAll(async () => {
+    await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(Object.values(ids))}`;
+    await sql`DELETE FROM ${sql(SCHEMA)}.genre_artist_crossreference WHERE artist_id IN ${sql(artistIds)}`;
+    await sql`DELETE FROM ${sql(SCHEMA)}.artists WHERE id IN ${sql(artistIds)}`;
+  });
+
+  test.each(CASES)('%s (flag %s): %j', (rule, _flag, _q, expected) => {
+    const byId = new Map(Object.entries(ids).map(([key, id]) => [id, key]));
+
+    expect(answers[rule].rows.map((row) => byId.get(row.id)).filter(Boolean)).toEqual(expected);
+  });
+});
