@@ -8,7 +8,7 @@
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1. A query with no letter or digit has no
  *      word: each of its terms is a substring of a name or the label, on level 1.
- *   2. Filter, order, page and count on `library`. A sort reorders records within a level, never across levels.
+ *   2. Filter, order, page and count on `library`, in one statement: each row of the page carries the counts. A sort reorders records within a level, never across levels.
  *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}), and for a query of bare words
  *      it puts names equal to the whole query ahead of everything, the level included (see {@link nameGroup}).
  *   3. Project: `library_artist_view` joins the page's rows only.
@@ -665,14 +665,15 @@ export async function searchFlatFirst(
           ORDER BY ${order}, page_id ASC LIMIT ${reach}) AS head)`;
     page = sql`WITH ranked AS MATERIALIZED (
         SELECT ${library.id} AS page_id, ${pageLevel} AS page_level, ${family} AS page_family,
-               ${columns}
+               matched.level IS NOT NULL AS page_named, ${columns}
         ${from(playsJoin)}
       ), sizes AS (
-        SELECT COUNT(*) FILTER (WHERE page_family = 0) AS name_count,
-               COUNT(*) FILTER (WHERE page_family = 1) AS alias_count${
+        SELECT COUNT(*) FILTER (WHERE page_named)::int AS found_count,
+               COUNT(*) FILTER (WHERE page_family = 0)::int AS name_count,
+               COUNT(*) FILTER (WHERE page_family = 1)::int AS alias_count${
                  trackFamily
                    ? sql`,
-               COUNT(*) FILTER (WHERE page_family = 2) AS track_count`
+               COUNT(*) FILTER (WHERE page_family = 2)::int AS track_count`
                    : sql``
                }
         FROM ranked
@@ -680,11 +681,13 @@ export async function searchFlatFirst(
       SELECT heads.*, CASE WHEN page_rank <= CASE page_family WHEN 0 THEN ${nameShare}${
         trackFamily ? sql` WHEN 1 THEN ${aliasShare} ELSE ${trackShare}` : sql` ELSE ${aliasShare}`
       } END
-        THEN 0 ELSE 1 END AS page_turn
+        THEN 0 ELSE 1 END AS page_turn,
+        name_count + alias_count${trackFamily ? sql` + track_count` : sql``} AS page_total, found_count AS page_found
       FROM (${head(0)} UNION ALL ${head(1)}${trackFamily ? sql` UNION ALL ${head(2)}` : sql``}) AS heads CROSS JOIN sizes`;
   } else {
+    // With one family every record is a name or track match.
     page = sql`SELECT ${library.id} AS page_id, matched.level AS page_level,
-             ${columns}
+             ${columns}, COUNT(*) OVER ()::int AS page_total, COUNT(*) OVER ()::int AS page_found
       ${from(playsJoin)}`;
   }
 
@@ -705,12 +708,16 @@ export async function searchFlatFirst(
     ) AS deduped
     ORDER BY ${position}, id ASC
   `;
+  const rows = (await db.execute(dataQuery)) as unknown as { page_total: number; page_found: number }[];
+  if (rows.length > 0) return { rows, total: rows[0].page_total, found: rows[0].page_found };
+  // Every page row carries the counts, so only an empty page past the first needs them read: on the first, an empty
+  // page is an empty answer.
+  if (params.page === 0) return { rows, total: 0, found: 0 };
+
   const nameCount = variants ? sql`, COUNT(matched.level)::int AS found` : sql``;
   const countQuery = sql`${matchedCte(branches, { alias: variants, tracks, trackFamily })} SELECT COUNT(*)::int AS total${nameCount} ${from(sql``)}`;
-
-  const [rows, countRows] = await Promise.all([db.execute(dataQuery), db.execute(countQuery)]);
-  const counts = (countRows as unknown as { total: number; found?: number }[])[0];
+  const [counts] = (await db.execute(countQuery)) as unknown as { total: number; found?: number }[];
   const total = counts?.total ?? 0;
   // With no alias family, every record is a name or track match.
-  return { rows: rows as unknown as unknown[], total, found: counts?.found ?? total };
+  return { rows, total, found: counts?.found ?? total };
 }
