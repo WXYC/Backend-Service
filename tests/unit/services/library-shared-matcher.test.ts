@@ -1028,14 +1028,15 @@ describe('shared catalog matcher', () => {
     async function passes(
       q: string,
       counts: { total: number; found?: number }[],
-      sort: 'album' | 'relevance' = 'album'
+      sort: 'album' | 'relevance' = 'album',
+      page = 0
     ) {
       execute.mockReset();
       let pass = 0;
       execute.mockImplementation((query) =>
         Promise.resolve(renderSql(query).includes('AS total') ? [counts[pass++] ?? { total: 0 }] : [])
       );
-      const answer = await searchLibrary({ ...BASE, q, sort });
+      const answer = await searchLibrary({ ...BASE, q, sort, page });
       const statements = execute.mock.calls.map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
       return { answer, statements, data: statements.filter((s) => !s.includes('AS total')) };
     }
@@ -1079,6 +1080,24 @@ describe('shared catalog matcher', () => {
 
       expect(data).toHaveLength(2);
       expect(answer.total).toBe(2);
+    });
+
+    it.each([0, 1])(
+      'keeps alias records the second pass finds when the first answer is empty (page %i)',
+      async (page) => {
+        const { answer, data } = await passes('cat "Moon Pix"', [{ total: 0 }, { total: 5, found: 0 }], 'album', page);
+
+        expect(data).toHaveLength(2);
+        expect(answer.total).toBe(5);
+        expect(data[1]).toContain(`OFFSET ${page * BASE.limit}`);
+      }
+    );
+
+    it('runs no second pass when the quoted values leave no word', async () => {
+      const { answer, statements } = await passes('" " \t " "', [{ total: 0 }]);
+
+      expect(statements.filter((s) => s.includes('AS total'))).toHaveLength(1);
+      expect(answer).toEqual({ results: [], total: 0 });
     });
 
     it.each([
