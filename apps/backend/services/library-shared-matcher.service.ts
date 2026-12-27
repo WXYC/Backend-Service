@@ -25,7 +25,7 @@
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
  * 3 names substring (those three plus label; see {@link wordMatches} for which words qualify), and, behind
  * `CATALOG_TRACK_INDEX_MATCH_ENABLED`, 4 tracks whole word and 5 tracks prefix (`library_track_index.search_doc`:
- * titles and credits).
+ * titles and credits). The track levels ignore accents (see `foldedText`); the name levels do not.
  *
  * A record on level 4 or 5 is in the third family, tracks, unless an alias variant brings it in too: then it is an
  * alias match, or under `relevance` with an exact variant, one of the names. Either way the page's copy of it gets
@@ -45,6 +45,7 @@ import {
   album_plays,
   artist_search_alias,
   library_track_index,
+  foldedTerm,
 } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 import { readTrackHints } from './library-track-hints.service.js';
@@ -328,6 +329,10 @@ const trackQuery = (word: string): string =>
 
 const holds = (column: Column, query: string): SQL => sql`${column} @@ to_tsquery('simple', ${query})`;
 
+/** {@link holds} on the track table, whose text is stored accent folded. */
+const holdsTrack = (query: string): SQL =>
+  sql`${library_track_index.search_doc} @@ to_tsquery('simple', ${foldedTerm(query)})`;
+
 /** The predicates on `library` under any of which a record's names hold a word, at level 1, 2 or 3. */
 function nameTerms(word: string): SQL[] {
   const terms = [holds(library.search_doc, `${toLexeme(word)}:*`)];
@@ -364,12 +369,11 @@ function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL, scor
   const names = sql`SELECT ${library.id}, ${chained(level)} AS level${scores} FROM ${library}${join(library.id)} WHERE ${sql.join(terms, sql` OR `)}`;
   if (!tracks) return sql`${name} AS MATERIALIZED (${names})`;
 
-  const trackDoc = library_track_index.search_doc;
   const query = trackQuery(word);
-  const trackLevel = query === lexeme ? sql`4` : sql`CASE WHEN ${holds(trackDoc, lexeme)} THEN 4 ELSE 5 END`;
+  const trackLevel = query === lexeme ? sql`4` : sql`CASE WHEN ${holdsTrack(lexeme)} THEN 4 ELSE 5 END`;
   const namesCte = sql`${name}n`;
   return sql`${namesCte} AS MATERIALIZED (${names}), ${name} AS MATERIALIZED (SELECT * FROM ${namesCte}
-    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level${scored ? sql`, 0, 0` : sql``} FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holds(trackDoc, query)}
+    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level${scored ? sql`, 0, 0` : sql``} FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holdsTrack(query)}
     AND NOT EXISTS (SELECT 1 FROM ${namesCte} WHERE ${namesCte}.id = ${library_track_index.library_id}))`;
 }
 

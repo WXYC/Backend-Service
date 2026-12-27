@@ -230,7 +230,7 @@ const CASES = [
   ['a record its names alone match has none', 'zhtitle', 'byName', null],
   ['a negated word gives none', 'zhkept NOT zhabsent', 'negated', [['Zhkept', '1', null]]],
   ['a two-letter word names whole words only', 'zhpath to', 'shortWord', [['Zhpath to', '1', null]]],
-  ['ASCII case and punctuation are ignored, and accents count', 'ZHABlók', 'accent', [['(Zhablók)', '1', null]]],
+  ['case, accents and punctuation are ignored', 'ZHABlok', 'accent', [['(Zhablók)', '1', null]]],
   ['a credit counts as the index counts it', 'zhguest', 'creditOnly', [['Untitled', '1', 'Zhguest']]],
   ['an alias record a track matches too', 'zhalvary', 'aliasAndTrack', [['Zhalvary', '1', null]]],
 ];
@@ -295,7 +295,8 @@ describe('shared catalog matcher track hints', () => {
         VALUES (${row.id}, ${source}, ${sql.json(tracks)}, 'probe')`;
       // Titles and credits space joined, with no gap between them and `<` blanked: as a record indexed with no gap is.
       await sql.unsafe(
-        `INSERT INTO "${SCHEMA}".library_track_index (library_id, search_doc) VALUES ($1, to_tsvector('simple', $2))`,
+        `INSERT INTO "${SCHEMA}".library_track_index (library_id, search_doc)
+         VALUES ($1, to_tsvector('simple', "${SCHEMA}".fold_artist_name($2)))`,
         [
           row.id,
           tracks

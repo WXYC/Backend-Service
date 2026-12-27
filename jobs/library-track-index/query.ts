@@ -14,6 +14,7 @@ import {
   album_metadata,
   compilation_track_artist,
   db,
+  foldedText,
   library,
   library_track_data,
   library_track_index,
@@ -162,10 +163,13 @@ const GAP_WORD = 'xqzj';
  *
  * Repeats change no `@@` match and use up word positions, so nothing may rank on
  * `search_doc` while they are left out. A change here does not rebuild stored rows.
+ *
+ * The text is accent folded in SQL ({@link foldedText}) as it is indexed. `≮` is blanked
+ * here too, since that fold makes it a `<`.
  */
 export const searchText = (tracks: TrackRow['tracks']): string =>
   [...new Set(tracks.flatMap((track) => [track.title, ...track.artist_credits]))]
-    .map((piece) => piece.replaceAll('<', ' '))
+    .map((piece) => piece.replace(/[<≮]/g, ' '))
     .join(` ${GAP_WORD} `);
 
 /** {@link searchText} cut to the cap, less any part of a gap word the cut left, which would be indexed. */
@@ -227,7 +231,7 @@ export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[], f
       .values(
         present.map(({ library_id, tracks }) => ({
           library_id,
-          search_doc: sql`ts_delete(to_tsvector('simple', ${cappedSearchText(tracks)}), ${GAP_WORD}::text)`,
+          search_doc: sql`ts_delete(to_tsvector('simple', ${foldedText(sql`${cappedSearchText(tracks)}::text`)}), ${GAP_WORD}::text)`,
         }))
       )
       .onConflictDoUpdate({ target: library_track_index.library_id, set: { search_doc: sql`excluded.search_doc` } });

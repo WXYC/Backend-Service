@@ -462,7 +462,10 @@ const searchDoc = (id: number) => {
   const doc = stored.library_track_index.get(id)?.search_doc as { sql: string[]; values: unknown[] };
   expect(doc.sql.join('?')).toBe("ts_delete(to_tsvector('simple', ?), ?::text)");
   expect(doc.values[1]).toBe('xqzj');
-  return doc.values[0];
+  // The text goes through the accent fold, cast to `text`, on its way in.
+  const folded = doc.values[0] as { sql: string[]; values: { values: unknown[] }[] };
+  expect(folded.sql.join('?')).toContain('normalize(');
+  return folded.values[1].values[0];
 };
 
 /** Titles and credits as the job hands them to `to_tsvector`, a gap word between each two. */

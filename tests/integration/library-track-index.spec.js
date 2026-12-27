@@ -72,6 +72,11 @@ const CHILDREN = {
 beforeAll(async () => {
   const sql = getTestDb();
   await sql.unsafe(`CREATE SCHEMA "${SCHEMA}"`);
+  // The writer folds with this function, in its own schema.
+  const [{ definition }] = await sql.unsafe(
+    `SELECT pg_get_functiondef('"${SHARED_SCHEMA}".fold_artist_name(text)'::regprocedure) AS definition`
+  );
+  await sql.unsafe(definition.replace(/FUNCTION \S+?\.fold_artist_name/, `FUNCTION "${SCHEMA}".fold_artist_name`));
   for (const table of ['library', ...Object.keys(CHILDREN)]) {
     await sql.unsafe(`CREATE TABLE "${SCHEMA}".${table} (LIKE "${SHARED_SCHEMA}".${table} INCLUDING ALL)`);
   }
