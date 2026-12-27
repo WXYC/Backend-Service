@@ -5,6 +5,7 @@
  * spawns a small driver in `tests/utils/` instead (`run-catalog-export-flag-reconcile.ts`,
  * `run-concerts-resolve-artist-id.ts`). The child binds to the same test database as the spec. `@wxyc/database` logs
  * on import, so the driver prints its payload on one `<MARKER>:<json>` line, and this helper returns that JSON parsed.
+ * A driver ends through `runDriver` (`run-driver.ts`), so that a large payload is written in full before it exits.
  */
 
 const path = require('path');
@@ -34,6 +35,8 @@ function runTsxDriver(driver, args, { marker, timeoutMs, env = {} }) {
     },
     cwd: REPO_ROOT,
     encoding: 'utf8',
+    // The default of 1 MiB fails a large answer with ENOBUFS.
+    maxBuffer: 64 * 1024 * 1024,
     timeout: timeoutMs,
   });
   const match = output.match(new RegExp(`^${marker}:(.*)$`, 'm'));

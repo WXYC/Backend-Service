@@ -14,6 +14,7 @@
 import { closeDatabaseConnection } from '@wxyc/database';
 import { resolveArtistId } from '../../jobs/concerts-artist-resolver/query.js';
 import type { ResolveOutcome } from '../../jobs/concerts-artist-resolver/orchestrate.js';
+import { runDriver } from './run-driver.js';
 
 const main = async (): Promise<void> => {
   const arg = process.argv[2];
@@ -30,10 +31,4 @@ const main = async (): Promise<void> => {
   await closeDatabaseConnection();
 };
 
-main().then(
-  () => process.exit(0),
-  (err) => {
-    console.error(err);
-    process.exit(1);
-  }
-);
+runDriver(main);
