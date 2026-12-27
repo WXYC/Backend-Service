@@ -12,6 +12,10 @@ jest.mock('@wxyc/lml-client', () => ({
   ...jest.requireActual<object>('@wxyc/lml-client'),
   lookupBySong: mockLookupBySong,
 }));
+const mockCapture = jest.fn<(message: unknown) => void>();
+jest.mock('../../../apps/backend/utils/posthog', () => ({
+  getServicesPostHogClient: () => ({ capture: mockCapture }),
+}));
 jest.mock('../../../apps/backend/services/library-artist-name-assertion.service', () => ({
   checkLibraryArtistNameHealth: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));
@@ -85,6 +89,7 @@ beforeEach(() => {
   execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
   mockLookupBySong.mockReset();
   mockLookupBySong.mockResolvedValue({ results: [] });
+  mockCapture.mockReset();
   db.select.mockReturnValue({
     from: jest.fn(() => ({ where: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]) })),
   });
@@ -230,5 +235,145 @@ describe('the compilation step', () => {
     expect(statementOf('compilation')).toMatch(
       /DENSE_RANK\(\) OVER \(ORDER BY COALESCE\(.*plays.*, 0\) DESC, .*id.*\) AS library_rank/
     );
+  });
+});
+
+describe('the LML fallback event', () => {
+  /** LML names these records, and the catalog holds each one. */
+  const lmlFinds = (ids: number[], overrides: Record<number, Record<string, unknown>> = {}) => {
+    mockLookupBySong.mockResolvedValue({ results: ids.map((id) => ({ library_item: { id } })) });
+    db.select.mockImplementation((projection: Record<string, unknown>) => {
+      const rows =
+        'library_id' in projection || 'album_id' in projection
+          ? []
+          : ids.map((id) => row(id, { legacy_release_id: id, ...overrides[id] }));
+      const chain = {
+        from: () => chain,
+        innerJoin: () => chain,
+        leftJoin: () => chain,
+        where: () => chain,
+        limit: () => chain,
+        then: (resolve: (value: unknown) => unknown) => Promise.resolve(rows).then(resolve),
+      };
+      return chain;
+    });
+  };
+  const event = (properties: Record<string, unknown>) => ({
+    distinctId: 'backend',
+    event: 'catalog_search_lml_fallback',
+    properties: {
+      endpoint: 'query',
+      returned_rows: false,
+      row_count: 0,
+      new_row_count: 0,
+      word_count: 1,
+      failed: false,
+      cache_hit: false,
+      $process_person_profile: false,
+      ...properties,
+    },
+  });
+  const events = () => mockCapture.mock.calls.map(([message]) => message);
+
+  it.each([
+    ['query', modern],
+    ['library', classic],
+  ] as const)('is sent once from %s, with counts and no query text', async (endpoint, search) => {
+    lmlFinds([7, 8]);
+
+    await search('zorbolan quuxly');
+
+    expect(events()).toEqual([event({ endpoint, returned_rows: true, row_count: 2, new_row_count: 2, word_count: 2 })]);
+  });
+
+  it('is sent when LML finds nothing', async () => {
+    await modern('zorbolan');
+
+    expect(events()).toEqual([event({})]);
+  });
+
+  it.each<[string, Partial<Record<Step, object[]>>]>([
+    ['a level', { match: matched }],
+    ['fuzzy', { fuzzy: [row(2)] }],
+    ['a compilation credit', { compilation: compiled }],
+  ])('is not sent when %s finds rows', async (_label, rows) => {
+    found = rows;
+
+    await modern('zorbolan');
+
+    expect(events()).toEqual([]);
+  });
+
+  it.each([
+    ['the shared matcher', 'CATALOG_SHARED_MATCHER_ENABLED', 1],
+    ['LML track search', 'CATALOG_TRACK_SEARCH_DISCOGS_ENABLED', 0],
+  ])('is not sent with %s off', async (_label, flag, lookups) => {
+    process.env[flag] = 'false';
+    resetAll();
+
+    await modern('zorbolan');
+
+    expect(mockLookupBySong).toHaveBeenCalledTimes(lookups);
+    expect(events()).toEqual([]);
+  });
+
+  it('says when the answer came from the cache', async () => {
+    lmlFinds([7]);
+
+    await modern('zorbolan');
+    await modern('zorbolan');
+
+    const counts = { returned_rows: true, row_count: 1, new_row_count: 1 };
+    expect(mockLookupBySong).toHaveBeenCalledTimes(1);
+    expect(events()).toEqual([event(counts), event({ ...counts, cache_hit: true })]);
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['throws', () => Promise.reject(new Error('LML unavailable'))],
+    ['times out', () => Promise.resolve({ results: [], timeout: true })],
+    ['replies degraded', () => Promise.resolve({ results: [], degraded: true, degraded_reason: 'deadline_exceeded' })],
+    ['is not asked, its breaker open', () => Promise.resolve({ results: [], outcome: 'shed_breaker_open' })],
+  ])('says it failed when LML %s, and the response is unchanged', async (_label, reply) => {
+    mockLookupBySong.mockImplementation(reply);
+
+    expect(await modern('zorbolan')).toEqual([]);
+    expect(events()).toEqual([event({ failed: true })]);
+  });
+
+  it('is not sent for a later page', async () => {
+    lmlFinds([7]);
+
+    await modern('zorbolan', { page: 1 });
+
+    expect(mockLookupBySong).toHaveBeenCalledTimes(1);
+    expect(events()).toEqual([]);
+  });
+
+  it('does not count as new a record an alias also matched', async () => {
+    process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+    resetAliasConfig();
+    found = { match: [row(7, { page_total: 1, page_found: 0, page_family: 1 })] };
+    lmlFinds([7, 8]);
+
+    expect((await modern('zorbolan')).map((result) => result.id)).toEqual([7, 8]);
+    expect(events()).toEqual([event({ returned_rows: true, row_count: 2, new_row_count: 1 })]);
+  });
+
+  it('does not count as new a row the filters drop', async () => {
+    lmlFinds([7, 8], { 8: { on_streaming: false } });
+
+    await modern('zorbolan', { on_streaming: true });
+
+    expect(events()).toEqual([event({ returned_rows: true, row_count: 2, new_row_count: 1 })]);
+  });
+
+  it('never changes the response, even when the capture throws', async () => {
+    lmlFinds([7]);
+    mockCapture.mockImplementation(() => {
+      throw new Error('PostHog down');
+    });
+
+    expect((await modern('zorbolan')).map((result) => result.id)).toEqual([7]);
+    expect(mockCapture).toHaveBeenCalledTimes(1);
   });
 });

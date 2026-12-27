@@ -21,6 +21,7 @@ import {
   runCatalogTrackSearchCascade,
   searchLibraryByTrigramBoth,
   type CatalogFallback,
+  type LmlFallbackRun,
   type TaggedLibraryViewEntry,
 } from './library.service.js';
 import { buildCard, type RotationCardWire } from '../utils/rotation-card.js';
@@ -29,6 +30,7 @@ import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearc
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
 import { fallbackFilter, planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
 import { checkLibraryArtistNameHealth } from './library-artist-name-assertion.service.js';
+import { getServicesPostHogClient } from '../utils/posthog.js';
 import WxycError from '../utils/error.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
 import { hasAlphanumeric } from '../utils/text-query.js';
@@ -361,6 +363,8 @@ type RowFormat<T extends SortableRow> = {
   fromCascade: (row: TaggedLibraryViewEntry) => T;
   /** Whether a query that leaves no term is answered with the browse page. */
   browses: boolean;
+  /** The endpoint, as telemetry names it. */
+  endpoint: 'library' | 'query';
 };
 
 /**
@@ -727,10 +731,27 @@ async function withFallbacks<T extends SortableRow>(
   format: RowFormat<T>,
   whole: () => Promise<FlatAliasRow[]>
 ): Promise<{ results: T[]; total: number } | undefined> {
-  const cascade = await runFallbacks(params, conditions, format);
+  let lml: LmlFallbackRun | undefined;
+  const cascade = await runFallbacks(params, conditions, format, (run) => {
+    lml = run;
+  });
+  const rows = cascade.length > 0 ? await whole() : [];
+  // Later pages run the chain again for the same search, so only the first is counted.
+  if (lml && params.page === 0) {
+    // With no name or track match, every row of `whole` is an alias match. When LML ran, `cascade` holds its rows.
+    const aliasIds = new Set(rows.map((row) => row.id));
+    captureLmlFallback({
+      endpoint: format.endpoint,
+      returned_rows: lml.rowCount > 0,
+      row_count: lml.rowCount,
+      new_row_count: cascade.filter((row) => !aliasIds.has(row.id)).length,
+      word_count: conditions.length,
+      failed: lml.failed,
+      cache_hit: lml.cacheHit,
+    });
+  }
   if (cascade.length === 0) return undefined;
 
-  const rows = await whole();
   const fallbackById = new Map(cascade.map((row) => [row.id, row]));
   const exact = rows
     .filter((row) => row.page_family === 0)
@@ -753,6 +774,19 @@ async function withFallbacks<T extends SortableRow>(
   return { results: merged.slice(offset, offset + params.limit), total: merged.length };
 }
 
+/** Record a run of the chain's LML step. Closed values and numbers only; never throws, and is not awaited. */
+function captureLmlFallback(properties: Record<string, string | number | boolean>): void {
+  try {
+    getServicesPostHogClient()?.capture({
+      distinctId: 'backend',
+      event: 'catalog_search_lml_fallback',
+      properties: { ...properties, $process_person_profile: false },
+    });
+  } catch (error) {
+    console.warn('Failed to emit LML fallback telemetry:', (error as Error).message);
+  }
+}
+
 /**
  * The shared matcher's fallbacks, each run only when the one before it has no row: fuzzy (closest spelling), then
  * compilation track credits, then LML. They serve bare words only, and never a request for missing records. At most
@@ -762,7 +796,8 @@ async function withFallbacks<T extends SortableRow>(
 async function runFallbacks<T extends SortableRow>(
   params: LibraryQueryParams,
   conditions: SearchCondition<CatalogField>[],
-  format: RowFormat<T>
+  format: RowFormat<T>,
+  onLml: CatalogFallback['onLml']
 ): Promise<T[]> {
   if (params.missing === true || !isBareWordQuery(conditions)) return [];
   const q = params.q.trim();
@@ -775,7 +810,7 @@ async function runFallbacks<T extends SortableRow>(
       return params.sort === 'relevance' ? rows : sortAlbumRows(rows, params);
     }
   }
-  return passesCascadeGate(q, conditions) ? runCascade(params, q, format, catalog) : [];
+  return passesCascadeGate(q, conditions) ? runCascade(params, q, format, { ...catalog, onLml }) : [];
 }
 
 /** The compilation and LML arms. `catalog` is set for the shared matcher's chain. */
@@ -1131,6 +1166,7 @@ const QUERY_ROW_FORMAT: RowFormat<AlbumSearchResultRow> = {
   fromRaw: toAlbumSearchResultRow,
   fromCascade: taggedRowToAlbumSearchResultRow,
   browses: true,
+  endpoint: 'query',
 };
 
 const VIEW_ROW_FORMAT: RowFormat<TaggedLibraryViewEntry> = {
@@ -1140,6 +1176,7 @@ const VIEW_ROW_FORMAT: RowFormat<TaggedLibraryViewEntry> = {
   // A fallback row is already a view row. Copied, because its `plays` is rewritten.
   fromCascade: (row) => ({ ...row }),
   browses: false,
+  endpoint: 'library',
 };
 
 function buildWhereClause(conditions: SearchCondition<CatalogField>[]): SQL | null {
