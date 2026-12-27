@@ -44,6 +44,7 @@ const RECORDS = {
   ampersand: ['Stereolab', 'Zq Ampersand', [song('Zqampa & Zqampo')]],
   ampersandName: ['Zqnrock & Zqnroll', 'Zq Ampersand Name'],
   bangsName: ['!!!', 'Zq Louden'],
+  angled: ['Stereolab', 'Zq Angled', [song('<Zqinterlude>')]],
   variantOne: ['Zqvariant Holder', 'Zq Variant One'],
   variantTwo: ['Zqvariant Holder', 'Zq Variant Two'],
   variantSong: ['Stereolab', 'Zq Variant Song', [song('Zeddie Lockjawz Davisz')]],
@@ -65,6 +66,33 @@ const UNREAD = [
   ['an HTML entity', '&amp;'],
   ['a lone quote mark', '"'],
 ];
+
+// Characters with no letter or digit that draw nothing on their own. The accent fold strips some of them entirely.
+const INVISIBLE = [
+  ['a combining acute', '\u0301'],
+  ['two combining marks', '\u0300\u036f'],
+  ['a voiced sound mark', '\u3099'],
+  ['a Hebrew point', '\u05b0'],
+  ['an enclosing keycap', '\u20e3'],
+  ['a variation selector', '\ufe0f'],
+  ['a zero-width space', '\u200b'],
+  ['a zero-width joiner', '\u200d'],
+  ['a word joiner', '\u2060'],
+  ['a soft hyphen', '\u00ad'],
+];
+
+// [what, q, the records found, or null where only an answer is asked for]
+const ANSWERED = INVISIBLE.flatMap(([what, mark]) => [
+  [`${what} alone`, `track:${mark}`, []],
+  [`${what} quoted`, `track:"${mark}"`, []],
+  [`${what} beside words`, `track:zqampa track:zqampo track:${mark}`, ['ampersand']],
+  [`${what} as a branch`, `track:zqampa OR track:${mark}`, ['ampersand']],
+  [`${what} as a branch beside a bare word`, `zqampa OR track:${mark}`, ['ampersand']],
+  [`NOT ${what} beside words`, `track:zqampa NOT track:${mark}`, ['ampersand']],
+  [`NOT ${what} alone`, `NOT track:${mark}`, null],
+  [`${what} as a bare word`, mark, null],
+  [`${what} as a bare word beside words`, `zqampa ${mark}`, null],
+]);
 
 // [rule, q, the records found, in any order]
 const CASES = [
@@ -106,6 +134,10 @@ const CASES = [
   ['a space for a hyphen, not with a word before it', 'track:"zqhy rock n roll"', []],
   // The text search drops `½`, so a title of the digit alone is found too.
   ['a fraction is not read by the track index', 'track:"zqhalf 8½"', ['half', 'eight']],
+  ['a title in angle brackets, quoted', '"<Zqinterlude>"', ['angled']],
+  ['track: a title in angle brackets, quoted', 'track:"<Zqinterlude>"', ['angled']],
+  ['NOT a title in angle brackets', 'zqinterlude NOT "<Zqinterlude>"', []],
+  ['NOT track: a title in angle brackets, quoted', 'zqinterlude NOT track:"<Zqinterlude>"', []],
   ['a quoted value of punctuation reads names only', '"!!!"', ['bangsName']],
   ['track: a quoted value of punctuation has no name to read', 'track:"!!!"', []],
   ['a quoted mark between words, the words in a track', 'zqampa "&" zqampo', ['ampersand']],
@@ -182,10 +214,11 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
   let paged;
   let byVariant;
   let variantPages;
+  let answered;
 
   const QUERIES = [...CASES.map(([, q]) => q), ...NAMED.map(([, q]) => q), ...AS_STORED.map(([, q]) => q)];
 
-  const ask = (requests, env) =>
+  const serve = (requests, env) =>
     runTsxDriver('tests/utils/run-catalog-http.ts', [JSON.stringify(requests)], {
       marker: 'HTTP_RESULT',
       timeoutMs: 240000,
@@ -196,7 +229,10 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
         NODE_ENV: 'test',
         ...env,
       },
-    }).map(({ status, body }, i) => {
+    });
+
+  const ask = (requests, env) =>
+    serve(requests, env).map(({ status, body }, i) => {
       if (status !== 200) {
         throw new Error(`${JSON.stringify(requests[i])}: ${status} ${JSON.stringify(body)}`);
       }
@@ -286,6 +322,14 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
     ).map(own);
     variantPages = VARIANT_PAGES.map((_, i) => variantWalk.slice(i * PAGES.length, (i + 1) * PAGES.length));
 
+    // Their statuses are read by the tests, so that one failure does not fail every test here.
+    answered = serve(Object.values(ENDPOINTS).flatMap((request) => ANSWERED.map(([, q]) => request(q, 100)))).map(
+      ({ status, body }) => ({
+        status,
+        keys: status === 200 ? (Array.isArray(body) ? body : body.results).map((row) => byId.get(row.id)) : [],
+      })
+    );
+
     off = ask(
       ['track:jungle', '"jungle lion"'].map((q) => ({ path: '/library/query', query: { q, limit: '100' } })),
       { CATALOG_TRACK_INDEX_MATCH_ENABLED: 'false' }
@@ -351,6 +395,20 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
     test('a name match has no matched song', () => {
       expect(named('ranked').hints.named).toBeUndefined();
     });
+  });
+
+  describe.each(Object.keys(ENDPOINTS))('%s, a track: term of invisible characters', (endpoint) => {
+    test.each(ANSWERED.map(([what, q, expected], index) => [what, q, expected, index]))(
+      '%s: %j',
+      (_what, _q, expected, index) => {
+        const { status, keys } = answered[Object.keys(ENDPOINTS).indexOf(endpoint) * ANSWERED.length + index];
+
+        expect(status).toBe(200);
+        if (expected) {
+          expect(keys.filter(Boolean)).toEqual(expected);
+        }
+      }
+    );
   });
 
   test.each(BY_VARIANT.map(([q, expected], i) => [q, expected, i]))(

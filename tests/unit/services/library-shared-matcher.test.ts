@@ -1406,11 +1406,22 @@ describe('shared catalog matcher', () => {
       ['track:& NOT track:-', ['&']],
       ['NOT track:&', []],
       ['track:8 track:"&"', ['8', '&']],
+      ['track:"<Interlude>" track:x', ['<Interlude>', 'x']],
     ])('%j keeps the terms %j: an unread track: word only where nothing else is', (q, kept) => {
       const branches = planBranches(parseSearchQuery(q, CATALOG_TRACK_PARSER_CONFIG));
 
       expect(branches.flatMap((branch) => branch.terms.map((term) => term.value))).toEqual(kept);
     });
+
+    it.each(['track:\u0301', 'Stereolab OR track:\u0301'])(
+      'sends no tsquery for %j, whose word the accent fold leaves empty',
+      async (q) => {
+        const statements = (await flat(q)).join(' ');
+
+        expect(statements).toContain("to_tsquery('simple', )");
+        expect(statements).not.toContain("''");
+      }
+    );
 
     it('excludes by id, so that a record with no track data is kept', async () => {
       const [data] = await flat('Stereolab NOT track:jungle');
