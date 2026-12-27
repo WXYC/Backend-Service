@@ -3134,7 +3134,7 @@ paths:
         - name: q
           in: query
           description: >-
-            Search query; supports artist:/album:/label: prefixes, quoted exact match, and NOT. While CATALOG_SHARED_MATCHER_ENABLED is on it is limited to 16 terms, added up over its OR branches, not counting ignored words or terms repeated within a branch: a query of only bare words keeps its latest 16, and one with NOT, OR, a field or a quoted term over the limit is a 400.
+            Search query; supports artist:/album:/label: prefixes, quoted exact match, and NOT. While CATALOG_SHARED_MATCHER_ENABLED is on it is limited to 16 terms, added up over its OR branches, not counting ignored words or terms repeated within a branch: a query of only bare words keeps its latest 16, and one with NOT, OR, a field or a quoted term over the limit is a 400. A query with no letter or digit (such as !!!) matches each of its terms as a substring of artist, alternate artist name, album or label, and counts as bare words.
           schema:
             type: string
         - name: page
@@ -3153,7 +3153,7 @@ paths:
         - name: sort
           in: query
           description: >-
-            Default: relevance while CATALOG_SHARED_MATCHER_ENABLED is on, album otherwise. relevance orders by match level, then (on the top level, for a query of bare words) names equal to the whole query, then names that differ from it only in punctuation or spacing, then exact-word rank, word-start rank, plays and id; an empty query has no ranks and orders by plays, then id. With the flag off it is album asc.
+            Default: relevance while CATALOG_SHARED_MATCHER_ENABLED is on, album otherwise. relevance orders (for a query of bare words) names equal to the whole query first, then names that differ from it only in punctuation or spacing, then by match level, then exact-word rank, word-start rank, plays and id; an empty query has no ranks and orders by plays, then id. With the flag off it is album asc.
           schema:
             type: string
             enum: [artist, album, plays, date, relevance]

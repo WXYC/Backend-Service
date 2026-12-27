@@ -6,16 +6,18 @@
  *      keeping the best (lowest) level per record. A record matches an `OR` branch when it holds every word of it
  *      and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
- *      membership only; a branch with no word puts every match on level 1.
+ *      membership only; a branch with no word puts every match on level 1. A query with no letter or digit has no
+ *      word: each of its terms is a substring of a name or the label, on level 1.
  *   2. Filter, order, page and count on `library`. A sort reorders records within a level, never across levels.
  *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}), and for a query of bare words
- *      it first puts level 1 names equal to the whole query (see {@link nameGroup}).
+ *      it puts names equal to the whole query ahead of everything, the level included (see {@link nameGroup}).
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
  * A query is limited to `MAX_OPERANDS` terms (see {@link planBranches}), because each one costs a match or a scan.
  *
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
- * 3 names substring (those three plus label). Track levels 4 and 5 are WXYC/Backend-Service#3758.
+ * 3 names substring (those three plus label; see {@link wordMatches} for which words qualify). Track levels 4 and 5
+ * are WXYC/Backend-Service#3758.
  */
 import { sql, type Column, type SQL } from 'drizzle-orm';
 import {
@@ -38,19 +40,27 @@ import { missingSql } from '../utils/library-missing.js';
 import { MAX_OPERANDS } from '../utils/tsquery.js';
 import WxycError from '../utils/error.js';
 
-/** Words with fewer letters and digits than this never match inside a word (level 3). */
+/**
+ * Words shorter than this never match inside a word (level 3). Length counts letters and digits, or every
+ * character of a word holding punctuation or a symbol.
+ */
 const MIN_SUBSTRING_LENGTH = 3;
+
+const HAS_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+const HAS_PUNCTUATION_OR_SYMBOL = /[\p{P}\p{S}]/u;
+
+const lettersAndDigits = (word: string): number => word.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
 
 /**
  * The bare words of a query that take part in matching. A word repeated in any case counts once, and a word
- * with no letter or digit (`&`, `-`) is dropped because it could never match. An empty result means the query
- * behaves as an empty one.
+ * with no letter or digit (`&`, `-`) is dropped because it could never match as a word. A query made of nothing
+ * else is matched by substring instead (see {@link planBranches}).
  */
 export function normalizeQueryWords(q: string): string[] {
   const seen = new Set<string>();
   return q.split(/\s+/).filter((word) => {
     const key = word.toLowerCase();
-    if (!/[\p{L}\p{N}]/u.test(word) || seen.has(key)) return false;
+    if (!HAS_LETTER_OR_DIGIT.test(word) || seen.has(key)) return false;
     seen.add(key);
     return true;
   });
@@ -64,6 +74,8 @@ export type FlatBranch = {
   excluded: string[];
   /** Field and quoted terms, negated or not, as predicates on `library`. */
   predicates: SQL[];
+  /** Set when no term of the query has a letter or digit: `words` are then substrings, not words. */
+  substrings?: true;
   /** Set when the term limit cut a bare-word query: the caller must search `words` everywhere, fallbacks included. */
   cut?: true;
 };
@@ -126,6 +138,8 @@ function distinctTerms(group: SearchCondition<CatalogField>[]): SearchCondition<
  * (see {@link normalizeQueryWords}), and a branch with nothing left is removed rather than matching every
  * record. An empty result means the query behaves as an empty one.
  *
+ * A query of bare terms with no letter or digit anywhere (`!!!`, `( )`) is one branch that keeps them all.
+ *
  * A query of bare words joined by `AND` keeps its latest `MAX_OPERANDS` words, marked `cut`. Any other query is never
  * cut, since dropping a term would change which records it means: the terms of all its branches are added up, so a
  * word in two branches counts twice.
@@ -133,6 +147,12 @@ function distinctTerms(group: SearchCondition<CatalogField>[]): SearchCondition<
  * @throws {WxycError} 400 when a query with `NOT`, `OR`, a field or a quoted term holds more than `MAX_OPERANDS` terms.
  */
 export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatBranch[] {
+  const isSymbols = (c: SearchCondition<CatalogField>) =>
+    c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND' && !HAS_LETTER_OR_DIGIT.test(c.value);
+  if (conditions.length > 0 && conditions.every(isSymbols)) {
+    const words = distinctTerms(conditions).map((c) => c.value);
+    return limitTerms([{ words, excluded: [], predicates: [], substrings: true }], conditions.length);
+  }
   const groups: SearchCondition<CatalogField>[][] = [[]];
   for (const condition of conditions) {
     if (condition.operator === 'OR') groups.push([]);
@@ -228,6 +248,15 @@ function filterPredicates(params: LibraryQueryParams): SQL[] {
 /** A quoted tsquery lexeme, so that `'`, `\`, `&` and the like are text rather than query syntax. */
 const toLexeme = (word: string): string => `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 
+/** `word` as a substring of an artist name, album title, label or alternate artist name. */
+function nameSubstring(word: string): SQL {
+  const columns = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
+  return sql`(${sql.join(
+    columns.map((column) => ilikeEscaped(column, word)),
+    sql` OR `
+  )})`;
+}
+
 /** One word's `(id, level)` rows: the best level at which each `library` record holds it. */
 function wordMatches(word: string): SQL {
   const lexeme = toLexeme(word);
@@ -238,13 +267,9 @@ function wordMatches(word: string): SQL {
     term(1, sql`${library.search_doc} @@ to_tsquery('simple', ${lexeme})`),
     term(2, sql`${library.search_doc} @@ to_tsquery('simple', ${`${lexeme}:*`})`),
   ];
-  if ((word.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= MIN_SUBSTRING_LENGTH) {
-    const columns = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
-    const substring = sql.join(
-      columns.map((column) => ilikeEscaped(column, word)),
-      sql` OR `
-    );
-    terms.push(term(3, sql`(${substring})`));
+  const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
+  if (length >= MIN_SUBSTRING_LENGTH) {
+    terms.push(term(3, nameSubstring(word)));
   }
   return sql`SELECT id, MIN(level) AS level FROM (${sql.join(terms, sql` UNION ALL `)}) AS terms GROUP BY id`;
 }
@@ -265,17 +290,31 @@ function branchScores(words: string[], level: SQL): SQL {
 const withoutPunctuation = (text: SQL): SQL =>
   sql`NULLIF(regexp_replace(lower(${text}), '[[:punct:][:space:]]+', '', 'g'), '')`;
 
+/** How many leading characters of the query {@link nameGroup} checks a name for before normalizing it. */
+const NAME_PREFILTER_LENGTH = 8;
+
 /**
- * Where a level 1 record sorts under `relevance`, ahead of the scores: 1 when its artist name, album title or
- * alternate artist name equals the whole query ignoring case, 2 when it does so once punctuation and spaces are
- * ignored on both sides, 3 otherwise, as is every later level. SQL does both sides of each comparison, so they cannot disagree.
+ * Where a record sorts under `relevance`, ahead of the level: 1 when its artist name, album title or alternate
+ * artist name equals the whole query ignoring case, 2 when it does so once punctuation and spaces are ignored on
+ * both sides, 3 otherwise. SQL does both sides of each comparison, so they cannot disagree.
+ *
+ * Every matched record is compared, so a name is normalized only if it starts as the query does once punctuation
+ * and spaces are skipped: an anchored match fails on the first differing character, far cheaper than rewriting the
+ * name. The pattern takes a fixed number of characters, since a long one is too complex for Postgres to compile.
+ * Those characters are never punctuation, so none needs escaping.
  */
 function nameGroup(wholeQuery: string): SQL {
   const query = sql`${wholeQuery}::text`;
   const names = [library.artist_name, library.album_title, library.alternate_artist_name].map((name) => sql`${name}`);
-  const equalsName = (normalize: (text: SQL) => SQL) =>
-    sql`${normalize(query)} IN (${sql.join(names.map(normalize), sql`, `)})`;
-  return sql`CASE WHEN matched.level > 1 THEN 3 WHEN ${equalsName((text) => sql`lower(${text})`)} THEN 1 WHEN ${equalsName(withoutPunctuation)} THEN 2 ELSE 3 END`;
+  const oneOfNames = (value: SQL, ofName: (name: SQL) => SQL) =>
+    sql`${value} IN (${sql.join(names.map(ofName), sql`, `)})`;
+  const prefix = sql`left(${withoutPunctuation(query)}, ${sql.raw(String(NAME_PREFILTER_LENGTH))})`;
+  const startsAsQuery = sql`'^[[:punct:][:space:]]*' || regexp_replace(${prefix}, '(.)', '\\1[[:punct:][:space:]]*', 'g')`;
+  const normalizedName = (name: SQL) =>
+    sql`CASE WHEN lower(${name}) ~ (${startsAsQuery}) THEN ${withoutPunctuation(name)} END`;
+  const equal = oneOfNames(sql`lower(${query})`, (name) => sql`lower(${name})`);
+  const equalApart = oneOfNames(withoutPunctuation(query), normalizedName);
+  return sql`CASE WHEN ${equal} THEN 1 WHEN ${equalApart} THEN 2 ELSE 3 END`;
 }
 
 /**
@@ -292,10 +331,11 @@ function matchedCte(branches: FlatBranch[], scored = false): SQL {
     return cte.name;
   };
 
-  const selects = branches.map(({ words, excluded, predicates }) => {
-    const names = words.map(cteFor);
+  const selects = branches.map(({ words, excluded, predicates, substrings }) => {
+    const names = substrings ? [] : words.map(cteFor);
     const conditions = [
       ...predicates,
+      ...(substrings ? words.map(nameSubstring) : []),
       ...excluded.map(cteFor).map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`),
     ];
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
@@ -363,6 +403,8 @@ export async function searchFlatFirst(
   // `relevance` ignores `order`. The page and the rows projected from it order the same way.
   let columns: SQL;
   let keys: SQL;
+  // Sorts ahead of the level.
+  let lead = sql``;
   if (sort === 'relevance') {
     columns = sql`matched.exact_score AS page_exact, matched.album_score AS page_album, ${PLAYS_KEY} AS page_plays`;
     keys = sql`page_exact DESC, page_album DESC, page_plays DESC`;
@@ -370,14 +412,14 @@ export async function searchFlatFirst(
     // affect rank, and neither side of an `OR` is the whole query.
     if (isBareWords(branches)) {
       columns = sql`${nameGroup(typedQuery.trim())} AS page_name_group, ${columns}`;
-      keys = sql`page_name_group ASC, ${keys}`;
+      lead = sql`page_name_group ASC, `;
     }
   } else {
     const [primary, secondary] = SORT_KEYS[sort];
     columns = sql`${primary} AS page_primary, ${secondary} AS page_secondary`;
     keys = sql`page_primary ${sql.raw(params.order === 'asc' ? 'ASC' : 'DESC')}, page_secondary ASC`;
   }
-  const order = sql`page_level ASC, ${keys}`;
+  const order = sql`${lead}page_level ASC, ${keys}`;
   // A record on several active bins must show one the caller filtered by.
   const shownBins = params.rotation_bins?.length
     ? sql`WHERE ${library_artist_view.rotation_bin} IN (${valueList(params.rotation_bins)})`
