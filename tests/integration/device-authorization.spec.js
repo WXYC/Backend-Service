@@ -21,6 +21,7 @@
  */
 
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const postgres = require('postgres');
 
@@ -360,9 +361,8 @@ describe('QR device-authorization (ADR 0008)', () => {
       }
     });
 
-    // `session.additionalFields.roleCeiling.input: false` is what stops a QR
-    // session from lifting its own cap through the live /update-session route.
-    // 400 (not 401/403) shows the request authenticated and was refused there.
+    // A QR session must not lift its own cap through /update-session, which the
+    // BS#3859 guard refuses before better-auth sees the request.
     test.each([
       ['cookie', null],
       ['cookie', 'stationManager'],
@@ -382,8 +382,196 @@ describe('QR device-authorization (ADR 0008)', () => {
         body: JSON.stringify({ roleCeiling }),
       });
 
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(403);
+      expect((await res.json()).code).toBe('ROLE_CAPPED_SESSION');
       expect(await roleCeilingOf(token)).toBe('dj');
+    });
+
+    // `session.additionalFields.roleCeiling.input: false` stands behind the
+    // guard, so it is checked on a session the guard lets through. 400 (not
+    // 401/403) shows the request authenticated and better-auth refused it.
+    test.each([null, 'stationManager'])(
+      'POST /update-session with roleCeiling %s is refused by better-auth itself',
+      async (roleCeiling) => {
+        const cookie = await signIn(authBaseUrl, 'test_dj1');
+        createdTokens.push(tokenFromCookie(cookie));
+
+        const res = await fetch(`${authBaseUrl}/update-session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: new URL(authBaseUrl).origin, Cookie: cookie },
+          body: JSON.stringify({ roleCeiling }),
+        });
+
+        expect(res.status).toBe(400);
+        expect(await roleCeilingOf(tokenFromCookie(cookie))).toBeNull();
+      }
+    );
+  });
+
+  // BS#3859: the ceiling is enforced on the routes that authorize from the
+  // database or change the account, whoever approved the QR code.
+  describe('role-capped sessions (BS#3859)', () => {
+    const REFUSAL = {
+      error: "This QR sign-in can't do that. Confirm it's you with your password or an emailed code.",
+      code: 'ROLE_CAPPED_SESSION',
+    };
+    const APPROVERS = ['test_station_manager', 'test_dj1'];
+    const qr = {};
+    let dj2;
+    let managerId;
+
+    // `status` is what the station manager's password session gets: past the guard and the role checks.
+    const GUARDED = [
+      { path: '/admin/list-users', status: 200 },
+      { path: '/admin/impersonate-user', body: () => ({ userId: dj2.userId }), status: 200 },
+      { path: '/admin/set-role', body: () => ({ userId: dj2.userId, role: 'user' }), status: 200 },
+      { path: '/admin/provision-user', body: () => ({}), status: 400 },
+      {
+        path: '/organization/update-member-role',
+        body: () => ({ memberId: dj2.memberId, organizationId: dj2.organizationId, role: 'dj' }),
+        status: 200,
+      },
+      { path: '/list-sessions', status: 200 },
+      // Email change by emailed code is off in this deployment, so better-auth's own 400 shows the request arrived.
+      { path: '/email-otp/request-email-change', body: () => ({ newEmail: 'bs3859@wxyc.org' }), status: 400 },
+      // No such client: the authorize handler redirects to the error page.
+      { path: '/oauth2/authorize?client_id=bs3859&response_type=code', status: 302 },
+    ];
+
+    const headersFor = (auth, session) =>
+      auth === 'cookie' ? { Cookie: session.cookie } : { Authorization: `Bearer ${session.token}` };
+
+    async function call(headers, path, body) {
+      const res = await fetch(`${authBaseUrl}${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', Origin: new URL(authBaseUrl).origin, ...headers },
+        body: body ? JSON.stringify(body) : undefined,
+        redirect: 'manual',
+      });
+      const text = await res.text();
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+      return { status: res.status, body: json };
+    }
+
+    // `fetch` resolves dot segments before sending, so this one goes over `http.request`.
+    function rawStatus(path, headers) {
+      const base = new URL(authBaseUrl);
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: base.hostname, port: base.port, path: `${base.pathname}${path}`, headers },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+    }
+
+    beforeAll(async () => {
+      [dj2] = await sql.unsafe(
+        `SELECT m.user_id AS "userId", m.id AS "memberId", m.organization_id AS "organizationId"
+         FROM auth_member m
+         JOIN auth_user u ON u.id = m.user_id
+         JOIN auth_organization o ON o.id = m.organization_id
+         WHERE u.username = 'test_dj2' AND o.slug = $1`,
+        [ORG_SLUG]
+      );
+      [{ id: managerId }] = await sql.unsafe(`SELECT id FROM auth_user WHERE username = 'test_station_manager'`);
+      for (const username of APPROVERS) {
+        const session = await qrSignIn(authBaseUrl, username);
+        qr[username] = { ...session, password: { cookie: session.approverCookie } };
+        qr[username].password.token = tokenFromCookie(session.approverCookie);
+      }
+    });
+
+    afterAll(async () => {
+      const tokens = Object.values(qr).flatMap((s) => [s.token, s.password.token]);
+      await sql.unsafe(`DELETE FROM auth_session WHERE token = ANY($1::text[]) OR impersonated_by = $2`, [
+        tokens,
+        managerId,
+      ]);
+      await sql.unsafe(`UPDATE auth_user SET role = NULL WHERE id = $1`, [dj2.userId]);
+    });
+
+    describe.each(APPROVERS)('a QR session approved by %s', (username) => {
+      test.each(GUARDED)('is refused $path by cookie and by bearer', async ({ path, body }) => {
+        for (const auth of ['cookie', 'bearer']) {
+          const res = await call(headersFor(auth, qr[username]), path, body?.());
+          expect([auth, res.status, res.body]).toEqual([auth, 403, REFUSAL]);
+        }
+      });
+    });
+
+    test.each(GUARDED)("the station manager's password session still reaches $path", async ({ path, body, status }) => {
+      for (const auth of ['cookie', 'bearer']) {
+        const res = await call(headersFor(auth, qr.test_station_manager.password), path, body?.());
+        expect([auth, res.status]).toEqual([auth, status]);
+      }
+    });
+
+    test('a path better-auth would resolve onto an admin route is refused too', async () => {
+      const path = '/x/../admin/list-users';
+      const { token, password } = qr.test_station_manager;
+
+      expect(await rawStatus(path, { Authorization: `Bearer ${password.token}` })).toBe(200);
+      expect(await rawStatus(path, { Authorization: `Bearer ${token}` })).toBe(403);
+    });
+
+    test('refused admin and organization calls are audited', async () => {
+      const refused = [
+        ['admin.impersonate-user', '/admin/impersonate-user', { userId: dj2.userId }],
+        ['admin.set-role', '/admin/set-role', { userId: dj2.userId, role: 'user' }],
+        [
+          'organization.update-member-role',
+          '/organization/update-member-role',
+          { memberId: dj2.memberId, organizationId: dj2.organizationId, role: 'dj' },
+        ],
+      ];
+      for (const [action, path, body] of refused) {
+        const [{ now }] = await sql.unsafe(`SELECT now()::text AS now`);
+        await call(headersFor('bearer', qr.test_station_manager), path, body);
+
+        // The audit write happens after the response, so poll for it.
+        let rows = [];
+        for (let attempt = 0; rows.length === 0 && attempt < 20; attempt += 1) {
+          rows = await sql.unsafe(
+            `SELECT outcome, error_code FROM account_audit_event
+             WHERE action = $1 AND actor_user_id = $2 AND occurred_at >= $3::timestamptz`,
+            [action, managerId, now]
+          );
+          if (rows.length === 0) await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        expect([action, [...rows]]).toEqual([action, [{ outcome: 403, error_code: 'ROLE_CAPPED_SESSION' }]]);
+      }
+    });
+
+    test('the step-up sign-in routes, open routes and sign-out stay available', async () => {
+      const session = await qrSignIn(authBaseUrl, 'test_dj1');
+      const headers = headersFor('cookie', session);
+
+      const open = [
+        ['/get-session'],
+        ['/organization/list-members?organizationId=' + dj2.organizationId],
+        ['/update-user', { appSkin: 'modern-light' }],
+        ['/email-otp/send-verification-otp', { email: 'test_dj1@wxyc.org', type: 'sign-in' }],
+        ['/sign-in/username', { username: 'test_dj1', password: 'testpassword123' }],
+        ['/revoke-session', { token: 'bs3859-no-such-token' }],
+        ['/sign-out', {}],
+      ];
+      for (const [path, body] of open) {
+        const res = await call(headers, path, body);
+        expect([path, res.status]).toEqual([path, 200]);
+      }
+      await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [tokenFromCookie(session.approverCookie)]);
+      // A left-over code would be read in place of the next one by the emailed-code test above.
+      await sql.unsafe(`DELETE FROM auth_verification WHERE identifier = 'sign-in-otp-test_dj1@wxyc.org'`);
     });
   });
 
