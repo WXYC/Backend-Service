@@ -106,6 +106,7 @@ What one song must hold is what the names do not: each bare word, quoted phrase 
 - **One term to a branch.** Where no branch has two words, quoted phrases or `track:` terms, the song that brought a record in holds them, so every song match is a one-song match. A one-word search therefore ranks its song matches ahead of its alias records.
 - **Alias records.** A record that a variant brings in and that is also a one-song match is a one-song match. Under `relevance`, a record with a variant equal to the whole query is placed with the names whatever else it is.
 - **Order and places.** A column sort reorders within a family's level and never across families. One-song matches take the places kept for song matches on the first page before the other song matches do, and no new places are kept.
+- **A track list that cannot be read.** Where the list has to be read and is not a JSON array, or a track's `artist_credits` is there and is not one, the record is not a one-song match. It does not fail the search.
 
 Which records a query holds, and so `total`, does not change: this is order only. With the track flag off nothing changes, and the closest-spelling guess and the other fallbacks run when they did.
 
