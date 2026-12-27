@@ -772,4 +772,75 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       expect(found('album', off[0])).toEqual(['inner']);
     });
   });
+
+  // The short-word shortcuts (a case-sensitive punctuation test, and scanning only what a longer word matched) must
+  // give the records and levels of the plain four-column ILIKE.
+  describe('the shortcuts for short words with punctuation keep every record and level', () => {
+    // [key, album, label, alternate artist name]; the artist is Stereolab, and a NULL label is the usual case.
+    const RECORDS = [
+      ['inside', "Mark's Jigsaw", null, null],
+      ['upper', "MARK'S OTHER", null, null],
+      ['spaced', 'K S Jigsaw', null, null],
+      ['inLabel', 'Jigsaw Plain', "Ok's", null],
+      ['inAlternate', 'Jigsaw Two', null, "Zik's Band"],
+      ['runs', 'Jigsaw q+xad++c+', null, null],
+      ['wild', 'Jigsaw Qad%_\\W', null, null],
+      ['circled', 'Jigsaw XVⒶ)', null, null],
+      ['bare', 'Jigsaw Ks', null, null],
+    ];
+
+    // [rule, query, expected `level:probe`, sorted]
+    const SHORTCUT_CASES = [
+      [
+        'every column, either case, and a level from search_doc alone',
+        "k's",
+        ['1:spaced', '3:inAlternate', '3:inLabel', '3:inside', '3:upper'],
+      ],
+      ['beside a longer word', "jigsaw k's", ['1:spaced', '3:inAlternate', '3:inLabel', '3:inside']],
+      ['typed before the longer word', "k's jigsaw", ['1:spaced', '3:inAlternate', '3:inLabel', '3:inside']],
+      ['excluded beside a longer word', "jigsaw NOT k's", ['1:bare', '1:circled', '1:runs', '1:wild']],
+      [
+        'an OR branch without the longer word',
+        "jigsaw k's OR k's",
+        ['1:spaced', '3:inAlternate', '3:inLabel', '3:inside', '3:upper'],
+      ],
+      [
+        'two OR branches with different longer words',
+        "jigsaw k's OR other k's",
+        ['1:spaced', '3:inAlternate', '3:inLabel', '3:inside', '3:upper'],
+      ],
+      ['several punctuation runs', 'jigsaw d++c+', ['3:runs']],
+      ['several punctuation runs in the wrong order', 'jigsaw d+c++', []],
+      ['a LIKE wildcard in the word', 'jigsaw d%_', ['3:wild']],
+      ['a backslash in the word', 'jigsaw d%_\\', ['3:wild']],
+      ['a symbol that case mapping changes', 'jigsaw vⓐ)', ['3:circled']],
+      ['punctuation only', '%_\\', ['1:wild']],
+    ];
+
+    const names = {};
+    let answers;
+
+    beforeAll(async () => {
+      for (const [index, [key, album, label, alternate]] of RECORDS.entries()) {
+        names[key] = await insertRecord('Stereolab', ROCK, album, label, alternate, 300 + index);
+        ids[`short:${key}`] = names[key];
+      }
+      answers = search(
+        SHORTCUT_CASES.map(([, q]) => ({ q, levels: true, limit: 100 })),
+        'true'
+      );
+    }, 300000);
+
+    test.each(SHORTCUT_CASES.map(([rule, q, expected], index) => [rule, q, expected, index]))(
+      '%s: %j -> %j',
+      (_rule, _q, expected, index) => {
+        const { levels } = answers[index];
+        const found = Object.entries(names)
+          .filter(([, id]) => id in levels)
+          .map(([key, id]) => `${levels[id]}:${key}`);
+
+        expect(found.sort()).toEqual(expected);
+      }
+    );
+  });
 });
