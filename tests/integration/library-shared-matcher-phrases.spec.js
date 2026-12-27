@@ -1,7 +1,7 @@
 /**
  * The shared catalog matcher's quoted terms, against Postgres, on both endpoints: the words match together and in
  * order anywhere in one name, and names equal to the quoted text come first. Made-up words are prefixed with `zq` so
- * that no other spec's records answer them.
+ * that no other spec's records answer them. A name filed in quote marks leads when it is typed with them.
  */
 const { getTestDb } = require('../utils/db');
 const { runTsxDriver } = require('../utils/run-tsx-driver');
@@ -10,7 +10,7 @@ const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 const ROCK = 11;
 const CD = 1;
 
-// key: { artist, album, label, alt }. Records are inserted in this order, so ties are broken in it.
+// key: { artist, album, label, alt, plays }. Records are inserted in this order, so ties are broken in it.
 const RECORDS = {
   whole: { artist: 'Zqjungle Lion' },
   start: { album: 'Zqjungle Lion Dub' },
@@ -42,6 +42,17 @@ const RECORDS = {
   shortApart: { album: 'By Zq Night' },
   shortJoined: { album: 'Zqby Night' },
 };
+
+// One name filed in quote marks in each column, among records named without them that have more plays.
+const COLUMN_WORDS = { album: 'Zqencore', artist: 'Zqencoreartist', label: 'Zqencorelabel' };
+const PLAIN = {};
+for (const [column, word] of Object.entries(COLUMN_WORDS)) {
+  PLAIN[column] = [1, 2, 3].map((n) => `${column}Plain${n}`);
+  for (const key of PLAIN[column]) {
+    RECORDS[key] = { [column]: word, plays: 2 };
+  }
+  RECORDS[`${column}Filed`] = { [column]: `"${word}"` };
+}
 
 const JUNGLE = ['whole', 'start', 'middle', 'end'];
 
@@ -95,12 +106,26 @@ const ORDERS = [
   ['the same for a field', 'album:"zqping pong"', [['pingExact'], ['pingHyphen'], ['pingMore']]],
   ['either side of OR', '"zqlove" OR "zqjungle lion"', [['loveAlbum', 'loveArtist', 'whole']]],
   ['beside a bare word', 'zqping "zqping pong"', [['pingExact'], ['pingHyphen'], ['pingMore']]],
+  ...Object.entries(COLUMN_WORDS).map(([column, word]) => [
+    `a ${column} filed in quote marks leads when typed that way`,
+    `"${word.toLowerCase()}"`,
+    [[`${column}Filed`], PLAIN[column]],
+  ]),
+  ['typed without quote marks, the plain names lead', 'zqencore', [PLAIN.album, ['albumFiled']]],
+  ['curly quote marks are part of a bare word', '“zqencore”', [PLAIN.album, ['albumFiled']]],
+  ['a field term does not take the marks as typed', 'album:"zqencore"', [PLAIN.album, ['albumFiled']]],
 ];
 
 const ENDPOINTS = {
   'GET /library': (q, n) => ({ path: '/library', query: { artist_name: q, album_title: q, n: String(n) } }),
   'GET /library/query': (q, limit) => ({ path: '/library/query', query: { q, limit: String(limit) } }),
 };
+
+// Both pages of one such answer, on the endpoint that has pages.
+const PAGES = [0, 1].map((page) => ({
+  path: '/library/query',
+  query: { q: '"zqencore"', limit: '2', page: String(page) },
+}));
 
 // The queries each endpoint is asked, and how many rows each wants.
 const QUERIES = [
@@ -114,10 +139,13 @@ describe('shared catalog matcher, quoted phrases', () => {
   const ids = {};
   const artistIds = [];
   const found = {};
+  let pages;
 
   beforeAll(async () => {
     let number = 0;
-    for (const [key, { artist = 'Juana Molina', album = 'Zz', label = null, alt = null }] of Object.entries(RECORDS)) {
+    for (const [key, { artist = 'Juana Molina', album = 'Zz', label = null, alt = null, plays = 0 }] of Object.entries(
+      RECORDS
+    )) {
       const [row] = await sql.unsafe(
         `INSERT INTO "${SCHEMA}".artists (artist_name, alphabetical_name, code_letters)
          VALUES ($1, $1, 'QP') RETURNING id`,
@@ -136,10 +164,19 @@ describe('shared catalog matcher, quoted phrases', () => {
         [row.id, ROCK, CD, 1 + number++, artist, album, label, alt]
       );
       ids[key] = record.id;
+      for (let play = 0; play < plays; play++) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".flowsheet (album_id, entry_type, play_order, artist_name, album_title, track_title)
+           VALUES ($1, 'track', $2, $3, $4, 'la paradoja')`,
+          [record.id, 9600 + play, artist, album]
+        );
+      }
     }
+    await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
     const byId = new Map(Object.entries(ids).map(([key, id]) => [id, key]));
     const requests = Object.values(ENDPOINTS).flatMap((request) => QUERIES.map(([q, limit]) => request(q, limit)));
+    requests.push(...PAGES);
     const answers = runTsxDriver('tests/utils/run-catalog-http.ts', [JSON.stringify(requests)], {
       marker: 'HTTP_RESULT',
       timeoutMs: 240000,
@@ -154,12 +191,25 @@ describe('shared catalog matcher, quoted phrases', () => {
         return (Array.isArray(body) ? body : body.results).map((row) => byId.get(row.id)).filter(Boolean);
       });
     });
+    pages = answers.slice(-PAGES.length).map(({ body }) => ({
+      total: body.total,
+      keys: body.results.map((row) => byId.get(row.id)),
+    }));
   }, 300000);
 
   afterAll(async () => {
+    await sql`DELETE FROM ${sql(SCHEMA)}.flowsheet WHERE album_id IN ${sql(Object.values(ids))}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(Object.values(ids))}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.genre_artist_crossreference WHERE artist_id IN ${sql(artistIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.artists WHERE id IN ${sql(artistIds)}`;
+  });
+
+  test('total and paging agree when the quoted name comes first', () => {
+    const [first, second] = pages;
+
+    expect([first.total, second.total]).toEqual([4, 4]);
+    expect(first.keys[0]).toBe('albumFiled');
+    expect([...first.keys, ...second.keys].sort()).toEqual([...PLAIN.album, 'albumFiled'].sort());
   });
 
   describe.each(Object.keys(ENDPOINTS))('%s', (endpoint) => {

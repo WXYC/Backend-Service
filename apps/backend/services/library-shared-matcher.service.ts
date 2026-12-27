@@ -18,7 +18,7 @@
  *
  * A quoted term holds in a name that has its words together and in order, or that is the whole term (see
  * {@link quotedNameTests}). Under `relevance`, names equal to a quoted term go ahead of everything, as below for
- * bare words.
+ * bare words, and behind names equal to all that is typed, quote marks included.
  *
  * With aliases on, the records of an artist with a matching `artist_search_alias` variant join as a second family
  * after the name matches, with room for them reserved on the first page (see {@link firstPageShares}). Under
@@ -108,8 +108,8 @@ export function normalizeQueryWords(q: string): string[] {
 }
 
 /**
- * A parsed term. `whole` marks a quoted one that is compared as a whole value only, and names no record exactly:
- * the typed text, quote marks included, that a single quoted term is also searched as.
+ * A parsed term. `whole` marks a quoted one that is compared as a whole value only: the typed text, quote marks
+ * included, that a single quoted term is also searched as.
  */
 export type CatalogTerm = SearchCondition<CatalogField> & { whole?: true };
 
@@ -662,15 +662,17 @@ function nameGroup(
   return sql`CASE WHEN ${equal} THEN 1 WHEN ${equalApart} THEN 2 ELSE 3 END`;
 }
 
-/** The quoted terms that name records: the positive ones, but for the typed text (see {@link CatalogTerm}). */
+/** The quoted terms compared for a {@link nameGroup}: the positive ones, but for the typed text (see {@link CatalogTerm}). */
 const quotedNames = (terms: CatalogTerm[]): NameTerm[] =>
   terms.filter(isNameTerm).filter((t) => t.exact && !t.negated && !t.whole);
 
 /**
  * A branch's {@link nameGroup} for its quoted terms, the best over them, or 3 with none. A field term compares its
- * own name; one without a field, the names a bare query is compared with.
+ * own name; one without a field, the names a bare query is compared with. The typed text (see {@link CatalogTerm}) is
+ * in a branch of its own, which holds only the records named or labelled with it, so they lead as group 0.
  */
 function quotedGroup(terms: CatalogTerm[], records: AccentedRecords): SQL {
+  if (terms.some((t) => t.whole)) return sql`0`;
   const groups = quotedNames(terms).map(({ field, value }) =>
     nameGroup(value.trim(), records(value), field === 'all' ? undefined : [FLAT_COLUMNS[field]])
   );
