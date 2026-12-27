@@ -28,7 +28,8 @@
  * titles and credits).
  *
  * A record on level 4 or 5 is in the third family, tracks, unless an alias variant brings it in too: then it is an
- * alias match, or under `relevance` with an exact variant, one of the names.
+ * alias match, or under `relevance` with an exact variant, one of the names. Either way the page's copy of it gets
+ * track hints (see `library-track-hints.service.ts`); a record whose names hold every word gets none.
  */
 import { sql, type Column, type SQL } from 'drizzle-orm';
 import {
@@ -45,6 +46,8 @@ import {
   artist_search_alias,
   library_track_index,
 } from '@wxyc/database';
+import type { TrackMatchHint } from '@wxyc/shared/dtos';
+import { readTrackHints } from './library-track-hints.service.js';
 import type { ColumnSort, LibraryQueryParams } from './library-search.service.js';
 import type { CatalogField, SearchCondition } from './search-parser.service.js';
 import { escapeLikePattern, ilikeEscaped } from '../utils/sql-like.js';
@@ -300,7 +303,8 @@ function nameSubstring(word: string): SQL {
 }
 
 /** The highest level of a name match; the levels above it are track matches. */
-const LAST_NAME_LEVEL = sql.raw('3');
+const LAST_NAME_LEVEL = 3;
+const LAST_NAME_LEVEL_SQL = sql.raw(String(LAST_NAME_LEVEL));
 
 /**
  * The `relevance` scores of a branch with words: `ts_rank` of all its words as whole words and as word starts, for
@@ -313,6 +317,25 @@ function branchScores(words: string[], below: SQL): SQL {
     return sql`CASE WHEN ${below} THEN ts_rank(${library.search_doc}, to_tsquery('simple', ${query})) ELSE 0 END`;
   };
   return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
+}
+
+/**
+ * A word as track data is searched for it: a whole word or the start of one, and a whole word only when it has fewer
+ * than three letters and digits (`o)))` as a word start is every word starting with `o`).
+ */
+const trackQuery = (word: string): string =>
+  lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH ? `${toLexeme(word)}:*` : toLexeme(word);
+
+const holds = (column: Column, query: string): SQL => sql`${column} @@ to_tsquery('simple', ${query})`;
+
+/** The predicates on `library` under any of which a record's names hold a word, at level 1, 2 or 3. */
+function nameTerms(word: string): SQL[] {
+  const terms = [holds(library.search_doc, `${toLexeme(word)}:*`)];
+  const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
+  if (length >= MIN_SUBSTRING_LENGTH) {
+    terms.push(sql`(${nameSubstring(word)})`);
+  }
+  return terms;
 }
 
 /**
@@ -329,13 +352,7 @@ function branchScores(words: string[], below: SQL): SQL {
 function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL, scored?: string[]): SQL {
   const lexeme = toLexeme(word);
   const prefix = `${lexeme}:*`;
-  const holds = (column: Column, query: string) => sql`${column} @@ to_tsquery('simple', ${query})`;
-
-  const terms = [holds(library.search_doc, prefix)];
-  const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
-  if (length >= MIN_SUBSTRING_LENGTH) {
-    terms.push(sql`(${nameSubstring(word)})`);
-  }
+  const terms = nameTerms(word);
   const level = sql`CASE WHEN ${holds(library.search_doc, lexeme)} THEN 1 WHEN ${holds(library.search_doc, prefix)} THEN 2 ELSE 3 END`;
   const chained = (own: SQL) => (after ? sql`GREATEST(${after}.level, ${own})` : own);
   const join = (id: Column) => (after ? sql` INNER JOIN ${after} ON ${after}.id = ${id}` : sql``);
@@ -347,13 +364,12 @@ function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL, scor
   const names = sql`SELECT ${library.id}, ${chained(level)} AS level${scores} FROM ${library}${join(library.id)} WHERE ${sql.join(terms, sql` OR `)}`;
   if (!tracks) return sql`${name} AS MATERIALIZED (${names})`;
 
-  // Letters and digits only: `o)))` as a word start is every word starting with `o`.
-  const starts = lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH;
   const trackDoc = library_track_index.search_doc;
-  const trackLevel = starts ? sql`CASE WHEN ${holds(trackDoc, lexeme)} THEN 4 ELSE 5 END` : sql`4`;
+  const query = trackQuery(word);
+  const trackLevel = query === lexeme ? sql`4` : sql`CASE WHEN ${holds(trackDoc, lexeme)} THEN 4 ELSE 5 END`;
   const namesCte = sql`${name}n`;
   return sql`${namesCte} AS MATERIALIZED (${names}), ${name} AS MATERIALIZED (SELECT * FROM ${namesCte}
-    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level${scored ? sql`, 0, 0` : sql``} FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holds(trackDoc, starts ? prefix : lexeme)}
+    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level${scored ? sql`, 0, 0` : sql``} FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holds(trackDoc, query)}
     AND NOT EXISTS (SELECT 1 FROM ${namesCte} WHERE ${namesCte}.id = ${library_track_index.library_id}))`;
 }
 
@@ -554,6 +570,23 @@ function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
   ) AS hint ON TRUE`;
 }
 
+/** A page row's match: its level, NULL for an alias record, and whether a name or track matched at all. */
+type MatchedPageRow = { id: number; page_level: number | null; page_named?: boolean };
+
+/**
+ * The hints of the page's records that matched on a track level: a level past the names, or none because an alias
+ * variant brings the record in too. The words are those a record must hold, never excluded ones. `track:` and quoted
+ * track terms, which are not parsed yet, add their terms here.
+ */
+function pageTrackHints(rows: MatchedPageRow[], branches: FlatBranch[]): Promise<Map<number, TrackMatchHint[]>> {
+  const onTracks = rows.filter((r) => r.page_named && (r.page_level === null || r.page_level > LAST_NAME_LEVEL));
+  const words = normalizeQueryWords(branches.flatMap((b) => b.words).join(' '));
+  return readTrackHints(
+    onTracks.map((r) => r.id),
+    words.map((word) => ({ word, query: trackQuery(word), inNames: sql.join(nameTerms(word), sql` OR `) }))
+  );
+}
+
 /**
  * Answer a catalog query from `library`: filtered, then ordered by level and the requested sort within a level. A
  * `found` of 0, no name or track match, leaves it to the caller whether the fallbacks have anything to add.
@@ -565,7 +598,8 @@ function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
  * @param alias Set when the alias family applies.
  * @returns The page's rows, each with its `page_level` (NULL for an alias match, on a track level or not) and, with
  *   more than one family, its `page_family` (0 for a name or an exact variant, 1 for an alias, 2 for a track); the
- *   count of every record; and the count of name and track matches.
+ *   count of every record; the count of name and track matches; and, with track levels on, the page's track hints by
+ *   record id.
  */
 export async function searchFlatFirst(
   branches: FlatBranch[],
@@ -573,7 +607,7 @@ export async function searchFlatFirst(
   view: { projection: SQL; joins: SQL },
   typedQuery: string = params.q,
   alias?: AliasSearch
-): Promise<{ rows: unknown[]; total: number; found: number }> {
+): Promise<{ rows: unknown[]; total: number; found: number; trackHints?: Map<number, TrackMatchHint[]> }> {
   const variants = alias && aliasTexts(branches, typedQuery, alias);
   const tracks = getTrackIndexConfig().enabled;
   // Only a word a record must hold can put it on a track level; an excluded one just reads the tracks.
@@ -603,20 +637,20 @@ export async function searchFlatFirst(
   let lead = sql``;
   // A record on no name level that a variant brings in is an alias match, whether or not it is on a track level.
   const noName = trackFamily
-    ? sql`(matched.level IS NULL OR matched.level > ${LAST_NAME_LEVEL})`
+    ? sql`(matched.level IS NULL OR matched.level > ${LAST_NAME_LEVEL_SQL})`
     : sql`matched.level IS NULL`;
   const aliasMember = sql`${library.id} IN (SELECT id FROM aliased)`;
   // The family of a candidate, when there are several: 1 for an alias record, 2 for a track one.
   let family = !trackFamily
     ? sql`CASE WHEN matched.level IS NULL THEN 1 ELSE 0 END`
     : variants
-      ? sql`CASE WHEN matched.level IS NULL THEN 1 WHEN matched.level > ${LAST_NAME_LEVEL}
+      ? sql`CASE WHEN matched.level IS NULL THEN 1 WHEN matched.level > ${LAST_NAME_LEVEL_SQL}
           THEN CASE WHEN ${aliasMember} THEN 1 ELSE 2 END ELSE 0 END`
-      : sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL} THEN 2 ELSE 0 END`;
+      : sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 2 ELSE 0 END`;
   // An alias match on a track level sorts with the other alias matches, which have no level.
   let pageLevel = sql`matched.level`;
   if (trackFamily && variants) {
-    pageLevel = sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL} AND ${aliasMember} THEN NULL ELSE matched.level END`;
+    pageLevel = sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} AND ${aliasMember} THEN NULL ELSE matched.level END`;
   }
   if (sort === 'relevance') {
     columns = sql`matched.exact_score AS page_exact, matched.album_score AS page_album, ${PLAYS_KEY} AS page_plays`;
@@ -626,14 +660,16 @@ export async function searchFlatFirst(
     if (isBareWords(branches)) {
       // A track match is ranked by level and plays, so its names are not compared.
       const named = nameGroup(typedQuery.trim());
-      const group = trackFamily ? sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL} THEN 3 ELSE ${named} END` : named;
+      const group = trackFamily
+        ? sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 3 ELSE ${named} END`
+        : named;
       if (variants) {
         // An exact variant's records are placed among the names: after level 1, ahead of the other levels.
         // `IN`, which Postgres hashes: a join to a CTE it takes to be small is run once for every record.
         const isExact = sql`${library.id} IN (SELECT id FROM variant_exact)`;
         family = trackFamily
           ? sql`CASE WHEN ${noName} AND ${isExact} THEN 0 WHEN ${noName} AND ${aliasMember} THEN 1
-              WHEN matched.level > ${LAST_NAME_LEVEL} THEN 2 ELSE 0 END`
+              WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 2 ELSE 0 END`
           : sql`CASE WHEN matched.level IS NULL AND NOT (${isExact}) THEN 1 ELSE 0 END`;
         // Exact records are among `aliased`, so they lose a track level as other alias matches do.
         const nameRank = trackFamily
@@ -721,8 +757,14 @@ export async function searchFlatFirst(
     ) AS deduped
     ORDER BY ${position}, id ASC
   `;
-  const rows = (await db.execute(dataQuery)) as unknown as { page_total: number; page_found: number }[];
-  if (rows.length > 0) return { rows, total: rows[0].page_total, found: rows[0].page_found };
+  const rows = (await db.execute(dataQuery)) as unknown as (MatchedPageRow & {
+    page_total: number;
+    page_found: number;
+  })[];
+  if (rows.length > 0) {
+    const trackHints = trackFamily ? await pageTrackHints(rows, branches) : undefined;
+    return { rows, total: rows[0].page_total, found: rows[0].page_found, trackHints };
+  }
   // Every page row carries the counts, so only an empty page past the first needs them read: on the first, an empty
   // page is an empty answer.
   if (params.page === 0) return { rows, total: 0, found: 0 };
