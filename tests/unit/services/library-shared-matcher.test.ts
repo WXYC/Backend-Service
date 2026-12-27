@@ -659,14 +659,19 @@ describe('shared catalog matcher', () => {
 
     const run = async (q: string, order: 'asc' | 'desc' = 'asc') =>
       (await statementsFor(q, { sort: 'relevance', order })).map((s) => s.replace(/\s+/g, ' '));
+    // Below level 3: this word starts a word of the names, and so did those before it.
     const score = (query: string) =>
-      `CASE WHEN w1.level < 3 THEN ts_rank(library.search_doc, to_tsquery('simple', ${query})) ELSE 0 END`;
+      `CASE WHEN library.search_doc @@ to_tsquery('simple', 'Juana':*) AND w0.level < 3 THEN ts_rank(library.search_doc, to_tsquery('simple', ${query})) ELSE 0 END`;
 
     it("ranks all of a branch's words as whole words and as word starts, and scores level 3 zero", async () => {
       const [data] = await run('Juana Molina');
 
       expect(data).toContain(`${score("'Juana' & 'Molina'")} AS exact_score`);
       expect(data).toContain(`${score("'Juana':* & 'Molina':*")} AS album_score`);
+      // computed where the last word's names are read, so matched does not go back to library
+      expect(data).toContain(
+        'matched AS MATERIALIZED (SELECT w1.id, w1.level, w1.exact_score, w1.album_score FROM w1)'
+      );
     });
 
     it('orders by level, exact score, text score, plays and id, with the same keys on both sides of the page', async () => {
