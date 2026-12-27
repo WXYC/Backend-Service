@@ -104,7 +104,7 @@ Do steps 2 to 6 away from 13:37 UTC (5:37 AM PST, 6:37 AM PDT), and start while 
    ORDER BY d.source, d.source_batch;
    ```
 
-   Expect `override` rows of this batch, `compilation` rows (they hold no batch) and perhaps a few `override` rows with none.
+   Expect `override` rows of this batch, `compilation` rows (they hold no batch) and perhaps a few `override` rows with none. Write the counts down: step 5 needs them, and after step 4's `COMMIT` this query no longer finds these rows.
 
 4. Clear the release number on those rows. `UPDATE` must report the total of step 3's counts: `COMMIT` if it does, `ROLLBACK` if not.
 
@@ -132,7 +132,7 @@ Do steps 2 to 6 away from 13:37 UTC (5:37 AM PST, 6:37 AM PDT), and start while 
    - `pass_floor_holds` is true. If not, the pins still in LML are not in the discogs-cache with a track: fix that first.
    - `count_floor_holds` and `deletes_allowed` are true and `held` is 0. If not, step 4 was not committed, or more pins are missing than are listed.
    - `removed_pins` is at least the number of `override` rows in step 3 (both kinds), less any listed records you know were pinned again or flagged `discogs_unavailable` since. Fewer, 0 above all, means the LML the job asks still has the pins: do step 2 on its own discogs-cache, then the dry run again (from step 3 if the job has run since). With no `override` rows in step 3 this cannot tell.
-   - `removed_pins` is at most that number of `override` rows plus the count above. More means pins outside the batch are missing: find out why, and put them back, first.
+   - `removed_pins` is at most that number of `override` rows plus the count above. More means pins outside the batch are missing: find out why first. Put back a pin lost by accident; if each was removed on purpose, go on.
 
 6. Run the job, or leave it to the nightly run if `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` is set for it. Each record moves to its compilation or album metadata tracks, or loses both rows.
 
