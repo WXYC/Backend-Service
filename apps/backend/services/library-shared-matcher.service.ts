@@ -26,8 +26,8 @@
  * 3 names substring (those three plus label; see {@link wordMatches} for which words qualify), and, behind
  * `CATALOG_TRACK_INDEX_MATCH_ENABLED`, 4 tracks whole word and 5 tracks prefix (`library_track_index.search_doc`:
  * titles and credits). Every level ignores accents (see `foldedText`), typed or filed. Track text is stored folded;
- * names are not, so each name test is made as {@link inEitherSpelling} makes it. Only alias variants are compared as
- * typed.
+ * names are not, so each name test is made as {@link inEitherSpelling} makes it. Alias variants are compared as filed:
+ * by similarity with the text as typed, and as a whole value with it or its fold.
  *
  * A record on level 4 or 5 is in the third family, tracks, unless an alias variant brings it in too: then it is an
  * alias match, or under `relevance` with an exact variant, one of the names. Either way the page's copy of it gets
@@ -507,9 +507,18 @@ function nameGroup(wholeQuery: string, accented: Accented): SQL {
 /** The request's alias settings, when the alias family applies to it. */
 export type AliasSearch = { minSimilarity: number };
 
-/** A variant that is `text`, ignoring case. The `ILIKE` lets the trigram index find the rows `lower` then confirms. */
-const variantIs = (text: string): SQL =>
-  sql`${ilikeEscaped(sql`asa.variant`, text, 'exact')} AND lower(asa.variant) = lower(${text})`;
+/**
+ * A variant that is `text` or its fold, ignoring case, so an accented query is exactly a variant filed plain. Variants
+ * are not folded. Each `ILIKE` lets the trigram index find the rows `lower` then confirms.
+ */
+function variantIs(text: string): SQL {
+  const is = (spelling: string | SQL, like: string | SQL) =>
+    sql`${ilikePattern(sql`asa.variant`, like)} AND lower(asa.variant) = lower(${spelling})`;
+  const folded = foldedTerm(text);
+  const asTyped = is(text, likePattern(text, 'exact'));
+  if (folded === text) return asTyped;
+  return anyOf([asTyped, is(folded, foldedTerm(likePattern(text, 'exact')))]);
+}
 
 const aliasRows = sql`${artist_search_alias} asa`;
 
@@ -552,7 +561,8 @@ type MatchOptions = {
  *
  * With `alias`, the chain ends in `candidates`: the matched records, then with a NULL level those that only a variant
  * brings in. A branch's excluded words and other terms bound its variants' records as they bound its matches. A query
- * of bare words also gets `variant_exact(id)`, every record of an artist with a variant that is the typed query.
+ * of bare words also gets `variant_exact(id)`, every record of an artist with a variant that is the typed query (see
+ * {@link variantIs}).
  *
  * With `tracks`, words match track data too. `trackFamily` is set when a record can then be on a track level, and
  * makes `aliased(id)`, every record a variant brings in, a CTE of its own for the page to read.
@@ -664,7 +674,9 @@ export function firstPageShares(
  * from. It runs for the page's rows only.
  */
 function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
-  const texts = whole === undefined ? similar : [...similar, whole];
+  const texts: (string | SQL)[] = whole === undefined ? [...similar] : [...similar, whole];
+  // So that the variant an accented query is exactly, filed plain, is the closest of those reported.
+  if (whole !== undefined && foldedTerm(whole) !== whole) texts.push(foldedTerm(whole));
   const tests = [
     ...similar.map((text) => aliasVariantMatches(text, minSimilarity)),
     ...(whole === undefined ? [] : [variantIs(whole)]),

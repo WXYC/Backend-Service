@@ -669,6 +669,39 @@ describe('shared catalog matcher', () => {
       expect(data.includes(`lower(asa.variant) = lower(${q})`)).toBe(wholly);
     });
 
+    // Both places that ask whether a variant is the typed query: the records it brings in, and the variant reported.
+    const wholeVariant = async (q: string) => {
+      const [data] = await statementsFor(q, { sort: 'relevance' });
+      const statement = data.replace(/\s+/g, ' ');
+      return [
+        statement.match(/variant_exact AS MATERIALIZED \((.*?)\), candidates AS/)?.[1],
+        statement.match(/LEFT JOIN LATERAL \((.*?)\) AS hint/)?.[1].trim(),
+      ];
+    };
+
+    it('compares variants with a query without an accent as typed alone', async () => {
+      const test = "asa.variant ILIKE Juana ESCAPE '\\' AND lower(asa.variant) = lower(Juana)";
+
+      expect(await wholeVariant('Juana')).toEqual([
+        `SELECT library.id FROM WHERE library.artist_id IN (SELECT asa.artist_id FROM asa WHERE ${test})`,
+        'SELECT GREATEST(similarity(asa.variant, Juana), similarity(asa.variant, Juana)) AS alias_max_sim, ' +
+          'asa.variant AS alias_matched_variant, asa.source AS alias_matched_source FROM asa ' +
+          'WHERE page.page_level IS NULL AND asa.artist_id = library_artist_view.artist_id ' +
+          `AND ((asa.variant % Juana AND similarity(asa.variant, Juana) >= 0.4) OR (${test})) ` +
+          'ORDER BY alias_max_sim DESC, asa.variant ASC LIMIT 1',
+      ]);
+    });
+
+    it('also compares variants with the fold of an accented query', async () => {
+      const [exact, hint] = await wholeVariant('Múm');
+
+      for (const statement of [exact, hint]) {
+        expect(statement).toContain("asa.variant ILIKE Múm ESCAPE '\\' AND lower(asa.variant) = lower(Múm)");
+        expect(statement).toContain('"fold_artist_name"(Múm::text)');
+      }
+      expect(hint).toMatch(/GREATEST\(.*similarity\(asa\.variant, translate\(.*\) AS alias_max_sim/);
+    });
+
     it.each(['NOT Stereolab', 'artist:Stereolab', '"Cat Power"'])('%j reads no alias table', async (q) => {
       for (const sql of await statementsFor(q)) expect(sql).not.toContain('asa.');
     });
