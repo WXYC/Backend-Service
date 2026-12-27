@@ -15,6 +15,10 @@
  *      it puts names equal to the whole query ahead of everything, the level included (see {@link nameGroup}).
  *   3. Project: `library_artist_view` joins the page's rows only.
  *
+ * A quoted term holds in a name that has its words together and in order, or that is the whole term (see
+ * {@link quotedNameTests}). Under `relevance`, names equal to a quoted term go ahead of everything, as below for
+ * bare words.
+ *
  * With aliases on, the records of an artist with a matching `artist_search_alias` variant join as a second family
  * after the name matches, with room for them reserved on the first page (see {@link firstPageShares}). Under
  * `relevance`, records named as the whole query take their places before that room is reserved, and a variant that
@@ -96,6 +100,12 @@ export function normalizeQueryWords(q: string): string[] {
   });
 }
 
+/**
+ * A parsed term. `whole` marks a quoted one that is compared as a whole value only, and names no record exactly:
+ * the typed text, quote marks included, that a single quoted term is also searched as.
+ */
+export type CatalogTerm = SearchCondition<CatalogField> & { whole?: true };
+
 /** One `OR` branch of a query. */
 export type FlatBranch = {
   /** Words a record must hold; they alone decide its level. */
@@ -103,7 +113,7 @@ export type FlatBranch = {
   /** Words a record must not hold at any level. */
   excluded: string[];
   /** Field and quoted terms, negated or not (see {@link termPredicate}). */
-  terms: SearchCondition<CatalogField>[];
+  terms: CatalogTerm[];
   /** Set when no term of the query has a letter or digit: `words` are then substrings, not words. */
   substrings?: true;
   /** Set when the term limit cut a bare-word query: the caller must search `words` everywhere, fallbacks included. */
@@ -168,13 +178,50 @@ function inEitherSpelling(
   ];
 }
 
-function termPredicate({ field, value, exact, negated }: SearchCondition<CatalogField>, records: AccentedRecords): SQL {
+/**
+ * A text as its words: lower-cased, each run of anything but letters and digits one space, and a space at each end, so
+ * that one text holds another's words exactly when it holds this form of it. NULL for a text with no word. Typed and
+ * filed text both go through it, so they cannot be split differently.
+ */
+const asWords = (text: Column | SQL): SQL =>
+  sql`' ' || NULLIF(btrim(regexp_replace(lower(normalize(${text}, NFC)), '[^[:alnum:]]+', ' ', 'g')), '') || ' '`;
+
+/**
+ * The tests under any of which a name holds the words of a quoted value together and in order, or none when it has no
+ * word. Each column is tested on its own, so no phrase runs from one name into the next. The `ILIKE` for the runs of
+ * letters and digits in order rejects no name that holds the words, and its trigrams let an index find the rows, which
+ * `search_doc` cannot do: its parser keeps "AC/DC" and "R.E.M." whole.
+ */
+function quotedNameTests(value: string, columns: Column[], accented: Accented): SQL[] {
+  const runs = value
+    .normalize('NFC')
+    .match(/[\p{L}\p{M}\p{N}]+/gu)
+    ?.filter((run) => HAS_LETTER_OR_DIGIT.test(run));
+  if (!runs) return [];
+  const near = `%${runs.join('%')}%`;
+  return inEitherSpelling(value, accented, (text, folded) => {
+    const like = folded ? foldedTerm(near) : near;
+    const words = asWords(sql`${text}::text`);
+    return columns.map(
+      (column) =>
+        sql`(${ilikePattern(stored(column, folded), like)} AND strpos(${asWords(stored(column, folded))}, ${words}) > 0)`
+    );
+  });
+}
+
+/** The names a quoted term without a field is looked for in. */
+const QUOTED_COLUMNS = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
+
+function termPredicate({ field, value, exact, negated, whole }: CatalogTerm, records: AccentedRecords): SQL {
   const accented = records(value);
-  const columns = field === 'all' ? Object.values(FLAT_COLUMNS) : [FLAT_COLUMNS[field]];
+  const everywhere = exact ? QUOTED_COLUMNS : Object.values(FLAT_COLUMNS);
+  const columns = field === 'all' ? everywhere : [FLAT_COLUMNS[field]];
+  // A quoted term is also compared as a whole value: that alone finds a name of punctuation, such as "!!!".
   const tests = inEitherSpelling(likePattern(value, exact ? 'exact' : 'contains'), accented, (like, folded) =>
     columns.map((column) => ilikePattern(stored(column, folded), like))
   );
-  // A negated or quoted term keeps to the text as typed: the wider test would also exclude more.
+  if (exact && !whole) tests.push(...quotedNameTests(value, columns, accented));
+  // A negated field word keeps to the text as typed: the wider test would also exclude more. A quoted term has its own.
   const pattern = exact || negated ? undefined : wholeWordsPattern(value);
   // `~*`, not a `tsvector` test: the tokenizer keeps "AC/DC" and "R.E.M." as one word each. The trigram indexes serve
   // it only when some run gives them trigrams; when every run has one or two characters (`R&B`, `of,`), or is CJK,
@@ -192,8 +239,8 @@ function termPredicate({ field, value, exact, negated }: SearchCondition<Catalog
 }
 
 /** A branch's terms, each once: the match ignores case, so conditions differing only in case are one term. */
-function distinctTerms(group: SearchCondition<CatalogField>[]): SearchCondition<CatalogField>[] {
-  const terms = new Map<string, SearchCondition<CatalogField>>();
+function distinctTerms(group: CatalogTerm[]): CatalogTerm[] {
+  const terms = new Map<string, CatalogTerm>();
   for (const c of group) {
     const key = JSON.stringify([c.field, c.exact, c.negated, c.value.toLowerCase()]);
     // The first spelling is the one searched.
@@ -215,14 +262,14 @@ function distinctTerms(group: SearchCondition<CatalogField>[]): SearchCondition<
  *
  * @throws {WxycError} 400 when a query with `NOT`, `OR`, a field or a quoted term holds more than `MAX_OPERANDS` terms.
  */
-export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatBranch[] {
+export function planBranches(conditions: CatalogTerm[]): FlatBranch[] {
   const isSymbols = (c: SearchCondition<CatalogField>) =>
     c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND' && !HAS_LETTER_OR_DIGIT.test(c.value);
   if (conditions.length > 0 && conditions.every(isSymbols)) {
     const words = distinctTerms(conditions).map((c) => c.value);
     return limitTerms([{ words, excluded: [], terms: [], substrings: true }], conditions.length);
   }
-  const groups: SearchCondition<CatalogField>[][] = [[]];
+  const groups: CatalogTerm[][] = [[]];
   for (const condition of conditions) {
     if (condition.operator === 'OR') groups.push([]);
     groups[groups.length - 1].push(condition);
@@ -471,8 +518,9 @@ const NAME_PREFILTER_LENGTH = 8;
 
 /**
  * Where a record sorts under `relevance`, ahead of the level: 1 when its artist name, album title or alternate
- * artist name equals the whole query ignoring case, 2 when it does so once accents, punctuation and spaces are ignored on
- * both sides, 3 otherwise. SQL does both sides of each comparison, so they cannot disagree.
+ * artist name (or one of `columns`) equals the whole query, or a quoted term, ignoring case, 2 when it does so once
+ * accents, punctuation and spaces are ignored on both sides, 3 otherwise. SQL does both sides of each comparison, so
+ * they cannot disagree.
  *
  * Every matched record is compared, so a name is normalized only if it starts as the query does once punctuation
  * and spaces are skipped: an anchored match fails on the first differing character, far cheaper than rewriting the
@@ -480,9 +528,12 @@ const NAME_PREFILTER_LENGTH = 8;
  * Each one that is not a letter or digit is escaped, with its backslash kept beside it: the collation decides which
  * characters the normalization already removed.
  */
-function nameGroup(wholeQuery: string, accented: Accented): SQL {
+function nameGroup(
+  wholeQuery: string,
+  accented: Accented,
+  columns: Column[] = [library.artist_name, library.album_title, library.alternate_artist_name]
+): SQL {
   const query = sql`${foldedTerm(wholeQuery)}::text`;
-  const columns = [library.artist_name, library.album_title, library.alternate_artist_name];
   const names = columns.map((name) => sql`${name}`);
   // Only an accented name differs from its fold, so only those are folded, row by row.
   const folded = accented
@@ -502,6 +553,30 @@ function nameGroup(wholeQuery: string, accented: Accented): SQL {
   );
   const equalApart = oneOfNames(withoutPunctuation(query), folded, normalizedName);
   return sql`CASE WHEN ${equal} THEN 1 WHEN ${equalApart} THEN 2 ELSE 3 END`;
+}
+
+/** The quoted terms that name records: the positive ones, but for the typed text (see {@link CatalogTerm}). */
+const quotedNames = (terms: CatalogTerm[]): CatalogTerm[] => terms.filter((t) => t.exact && !t.negated && !t.whole);
+
+/**
+ * A branch's {@link nameGroup} for its quoted terms, the best over them, or 3 with none. A field term compares its
+ * own name; one without a field, the names a bare query is compared with.
+ */
+function quotedGroup(terms: CatalogTerm[], records: AccentedRecords): SQL {
+  const groups = quotedNames(terms).map(({ field, value }) =>
+    nameGroup(value.trim(), records(value), field === 'all' ? undefined : [FLAT_COLUMNS[field]])
+  );
+  if (groups.length === 0) return sql`3`;
+  return groups.length === 1 ? groups[0] : sql`LEAST(${sql.join(groups, sql`, `)})`;
+}
+
+/**
+ * Whether a query is bare words and quoted terms without a field, all joined by `AND`, such as a name filed with quote
+ * marks.
+ */
+function isWordsAndQuotes([first, ...others]: FlatBranch[]): boolean {
+  const onEveryName = (t: CatalogTerm) => t.exact && !t.negated && t.field === 'all';
+  return others.length === 0 && first.words.length > 0 && first.excluded.length === 0 && first.terms.every(onEveryName);
 }
 
 /** The request's alias settings, when the alias family applies to it. */
@@ -557,7 +632,8 @@ type MatchOptions = {
 
 /**
  * The `matched(id, level)` CTE chain. `MATERIALIZED`, or Postgres may inline it into the view join. `scored` adds
- * `exact_score` and `album_score`, each the highest over the branches the record matches.
+ * `exact_score` and `album_score`, each the highest over the branches the record matches, and, when a term is quoted,
+ * `name_group`, the best of its branches' {@link quotedGroup}.
  *
  * With `alias`, the chain ends in `candidates`: the matched records, then with a NULL level those that only a variant
  * brings in. A branch's excluded words and other terms bound its variants' records as they bound its matches. A query
@@ -596,6 +672,7 @@ function matchedCte(
       );
 
   const similar: SQL[] = [];
+  const grouped = scored && branches.some((b) => quotedNames(b.terms).length > 0);
   const selects = branches.map(({ words, excluded, terms, substrings }) => {
     const predicates = terms.map((term) => termPredicate(term, records));
     const held = substrings ? undefined : chain(words);
@@ -610,29 +687,31 @@ function matchedCte(
       similar.push(recordsByVariant(test, [...predicates, ...exclusions]));
     }
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
+    const group = grouped ? sql`, ${quotedGroup(terms, records)} AS name_group` : sql``;
     if (!held) {
       const scores = scored ? sql`, 0 AS exact_score, 0 AS album_score` : sql``;
-      return sql`SELECT ${library.id}, 1 AS level${scores} FROM ${library}${where}`;
+      return sql`SELECT ${library.id}, 1 AS level${scores}${group} FROM ${library}${where}`;
     }
 
     const { name } = held;
     const onLibrary = conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${name}.id${where}` : sql``;
     const scores = scored ? sql`, ${name}.exact_score, ${name}.album_score` : sql``;
-    return sql`SELECT ${name}.id, ${name}.level${scores} FROM ${name}${onLibrary}`;
+    return sql`SELECT ${name}.id, ${name}.level${scores}${group} FROM ${name}${onLibrary}`;
   });
 
   const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
+  const bestGroup = grouped ? sql`, MIN(name_group) AS name_group` : sql``;
   const matched =
     selects.length === 1
       ? selects[0]
-      : sql`SELECT id, MIN(level) AS level${bestScores} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
+      : sql`SELECT id, MIN(level) AS level${bestScores}${bestGroup} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
   const words = ctes.map((cte) => sql`${cte}, `);
   const withMatched = sql`WITH ${sql.join(words, sql``)}matched AS MATERIALIZED (${matched})`;
   if (!alias) return withMatched;
 
   const exact = alias.whole === undefined ? undefined : recordsByVariant(variantIs(alias.whole), []);
   const sources = [...similar, ...(exact ? [sql`SELECT id FROM variant_exact`] : [])];
-  const noScores = scored ? sql`, 0, 0` : sql``;
+  const noScores = sql`${scored ? sql`, 0, 0` : sql``}${grouped ? sql`, 3` : sql``}`;
   const union = sql.join(sources, sql` UNION `);
   return sql`${withMatched}${exact ? sql`, variant_exact AS MATERIALIZED (${exact})` : sql``}${
     trackFamily ? sql`, aliased AS MATERIALIZED (${union})` : sql``
@@ -778,6 +857,9 @@ export async function searchFlatFirst(
   let lead = sql``;
   // Set when the rows carry `page_name_group`.
   let byName = false;
+  // A track match is ranked by level and plays, so its names are not compared.
+  const onNames = (group: SQL) =>
+    trackFamily ? sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 3 ELSE ${group} END` : group;
   // A record on no name level that a variant brings in is an alias match, whether or not it is on a track level.
   const noName = trackFamily
     ? sql`(matched.level IS NULL OR matched.level > ${LAST_NAME_LEVEL_SQL})`
@@ -798,15 +880,19 @@ export async function searchFlatFirst(
   if (sort === 'relevance') {
     columns = sql`matched.exact_score AS page_exact, matched.album_score AS page_album, ${PLAYS_KEY} AS page_plays`;
     keys = sql`page_exact DESC, page_album DESC, page_plays DESC`;
-    // Names are compared with the query as typed, and only for bare words: field, quoted and negated terms never
-    // affect rank, and neither side of an `OR` is the whole query.
-    if (isBareWords(branches)) {
+    // Names are compared with the query as typed for bare words, and otherwise with its positive quoted terms: other
+    // field and negated terms never affect rank, and neither side of an `OR` is the whole query.
+    if (branches.some((b) => quotedNames(b.terms).length > 0)) {
       byName = true;
-      // A track match is ranked by level and plays, so its names are not compared.
-      const named = nameGroup(typedQuery.trim(), accented(typedQuery));
-      const group = trackFamily
-        ? sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 3 ELSE ${named} END`
-        : named;
+      // A name typed as it is filed, its quote marks among its words, is still the whole query.
+      const group = isWordsAndQuotes(branches)
+        ? sql`LEAST(matched.name_group, ${nameGroup(typedQuery.trim(), accented(typedQuery))})`
+        : sql`matched.name_group`;
+      columns = sql`${onNames(group)} AS page_name_group, ${columns}`;
+      lead = sql`page_name_group ASC, `;
+    } else if (isBareWords(branches)) {
+      byName = true;
+      const group = onNames(nameGroup(typedQuery.trim(), accented(typedQuery)));
       if (variants) {
         // An exact variant's records are placed among the names: after level 1, ahead of the other levels.
         // `IN`, which Postgres hashes: a join to a CTE it takes to be small is run once for every record.

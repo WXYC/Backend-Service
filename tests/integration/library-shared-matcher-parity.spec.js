@@ -80,7 +80,7 @@ const PARITY = [
   ['punctuation only, a name', '!!!', ['bang']],
   ['punctuation only, inside a name', '&', ['mood']],
   ['a name filed with quote marks inside it', 'Eddie "Lockjaw" Davis', ['filed']],
-  ['an entirely quoted part of such a name', '"Lockjaw"', []],
+  ['an entirely quoted part of such a name', '"Lockjaw"', ['filed']],
   ['a mixed quoted query that matches', 'cat "Moon Pix"', ['moon']],
   ['an exact variant, five results', 'qzafx', ['sessions', 'drukqs', 'syro', 'ambient', 'remixes'], { n: 5 }],
   ['a compilation credit, from the fallback', 'zanzibar quorum', ['compilation']],

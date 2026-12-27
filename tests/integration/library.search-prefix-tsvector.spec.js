@@ -522,7 +522,7 @@ describe('GET /library — prefix tsvector (BS#670)', () => {
     const OR_ID = 7962;
     // [rule, text, probes returned, probes left out]
     const CASES = [
-      ['a quoted term is the whole value', '"zzflag power"', [PLAIN_ID], [GREAT_ID, OR_ID]],
+      ['a quoted term is its words together', '"zzflag power"', [PLAIN_ID], [GREAT_ID, OR_ID]],
       ['a leading "-" is still not exclusion', 'zzflag -great', [GREAT_ID], [PLAIN_ID]],
       ['a lower-case "or" is still a word', 'zzflag or power', [OR_ID], [GREAT_ID, PLAIN_ID]],
       ['an upper-case OR is disjunction', 'great OR zzflag', [GREAT_ID, PLAIN_ID, OR_ID], []],

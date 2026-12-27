@@ -1,7 +1,7 @@
 /**
  * The shared catalog matcher's second pass for a mixed quoted query, against Postgres: names filed with quote marks
  * inside them are found, and a quoted query that matches something, or is entirely quoted, keeps its first answer. A single quoted term is
- * also matched with its marks, which finds titles filed wholly in them.
+ * also matched with its marks, which finds names filed wholly in them.
  */
 const { getTestDb } = require('../utils/db');
 const { runTsxDriver } = require('../utils/run-tsx-driver');
@@ -27,7 +27,8 @@ const VARIANT = ['first', 'Zorbo "Quux" Blatt'];
 // [rule, flag, query, expected probes in result order]
 const CASES = [
   ['finds a name filed with quote marks, exact name first', 'true', 'Eddie "Lockjaw" Davis', ['filed', 'quartet']],
-  ['an entirely quoted query is not searched again', 'true', '"Lockjaw"', []],
+  ['an entirely quoted query is one phrase', 'true', '"Lockjaw Davis"', ['quartet', 'filed']],
+  ['a quoted word is found wherever it is filed', 'true', '"Lockjaw"', ['quartet', 'filed']],
   ['finds a title filed wholly in quote marks', 'true', '"The Zzqt Mando Boys"', ['wrapped']],
   ['finds a title filed with only an opening mark', 'true', '"Guitars from Zzqt Agadez Vol. 7', ['opened']],
   ['a mixed query that matches keeps its whole-value term', 'true', 'cat "Moon Pix"', ['moon']],
