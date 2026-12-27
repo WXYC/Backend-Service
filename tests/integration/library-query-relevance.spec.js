@@ -148,7 +148,8 @@ describe('GET /library/query sort=relevance', () => {
     const BY_PLAYS = ['title', 'dots', 'pitch', 'signs'];
     const counts = { signs: 0, pitch: 4, title: 9, dots: 5 };
     let fallback;
-    let merged;
+    let exact;
+    let similar;
 
     beforeAll(async () => {
       for (const key of CREDITED) {
@@ -160,16 +161,18 @@ describe('GET /library/query sort=relevance', () => {
       }
       const batch = ['asc', 'desc'].map((order) => ({ q: 'zanzibar drift', sort: 'relevance', order }));
       fallback = search(batch, 'true', { CATALOG_TRACK_SEARCH_CTA_ENABLED: 'true' });
+      const withAliases = { CATALOG_TRACK_SEARCH_CTA_ENABLED: 'true', CATALOG_SEARCH_ALIAS_ENABLED: 'true' };
       await sql.unsafe(
         `INSERT INTO "${SCHEMA}".artist_search_alias (artist_id, source, variant, method, confidence, last_verified_at)
          VALUES ($1, 'discogs_name_variation', 'Zanzibar Drift', 'probe', 1, now())`,
         [artistIds['Juana Molina']]
       );
-      merged = search(batch, 'true', {
-        CATALOG_TRACK_SEARCH_CTA_ENABLED: 'true',
-        CATALOG_SEARCH_ALIAS_ENABLED: 'true',
-      });
-    }, 300000);
+      exact = search(batch, 'true', withAliases);
+      // Close enough to match, but no longer the query itself.
+      await sql`UPDATE ${sql(SCHEMA)}.artist_search_alias SET variant = 'Zanzibar Drifts'
+                WHERE artist_id = ${artistIds['Juana Molina']}`;
+      similar = search(batch, 'true', withAliases);
+    }, 400000);
 
     afterAll(async () => {
       await sql`DELETE FROM ${sql(SCHEMA)}.artist_search_alias WHERE artist_id = ${artistIds['Juana Molina']}`;
@@ -180,8 +183,12 @@ describe('GET /library/query sort=relevance', () => {
       expect(fallback[index].rows.map((row) => row.plays)).toEqual(BY_PLAYS.map((key) => counts[key]));
     });
 
-    test.each([0, 1])('keep that order ahead of the alias-only rows in the merge (order %#)', (index) => {
-      expect(probeKeys(merged[index])).toEqual([...BY_PLAYS, 'second', 'partial']);
+    test.each([0, 1])("follow an exact variant's records, keeping that order (order %#)", (index) => {
+      expect(probeKeys(exact[index])).toEqual(['second', 'partial', ...BY_PLAYS]);
+    });
+
+    test.each([0, 1])('keep that order ahead of the records of a similar variant (order %#)', (index) => {
+      expect(probeKeys(similar[index])).toEqual([...BY_PLAYS, 'second', 'partial']);
     });
   });
 

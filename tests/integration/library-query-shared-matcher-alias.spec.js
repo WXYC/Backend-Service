@@ -184,7 +184,7 @@ describe('shared catalog matcher alias family', () => {
     for (const [index, [key, [name, variants]]] of Object.entries(ARTISTS).entries()) {
       const [row] = await sql.unsafe(
         `INSERT INTO "${SCHEMA}".artists (artist_name, alphabetical_name, code_letters)
-         VALUES ($1, $1, 'ZQ') RETURNING id`,
+         VALUES ($1, $1, 'ZV') RETURNING id`,
         [name]
       );
       artistIds[key] = row.id;
