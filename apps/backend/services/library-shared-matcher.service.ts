@@ -5,8 +5,8 @@
  *   1. Match: each word is read once from `library`, its level a `CASE` over the terms that found the record, and
  *      once from the track table. Each read is of one table, so it can use its indexes. The words of an `OR` branch
  *      are read as a chain, each among the records holding those before it. A record matches a branch when it holds
- *      every word of it and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
- *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
+ *      every word of it and passes its other terms, and ranks there by its weakest word, the highest of those
+ *      levels. It matches the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1. A query with no letter or digit has no
  *      word: each of its terms is a substring of a name or the label, on level 1.
  *   2. Filter, order, page and count on `library`, in one statement: each row of the page carries the counts. A sort
@@ -442,7 +442,8 @@ function matchedCte(
     }
     return { key, name };
   };
-  // Longest first, as the likeliest to hold few records, and ahead of any short punctuated word.
+  // Longest first, as the likeliest to hold few records. A short punctuated word, which no trigram index narrows,
+  // so comes after any word of three letters or digits, and reads only among that word's records.
   const chain = (words: string[]) =>
     [...words]
       .sort((a, b) => lettersAndDigits(b) - lettersAndDigits(a))
