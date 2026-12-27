@@ -604,6 +604,8 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['sunny', 'King Sunny Ade', 'Juju Music', null, null, 5],
       ['sofa', 'Jessica Pratt', "Sofa's Edge", null, null, 0],
       ['profit', 'Cat Power', 'Profit Margins', null, null, 0],
+      // No query below matches it, and it leads the browse page's plays order.
+      ['decoy', 'Cat Power', 'Moon Pix Decoy', null, null, 20],
       ['tapes', 'Cat Power', 'The Stereo Lab Tapes', null, null, 9],
     ];
 
@@ -623,6 +625,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
 
     const names = {};
     let answers;
+    let browse;
 
     beforeAll(async () => {
       let playOrder = 9700;
@@ -651,8 +654,11 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
         }
       }
       await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
-      answers = search(
-        CASES_3892.map(([, q, , params]) => ({ q, sort: 'relevance', order: 'desc', limit: 100, ...params })),
+      // Other specs' records share the table and may match too: the limit keeps every match on the one page.
+      const queries = CASES_3892.map(([, q, , params]) => ({ q, sort: 'relevance', order: 'desc', ...params }));
+      // The browse page is asked for its total only.
+      [browse, ...answers] = search(
+        [{ q: '', limit: 1 }, ...queries.map((query) => ({ ...query, limit: 100000 }))],
         'true'
       );
     }, 300000);
@@ -664,8 +670,8 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
         const found = answers[index].rows.map((row) => byId.get(row.id)).filter(Boolean);
 
         expect(found).toEqual(expected);
-        // Far fewer than the table holds: never the browse page.
-        expect(answers[index].total).toBeLessThan(20);
+        // Never the browse page, which holds every record.
+        expect(answers[index].total).toBeLessThan(browse.total);
       }
     );
   });
@@ -813,7 +819,8 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       ['several punctuation runs in the wrong order', 'jigsaw d+c++', []],
       ['a LIKE wildcard in the word', 'jigsaw d%_', ['3:wild']],
       ['a backslash in the word', 'jigsaw d%_\\', ['3:wild']],
-      ['a symbol that case mapping changes', 'jigsaw vⓐ)', ['3:circled']],
+      // Typed as stored: whether `ILIKE` folds a circled letter depends on the database's locale.
+      ['a symbol beside the punctuation run', 'jigsaw vⒶ)', ['3:circled']],
       ['punctuation only', '%_\\', ['1:wild']],
     ];
 
@@ -826,7 +833,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
         ids[`short:${key}`] = names[key];
       }
       answers = search(
-        SHORTCUT_CASES.map(([, q]) => ({ q, levels: true, limit: 100 })),
+        SHORTCUT_CASES.map(([, q]) => ({ q, levels: true, limit: 100000 })),
         'true'
       );
     }, 300000);
