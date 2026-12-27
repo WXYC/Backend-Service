@@ -42,6 +42,7 @@ import {
   mountPublicAccountAudit,
 } from './account-audit-middleware';
 import { createAuthJsonBodyParser } from './json-content-type';
+import { refuseRoleCappedRoutes, refuseRoleCappedSession } from './role-capped-session-guard';
 import type { HealthCheckResponse } from '@wxyc/shared/dtos';
 import { checkRequestBanHandler } from './check-request-ban-handler';
 import { CompleteOnboardingError, completeOnboardingFromRequest } from './complete-onboarding';
@@ -271,6 +272,9 @@ if (!isTestEnv) {
 // highest-value routes. `tests/unit/auth/account-audit-mount-order.test.ts`
 // pins this as a source-text index comparison.
 app.use('/auth/admin', adminPrefixAuditMiddleware());
+
+// BS#3859: no admin route for a role-capped (QR) session. Below the audit mount, above the hand-written admin routes.
+app.use('/auth/admin', refuseRoleCappedSession);
 
 // Account-audit flat mounts, public half (BS#2537). Ahead of the rate
 // limiters below (decision 11): no session exists on these paths, so
@@ -1273,6 +1277,10 @@ if (!isTestEnv) {
 // site is a needle in tests/unit/auth/account-audit-mount-order.test.ts, so
 // keep its text stable.
 mountAuthenticatedAccountAudit(app);
+
+// BS#3859: organization management, account changes and OIDC authorization, likewise refused to a capped session.
+// Outside `!isTestEnv`, below the audit mount, above every handler.
+app.use('/auth', refuseRoleCappedRoutes);
 
 app.post('/auth/wxyc/lookup-email', lookupEmailHandler);
 app.post('/auth/wxyc/complete-onboarding', completeOnboardingHandler);

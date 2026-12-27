@@ -82,6 +82,35 @@ describe('account-audit prefix mount ordering', () => {
     expect(authenticatedMountIndex).toBeLessThan(catchAllIndex);
   });
 
+  // BS#3859: the role-capped session guard. Below the audit mounts, so a refused request is still recorded; above
+  // every handler it refuses, since Express answers in registration order.
+  describe('BS#3859 role-capped session guard ordering', () => {
+    const adminGuardIndex = statementIndex(
+      authAppSource,
+      String.raw`app\.use\('/auth/admin', refuseRoleCappedSession\);`
+    );
+    const routeGuardIndex = statementIndex(authAppSource, String.raw`app\.use\('/auth', refuseRoleCappedRoutes\);`);
+    const authenticatedMountIndex = statementIndex(authAppSource, String.raw`mountAuthenticatedAccountAudit\(app\);`);
+
+    it('mounts the admin guard between the admin audit mount and resolve-organization', () => {
+      expect(adminGuardIndex).toBeGreaterThan(auditMountIndex);
+      expect(adminGuardIndex).toBeLessThan(
+        statementIndex(authAppSource, String.raw`app\.get\('/auth/admin/resolve-organization'`)
+      );
+    });
+
+    it.each([
+      ["app.post('/auth/wxyc/lookup-email'", String.raw`app\.post\('/auth/wxyc/lookup-email'`],
+      ["app.post('/auth/wxyc/update-identity'", String.raw`app\.post\('/auth/wxyc/update-identity'`],
+      ['the better-auth catch-all', String.raw`app\.use\('/auth', holdTurnAcross\(toNodeHandler\(auth\)\)\);`],
+    ])('mounts the route guard after the authenticated audit mount and before %s', (_label, needle) => {
+      const handlerIndex = statementIndex(authAppSource, needle);
+      expect(handlerIndex).toBeGreaterThan(-1);
+      expect(routeGuardIndex).toBeGreaterThan(authenticatedMountIndex);
+      expect(routeGuardIndex).toBeLessThan(handlerIndex);
+    });
+  });
+
   // Item 3 (simplify pass, code review BS#2537 PR #2545 follow-up): closes
   // the drift-check blind spot the six hand-listed station-signup
   // ADMIN_ACTIONS entries used to be — nothing previously caught app.ts

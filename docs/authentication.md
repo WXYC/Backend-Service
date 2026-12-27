@@ -149,11 +149,30 @@ Endpoint and bootstrap list moved verbatim out of `CLAUDE.md`.
 - `roleCeiling` is `'dj'` and `capabilities` is `[]`, for DJs too.
 - `auth_user.role` (the admin flag) is never read: with no membership row, or a failed lookup, `role` is `member`.
 
-`requirePermissions` also ignores the `capabilities` claim on a token that carries `roleCeiling`, so a mint path that forgot to empty it admits nobody. A session without a ceiling is minted exactly as before. The cap applies to the JWT only. Not covered by it: the auth service's own admin, organization and account routes, which authorize from the database ([WXYC/Backend-Service#3859](https://github.com/WXYC/Backend-Service/issues/3859)); the OIDC `id_token` and userinfo claims ([#3860](https://github.com/WXYC/Backend-Service/issues/3860)); and `GET /feature-access`, which reads the account from the database ([#3861](https://github.com/WXYC/Backend-Service/issues/3861)).
+`requirePermissions` also ignores the `capabilities` claim on a token that carries `roleCeiling`, so a mint path that forgot to empty it admits nobody. A session without a ceiling is minted exactly as before. The auth service's own admin, organization and account routes authorize from the database rather than the JWT, so this cap does not reach them; they are refused to a capped session separately, see [Routes refused to a capped session](#routes-refused-to-a-capped-session-bs3859). Not covered by either: the OIDC `id_token` and userinfo claims ([#3860](https://github.com/WXYC/Backend-Service/issues/3860)); and `GET /feature-access`, which reads the account from the database ([#3861](https://github.com/WXYC/Backend-Service/issues/3861)).
 
 - **Written when the row is created**, by `databaseHooks.session.create.before` through `stampRoleCeilingOnDeviceSession`, keyed on `ctx.path === '/device/token'`. The ceiling is part of the insert, so there is no QR session without it and nothing to clean up if a later write fails. It does not replace a ceiling that is already set, and it never writes `NULL`. `tests/integration/device-authorization.spec.js` is what proves better-auth still passes that path to the hook; re-run it on a better-auth upgrade.
 - **Clients cannot write it.** It is declared as `session.additionalFields.roleCeiling` with `input: false`, so `POST /auth/update-session` refuses it. The declaration is also what puts it on better-auth's `session` objects (`auth.api.getSession`, `/get-session`).
 - **Do not use `device_flow_expires_at` for this.** That column means "expires at", and is written after the row exists by an after-hook that only logs on failure.
+
+### Routes refused to a capped session (BS#3859)
+
+A request from a session with any `role_ceiling`, by cookie or bearer, gets:
+
+```
+403 { "error": "This QR sign-in can't do that. Confirm it's you with your password or an emailed code.", "code": "ROLE_CAPPED_SESSION" }
+```
+
+`apps/auth/role-capped-session-guard.ts` holds the lists. It reads the session row on each request, so there is no JWT-expiry window. It does no member-role lookup, and if the session cannot be resolved it answers 503 and the request goes no further. Refused calls are still audited. Uncapped sessions and anonymous callers reach the existing 401 and 403 checks unchanged.
+
+- **Admin:** everything under `/auth/admin/`.
+- **Organization:** everything under `/auth/organization/` except the known reads (`ORGANIZATION_READS`), so a route a better-auth upgrade adds is refused until someone lists it. `set-active` is refused.
+- **Account:** `list-sessions`, `revoke-sessions`, `revoke-other-sessions`, `update-session`, `change-password`, `change-email`, `email-otp/change-email`, `email-otp/request-email-change`, `delete-user` (and its callback), `link-social`, `unlink-account`, `list-accounts`, `account-info`, `get-access-token`, `refresh-token`.
+- **OIDC:** `/auth/oauth2/authorize`. The ID token and userinfo claims carry the uncapped station role, and the authorization step is the only one that knows the session.
+
+Still open: `sign-out`, `revoke-session`, `update-user` and `/auth/wxyc/update-identity` (preferences and names; better-auth refuses `email` on `update-user`), and the sign-in routes (`/auth/sign-in/*`, `email-otp/send-verification-otp`), which are how the user lifts the cap. `/auth/device/*` is not guarded: approving another QR creates another capped session.
+
+The guard matches on the path better-auth will route to (`new URL(...).pathname`), not the path as sent, so dot segments cannot step around it.
 
 ## Role grant data and mock sync
 
