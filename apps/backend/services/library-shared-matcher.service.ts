@@ -161,9 +161,14 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
   return limitTerms(branches, conditions.length);
 }
 
+/** Whether a query is bare words joined by `AND`: one branch, with nothing excluded and no field or quoted term. */
+function isBareWords([first, ...others]: FlatBranch[]): boolean {
+  return first !== undefined && others.length === 0 && first.excluded.length + first.predicates.length === 0;
+}
+
 function limitTerms(branches: FlatBranch[], conditionCount: number): FlatBranch[] {
-  const [first, ...others] = branches;
-  if (first && others.length === 0 && first.excluded.length + first.predicates.length === 0) {
+  if (isBareWords(branches)) {
+    const [first] = branches;
     // Repeated and ignored words count toward a cut too: the fallback query would otherwise scan once for each.
     if (Math.max(first.words.length, conditionCount) <= MAX_OPERANDS) return branches;
     return [{ ...first, words: first.words.slice(-MAX_OPERANDS), cut: true }];
@@ -363,8 +368,7 @@ export async function searchFlatFirst(
     keys = sql`page_exact DESC, page_album DESC, page_plays DESC`;
     // Names are compared with the query as typed, and only for bare words: field, quoted and negated terms never
     // affect rank, and neither side of an `OR` is the whole query.
-    const [first, ...others] = branches;
-    if (others.length === 0 && first.predicates.length === 0 && first.excluded.length === 0) {
+    if (isBareWords(branches)) {
       columns = sql`${nameGroup(typedQuery.trim())} AS page_name_group, ${columns}`;
       keys = sql`page_name_group ASC, ${keys}`;
     }
