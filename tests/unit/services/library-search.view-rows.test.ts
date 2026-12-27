@@ -8,6 +8,7 @@ import { db } from '../../mocks/database.mock';
 import { renderSql } from '../../utils/render-sql';
 
 jest.mock('../../../apps/backend/services/library.service', () => ({
+  searchLibraryByTrigramBoth: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
   runCatalogTrackSearchCascade: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
 }));
 jest.mock('../../../apps/backend/services/library-artist-name-assertion.service', () => ({

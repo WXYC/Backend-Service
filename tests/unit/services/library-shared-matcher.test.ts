@@ -9,6 +9,7 @@ import { db } from '../../mocks/database.mock';
 import { renderSql } from '../../utils/render-sql';
 
 jest.mock('../../../apps/backend/services/library.service', () => ({
+  searchLibraryByTrigramBoth: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
   runCatalogTrackSearchCascade: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
 }));
 
@@ -22,7 +23,10 @@ jest.mock('@sentry/node', () => ({
 }));
 
 import { searchLibrary } from '../../../apps/backend/services/library-search.service';
-import { runCatalogTrackSearchCascade } from '../../../apps/backend/services/library.service';
+import {
+  runCatalogTrackSearchCascade,
+  searchLibraryByTrigramBoth,
+} from '../../../apps/backend/services/library.service';
 import { buildAliasHitsCte } from '../../../apps/backend/utils/alias-hits';
 import { normalizeQueryWords } from '../../../apps/backend/services/library-shared-matcher.service';
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
@@ -273,17 +277,13 @@ describe('shared catalog matcher', () => {
       }
     });
 
-    it('falls through to the unchanged query path when the match finds nothing', async () => {
+    it('runs the fallbacks, and never the view query, when the match finds nothing', async () => {
       const statements = await statementsFor('Juana Molina');
-      const flagOff = await (async () => {
-        delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
-        resetSharedMatcherConfig();
-        return statementsFor('Juana Molina');
-      })();
 
-      // shared data + count, then exactly the statements the flag-off path runs
-      expect(statements).toHaveLength(2 + flagOff.length);
-      expect(statements.slice(2)).toEqual(flagOff);
+      // the page and count statements only
+      expect(statements).toHaveLength(2);
+      for (const sql of statements) expect(sql).toContain('matched AS MATERIALIZED');
+      expect(searchLibraryByTrigramBoth).toHaveBeenCalled();
     });
 
     it.each<[string, Partial<Parameters<typeof searchLibrary>[0]>]>([
@@ -551,32 +551,28 @@ describe('shared catalog matcher', () => {
       expect(await flat('NOT & OR -')).not.toContain('MATERIALIZED');
     });
 
-    it.each([
-      'artist:Autechre',
-      'NOT artist:Stereolab',
-      '"Juana Molina"',
-      'Stereolab OR Autechre',
-      'Stereolab NOT Transient',
-      'one two three four five six seven',
-    ])('%j is final when it matches nothing: no view query follows', async (q) => {
-      const statements = await statementsFor(q);
+    it.each<[string, boolean, boolean]>([
+      // [query, reaches fuzzy, reaches compilation and LML]
+      ['Autechre', true, true],
+      ['one two three four five six seven', true, false],
+      ['Stereolab OR Autechre', false, false],
+      ['Stereolab NOT Transient', false, false],
+      ['artist:Autechre', false, false],
+      ['"Juana Molina"', false, false],
+    ])('%j never takes the view query when it matches nothing', async (q, fuzzy, cascade) => {
+      for (const aliases of ['false', 'true']) {
+        process.env.CATALOG_SEARCH_ALIAS_ENABLED = aliases;
+        resetAliasConfig();
+        jest.mocked(searchLibraryByTrigramBoth).mockClear();
+        jest.mocked(runCatalogTrackSearchCascade).mockClear();
 
-      expect(statements).toHaveLength(2);
-      for (const sql of statements) expect(sql).toContain('matched AS MATERIALIZED');
-    });
+        const statements = await statementsFor(q);
 
-    it.each([
-      ['Autechre', true],
-      // The flat path holds the alias records, so a query the fallbacks cannot serve ends there.
-      ['Stereolab OR Autechre', false],
-      ['Stereolab NOT Transient', false],
-      ['artist:Autechre', false],
-      ['"Juana Molina"', false],
-    ])('with aliases on, %j falls back to the view query: %s', async (q, fallsBack) => {
-      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
-      resetAliasConfig();
-
-      expect((await statementsFor(q)).length > 2).toBe(fallsBack);
+        expect(statements).toHaveLength(2);
+        for (const sql of statements) expect(sql).toContain('matched AS MATERIALIZED');
+        expect(jest.mocked(searchLibraryByTrigramBoth).mock.calls).toHaveLength(fuzzy ? 1 : 0);
+        expect(jest.mocked(runCatalogTrackSearchCascade).mock.calls).toHaveLength(cascade ? 1 : 0);
+      }
     });
   });
 
@@ -832,14 +828,6 @@ describe('shared catalog matcher', () => {
           expect(sql).not.toContain('regexp_replace');
         }
       });
-    });
-
-    it('orders the fallback view query by the alias tier, then plays, then id', async () => {
-      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
-      resetAliasConfig();
-      const statements = await run('Juana Molina');
-
-      expect(statements[2]).toContain('ORDER BY (alias_max_sim IS NOT NULL) ASC, plays DESC, id ASC LIMIT');
     });
   });
 

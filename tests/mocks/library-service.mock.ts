@@ -202,6 +202,7 @@ const LIBRARY_SERVICE_FUNCTION_EXPORTS = [
   'libraryServiceCachesForPeriodicEmit',
   '__resetTrackSearchCacheForTests',
   'searchLibraryByTrackRaw',
+  'searchLibraryByTrigramBoth',
   'searchLibraryByTrack',
   'searchByArtist',
   'searchLibraryByCTARaw',

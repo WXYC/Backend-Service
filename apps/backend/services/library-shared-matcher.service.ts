@@ -267,6 +267,19 @@ function filterPredicates(params: LibraryQueryParams): SQL[] {
   return parts;
 }
 
+/**
+ * The request's filters for a fallback search, which reads `library` with its active `rotation` rows joined, or
+ * undefined when there are none. Unlike the matcher's page, the bins also restrict the joined rows, so that a record
+ * on several shows one the caller filtered by.
+ */
+export function fallbackFilter(params: LibraryQueryParams): SQL | undefined {
+  const shownBins = params.rotation_bins?.length
+    ? [sql`${rotation.rotation_bin} IN (${valueList(params.rotation_bins)})`]
+    : [];
+  const predicates = [...filterPredicates(params), ...shownBins];
+  return predicates.length > 0 ? sql.join(predicates, sql` AND `) : undefined;
+}
+
 /** A quoted tsquery lexeme, so that `'`, `\`, `&` and the like are text rather than query syntax. */
 const toLexeme = (word: string): string => `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 

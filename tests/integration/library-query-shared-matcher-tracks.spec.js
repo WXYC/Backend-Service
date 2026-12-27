@@ -269,7 +269,7 @@ describe('shared catalog matcher track levels', () => {
         Array.from({ length: Math.ceil(FRIBBLE.length / limit) }, (_, page) => ({ q: 'fribblex', sort, limit, page }))
       )
     );
-    off = run([{ q: 'Orb Towers' }, { q: 'splonge' }, { q: 'gronk NOT grelv', limit: EVERYTHING }], {
+    off = run([{ q: 'Towers Dub' }, { q: 'splonge' }, { q: 'gronk NOT grelv', limit: EVERYTHING }], {
       CATALOG_TRACK_INDEX_MATCH_ENABLED: 'false',
     });
   }, 600000);
@@ -342,9 +342,9 @@ describe('shared catalog matcher track levels', () => {
   );
 
   test('with the track flag off, tracks match nothing', () => {
-    const [orb, splonge, not] = off;
+    const [towers, splonge, not] = off;
 
-    expect(keys(orb)).toEqual([]);
+    expect(keys(towers)).toEqual([]);
     // Found by the fallback's compilation credit instead.
     expect(keys(splonge)).toEqual(['mood']);
     expect(keys(not).sort()).toEqual(['liveNone', 'liveTrack']);

@@ -11,19 +11,21 @@ const { runTsxDriver } = require('../utils/run-tsx-driver');
 
 const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 const ROCK = 11;
+const JAZZ = 7;
 const CD = 1;
 
 // The label of `emperor` holds the words that make its row of the table 16 words long.
 const LONG_LABEL = 'Elektra Duophonic Ultra High Frequency Disks Warp Too Pure Drag City Sonamos';
 const SIXTEEN_WORDS = `Stereolab Emperor Tomato Ketchup ${LONG_LABEL}`;
 
-// [key, artist, album, label, traits]. Insertion order is id order.
+// [key, artist, album, label, traits]. Insertion order is id order, and deliberately not the order any table below
+// expects, so that a result ordered by id alone fails.
 const RECORDS = [
   ['doga', 'Juana Molina', 'DOGA', 'Sonamos', { onStreaming: true }],
   ['son', 'Juana Molina', 'Son', 'Domino', { onStreaming: false, bin: 'S' }],
   ['halo', 'Juana Molina', 'Halo', null, {}],
-  ['dots', 'Stereolab', 'Dots and Loops', 'Duophonic', { onStreaming: true, plays: 3 }],
   ['aluminum', 'Stereolab', 'Aluminum Tunes', 'Duophonic', { plays: 1 }],
+  ['dots', 'Stereolab', 'Dots and Loops', 'Duophonic', { onStreaming: true, plays: 3 }],
   ['emperor', 'Stereolab', 'Emperor Tomato Ketchup', LONG_LABEL, {}],
   ['moon', 'Cat Power', 'Moon Pix', 'Matador', {}],
   ['filed', 'Eddie "Lockjaw" Davis', 'Cookbook', 'Prestige', {}],
@@ -36,13 +38,28 @@ const RECORDS = [
   ['remixes', 'Chuquimamani-Condori', 'Qzafxs Remixes', null, {}],
   ['compilation', 'Jessica Pratt', 'On Your Own Love Again', 'Drag City', {}],
   // A record that names a word and holds it in a track too, beside one that holds it in a track only.
-  ['nameAndTrack', 'Sessa', 'Qzvim Parity', null, { tracks: 'Qzvim Reprise' }],
   ['trackOnly', 'Sessa', 'Estrela Acesa', null, { tracks: 'Qzvim' }],
+  ['nameAndTrack', 'Sessa', 'Qzvim Parity', null, { tracks: 'Qzvim Reprise' }],
   // Ten names, one variant's record and two track matches, for a first page of ten.
-  ...Array.from({ length: 10 }, (_, i) => [`brindleName${i}`, 'Sessa', `Brindle 0${i}`, null, {}]),
   ['brindleAlias', 'Hermanos Gutiérrez', 'El Bueno Y El Malo', null, {}],
   ['brindleTrack0', 'Nilüfer Yanya', 'Painless', null, { tracks: 'Brindle' }],
   ['brindleTrack1', 'Nilüfer Yanya', 'Miss Universe', null, { tracks: 'Brindle' }],
+  ...Array.from({ length: 10 }, (_, i) => [`brindleName${i}`, 'Sessa', `Brindle 0${i}`, null, {}]),
+  // The fallbacks. `plorvaskit` is a misspelling closer to `Plorvaskt` than to `Plorvasco`.
+  ['tieFirst', 'Plorvaskt', 'Ugni', null, {}],
+  ['looser', 'Plorvasco', 'Ibex', null, { plays: 5 }],
+  ['tieSecond', 'Plorvaskt', 'Ocelot', null, {}],
+  ['tiePlayed', 'Plorvaskt', 'Yak', null, { plays: 2 }],
+  ['nearRock', 'Anne Gillis', 'Drembulos', null, {}],
+  ['farJazz', 'Buck Meek', 'Drembexo', null, { genre: JAZZ }],
+  ['twoBins', 'Large Professor', 'Frumbolt', null, { bins: ['H', 'S'] }],
+  ['lost', 'Large Professor', 'Frumbolts', null, { lost: true }],
+  ['creditFirst', 'Jessica Pratt', 'Gannet', null, { credit: 'Wobblethorn Canticle' }],
+  ['creditSecond', 'Jessica Pratt', 'Heron', null, { credit: 'Wobblethorn Canticle' }],
+  ['creditPlayed', 'Jessica Pratt', 'Kestrel', null, { credit: 'Wobblethorn Canticle', plays: 5 }],
+  ['creditBins', 'Jessica Pratt', 'Lapwing', null, { credit: 'Nizzlewick Rondo', bins: ['H', 'S'] }],
+  ['creditLost', 'Jessica Pratt', 'Merlin', null, { credit: 'Nizzlewick Rondo', lost: true }],
+  ['inWord', 'Anne Gillis', 'Gorvnak Hollow', null, {}],
 ];
 const VARIANTS = [
   ['Aphex Twin', 'Qzafx'],
@@ -66,12 +83,38 @@ const PARITY = [
   ['an entirely quoted part of such a name', '"Lockjaw"', []],
   ['a mixed quoted query that matches', 'cat "Moon Pix"', ['moon']],
   ['an exact variant, five results', 'qzafx', ['sessions', 'drukqs', 'syro', 'ambient', 'remixes'], { n: 5 }],
-  ['a compilation credit, from the fallback', 'zanzibar parity', ['compilation']],
+  ['a compilation credit, from the fallback', 'zanzibar quorum', ['compilation']],
   ['an exact variant that is also a compilation credit', 'zorbolan quuxly', ['dots', 'aluminum', 'emperor']],
   ['no match', 'qzxvnothing', []],
+  ['two letters found only inside a word', 'vn', []],
+  ['fuzzy: closest spelling, then plays, then id', 'plorvaskit', ['tiePlayed', 'tieFirst', 'tieSecond', 'looser']],
+  ['a misspelled query of seven words', 'stereolab emperor tomatoe ketchup elektra duophonic ultra', ['emperor']],
+  ['more compilation records than the page', 'wobblethorn canticle', ['creditPlayed', 'creditFirst'], { n: 2 }],
   ['on_streaming=true', 'juana', ['doga'], { on_streaming: 'true' }],
   ['on_streaming=false', 'juana', ['son'], { on_streaming: 'false' }],
 ];
+
+// Filters and sorts `GET /library` does not take. `[rule, text, expected probes, request parameters]`
+const MODERN_FALLBACK = [
+  [
+    'fuzzy rows follow a column sort',
+    'plorvaskit',
+    ['looser', 'tieSecond', 'tieFirst', 'tiePlayed'],
+    { sort: 'album' },
+  ],
+  ['the closest spelling alone, unfiltered', 'drembulo', ['nearRock'], { n: 1 }],
+  ['a genre filter applies before the limit', 'drembulo', ['farJazz'], { n: 1, genres: 'Jazz' }],
+  ['fuzzy keeps a lost record by default', 'frumbult', ['twoBins', 'lost']],
+  ['missing=false drops it', 'frumbult', ['twoBins'], { missing: 'false' }],
+  ['compilation keeps a lost record by default', 'nizzlewick rondo', ['creditBins', 'creditLost']],
+  ['missing=false drops that too', 'nizzlewick rondo', ['creditBins'], { missing: 'false' }],
+];
+
+// A record on the H and S bins, asked for by each. `[step, text, probe]`
+const TWO_BINS = [
+  ['fuzzy', 'frumbult', 'twoBins'],
+  ['compilation', 'nizzlewick rondo', 'creditBins'],
+].flatMap(([step, text, key]) => ['H', 'S'].map((bin) => [step, bin, text, key]));
 
 // [rule, text, expected with the track index read, expected without it, request parameters]
 const TRACK_PARITY = [
@@ -153,6 +196,11 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
          VALUES ($1, $2, $3)`,
         [row.id, ROCK, 2100 + index]
       );
+      await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+         VALUES ($1, $2, $3)`,
+        [row.id, JAZZ, 2100 + index]
+      );
     }
     for (const [artist, variant] of VARIANTS) {
       await sql.unsafe(
@@ -167,7 +215,7 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
         `INSERT INTO "${SCHEMA}".library
            (artist_id, genre_id, format_id, album_title, label, code_number, artist_name, on_streaming)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-        [artistIds[artist], ROCK, CD, album, label, index + 1, artist, traits.onStreaming ?? null]
+        [artistIds[artist], traits.genre ?? ROCK, CD, album, label, index + 1, artist, traits.onStreaming ?? null]
       );
       ids[key] = row.id;
       if (traits.tracks) {
@@ -177,11 +225,18 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
           [row.id, traits.tracks]
         );
       }
-      if (traits.bin) {
-        await sql.unsafe(`INSERT INTO "${SCHEMA}".rotation (album_id, rotation_bin) VALUES ($1, $2)`, [
-          row.id,
-          traits.bin,
-        ]);
+      for (const bin of traits.bins ?? (traits.bin ? [traits.bin] : [])) {
+        await sql.unsafe(`INSERT INTO "${SCHEMA}".rotation (album_id, rotation_bin) VALUES ($1, $2)`, [row.id, bin]);
+      }
+      if (traits.lost) {
+        await sql.unsafe(`UPDATE "${SCHEMA}".library SET date_lost = now() WHERE id = $1`, [row.id]);
+      }
+      if (traits.credit) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".compilation_track_artist (library_id, artist_name, track_title)
+           VALUES ($1, 'Juana Molina', $2)`,
+          [row.id, traits.credit]
+        );
       }
       for (let play = 0; play < (traits.plays ?? 0); play++) {
         await sql.unsafe(
@@ -193,7 +248,7 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
     }
     await sql.unsafe(
       `INSERT INTO "${SCHEMA}".compilation_track_artist (library_id, artist_name, track_title)
-       VALUES ($1, 'Juana Molina', 'Zanzibar Parity')`,
+       VALUES ($1, 'Juana Molina', 'Zanzibar Quorum')`,
       [ids.compilation]
     );
     // One record of an exact variant's artist is also a compilation credit, so the fallback returns it too.
@@ -216,6 +271,10 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
       classicGet('halo'),
       classicGet('son'),
       classicGet('zorbolan quuxly'),
+      classicGet('plorvaskit'),
+      modernGet('plorvaskit'),
+      ...MODERN_FALLBACK.map(([, text, , params]) => modernGet(text, params)),
+      ...TWO_BINS.map(([, bin, text]) => modernGet(text, { rotation_bins: bin })),
     ];
     const answers = get([...requests, ...extra, ...untouched()], 'true');
     classic = PARITY.map((_, index) => answers[2 * index]);
@@ -231,7 +290,10 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
     tracksOn = pairs(get(trackRequests, 'true', 'true'));
     tracksOff = pairs(get(trackRequests, 'true'));
 
-    const off = get([...untouched(), classicGet('halo'), classicGet('son'), classicGet('zorbolan quuxly')], 'false');
+    const off = get(
+      [...untouched(), ...['halo', 'son', 'zorbolan quuxly', 'plorvaskit'].map((text) => classicGet(text))],
+      'false'
+    );
     untouchedOff = off.slice(0, UNTOUCHED.length);
     nullLabelOff = off.slice(UNTOUCHED.length);
   }, 500000);
@@ -273,6 +335,34 @@ describe('GET /library and GET /library/query on the shared catalog matcher', ()
       }
     }
   );
+
+  test.each(MODERN_FALLBACK.map(([rule, text, expected], index) => [rule, text, expected, index]))(
+    'on GET /library/query, %s (%j)',
+    (_rule, _text, expected, index) => {
+      const answer = extraOn[8 + index];
+
+      expect(answer.status).toBe(200);
+      expect(probeKeys(answer.body.results)).toEqual(expected);
+    }
+  );
+
+  test.each(TWO_BINS.map(([step, bin, , key], index) => [step, bin, key, index]))(
+    'a %s record on two bins is kept by the %s bin, and shows it',
+    (_step, bin, key, index) => {
+      const { results } = extraOn[8 + MODERN_FALLBACK.length + index].body;
+
+      expect(results.find((row) => row.id === ids[key])?.rotation_bin).toBe(bin);
+    }
+  );
+
+  test('a fuzzy row is whole on GET /library, and has no view-only column on GET /library/query', () => {
+    const row = (rows) => rows.find((candidate) => candidate.id === ids.tiePlayed);
+    const classicRow = row(extraOn[6].body);
+
+    expect(Object.keys(classicRow).sort()).toEqual(Object.keys(row(nullLabelOff[3].body)).sort());
+    expect(classicRow.plays).toBe(2);
+    expect(row(extraOn[7].body.results)).not.toHaveProperty('legacy_release_id');
+  });
 
   test('text that leaves no term returns nothing from GET /library, which has no browse page', () => {
     const [noTerm, browse] = extraOn;

@@ -10,6 +10,7 @@ import { db } from '../../mocks/database.mock';
 export const mockRunCatalogTrackSearchCascade = jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]);
 
 jest.mock('../../../apps/backend/services/library.service', () => ({
+  searchLibraryByTrigramBoth: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
   runCatalogTrackSearchCascade: mockRunCatalogTrackSearchCascade,
 }));
 

@@ -1,0 +1,234 @@
+/**
+ * The shared catalog matcher's fallback chain on both endpoints: fuzzy, then compilation, then LML, run through the
+ * real `library.service` so that only the database and LML are stubbed. What the statements return is pinned against
+ * Postgres in tests/integration/library-shared-matcher-parity.spec.js.
+ */
+import { jest } from '@jest/globals';
+import { db } from '../../mocks/database.mock';
+import { renderSql } from '../../utils/render-sql';
+
+const mockLookupBySong = jest.fn<() => Promise<unknown>>();
+jest.mock('@wxyc/lml-client', () => ({
+  ...jest.requireActual<object>('@wxyc/lml-client'),
+  lookupBySong: mockLookupBySong,
+}));
+jest.mock('../../../apps/backend/services/library-artist-name-assertion.service', () => ({
+  checkLibraryArtistNameHealth: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+}));
+
+import { searchLibrary, searchLibraryViewRows } from '../../../apps/backend/services/library-search.service';
+import { __resetTrackSearchCacheForTests } from '../../../apps/backend/services/library.service';
+import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
+import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
+import { resetConfig as resetTrackSearchConfig } from '../../../apps/backend/config/catalogTrackSearch';
+
+const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<unknown[]>>;
+
+type Step = 'match' | 'view-only' | 'fuzzy' | 'compilation' | 'view' | 'count';
+const stepOf = (statement: string): Step => {
+  if (statement.includes('cta_track_title')) return 'compilation';
+  if (statement.includes('AS album_score') && statement.includes('album_rank')) return 'fuzzy';
+  if (statement.includes('AS "bandcamp_id"') && !statement.includes('MATERIALIZED')) return 'view-only';
+  if (statement.includes('MATERIALIZED')) return 'match';
+  return statement.includes('AS total') ? 'count' : 'view';
+};
+
+const row = (id: number, overrides: Record<string, unknown> = {}) => ({
+  id,
+  add_date: '2024-01-15',
+  album_title: `Album ${id}`,
+  artist_name: 'Stereolab',
+  plays: 0,
+  genre_name: 'Rock',
+  format_name: 'cd',
+  rotation_bin: null,
+  on_streaming: true,
+  legacy_release_id: null,
+  ...overrides,
+});
+
+let found: Partial<Record<Step, object[]>>;
+const statements = () => execute.mock.calls.map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
+const steps = () => [...statements().map(stepOf), ...(mockLookupBySong.mock.calls.length > 0 ? ['lml' as const] : [])];
+const statementOf = (step: Step) => statements().find((statement) => stepOf(statement) === step) ?? '';
+
+const modern = async (q: string, overrides: Record<string, unknown> = {}) =>
+  (await searchLibrary({ q, page: 0, limit: 5, sort: 'relevance', order: 'asc', ...overrides })).results;
+const classic = (q: string) => searchLibraryViewRows(q);
+const ENDPOINTS = [
+  ['GET /library/query', modern],
+  ['GET /library/', classic],
+] as const;
+
+const FLAGS = [
+  'CATALOG_SHARED_MATCHER_ENABLED',
+  'CATALOG_SEARCH_ALIAS_ENABLED',
+  'CATALOG_TRACK_SEARCH_CTA_ENABLED',
+  'CATALOG_TRACK_SEARCH_DISCOGS_ENABLED',
+] as const;
+const original = FLAGS.map((flag) => process.env[flag]);
+const resetAll = () => {
+  resetSharedMatcherConfig();
+  resetAliasConfig();
+  resetTrackSearchConfig();
+};
+
+beforeEach(() => {
+  process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+  process.env.CATALOG_TRACK_SEARCH_CTA_ENABLED = 'true';
+  process.env.CATALOG_TRACK_SEARCH_DISCOGS_ENABLED = 'true';
+  delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+  resetAll();
+  __resetTrackSearchCacheForTests();
+  found = {};
+  execute.mockReset();
+  execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
+  mockLookupBySong.mockReset();
+  mockLookupBySong.mockResolvedValue({ results: [] });
+  db.select.mockReturnValue({
+    from: jest.fn(() => ({ where: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]) })),
+  });
+});
+
+afterAll(() => {
+  FLAGS.forEach((flag, i) => {
+    if (original[i] === undefined) delete process.env[flag];
+    else process.env[flag] = original[i];
+  });
+  resetAll();
+});
+
+// A matcher row lacks the view-only columns.
+const matched = [row(1, { page_total: 1, page_found: 1, legacy_release_id: undefined })];
+const compiled = [row(3, { cta_track_title: 'Call Your Name', cta_artist_name: 'Juana Molina', library_rank: 1 })];
+
+describe.each(ENDPOINTS)('the fallback chain on %s', (endpoint, search) => {
+  const readsViewOnly = endpoint === 'GET /library/' ? ['view-only'] : [];
+
+  it.each<[string, Partial<Record<Step, object[]>>, number[], string[]]>([
+    ['a level finds something', { match: matched }, [1], ['match', ...readsViewOnly]],
+    ['fuzzy finds something', { fuzzy: [row(2, { album_rank: 1 })] }, [2], ['match', 'fuzzy']],
+    ['only a compilation credit does', { compilation: compiled }, [3], ['match', 'fuzzy', 'compilation']],
+    ['nothing does', {}, [], ['match', 'fuzzy', 'compilation', 'lml']],
+  ])('when %s, runs no further step', async (_label, rows, ids, ran) => {
+    found = rows;
+
+    expect((await search('zorbolan')).map((result) => result.id)).toEqual(ids);
+    expect(steps()).toEqual(ran);
+  });
+
+  it.each([
+    '"Juana Molina"',
+    'zorbolan "Juana Molina"',
+    'artist:zorbolan',
+    'zorbolan NOT quuxly',
+    'zorbolan OR quuxly',
+  ])('runs none of the three for %j', async (q) => {
+    await search(q);
+
+    expect(steps().filter((step) => step !== 'match')).toEqual([]);
+  });
+
+  it.each([
+    ['one character has no spelling to compare', 'z', ['match']],
+    ['punctuation only', '~^', ['match']],
+    ['a short word is fuzzy only', 'zor', ['match', 'fuzzy']],
+    ['seven words are fuzzy only', 'zorbolan quuxly vimble nack drossel prun wex', ['match', 'fuzzy']],
+  ])('%s: %j', async (_label, q, ran) => {
+    await search(q);
+
+    expect(steps()).toEqual(ran);
+  });
+
+  it('never runs the view query for text that matches nothing', async () => {
+    await search('of');
+
+    expect(steps()).not.toContain('view');
+    expect(steps()).not.toContain('count');
+  });
+
+  it('runs fuzzy when the matched rows are alias records alone', async () => {
+    found = { match: [row(1, { page_total: 1, page_found: 0, page_family: 1 })], fuzzy: [row(2)] };
+
+    expect((await search('zorbolan')).map((result) => result.id)).toEqual([2, 1]);
+  });
+});
+
+describe('the fuzzy step', () => {
+  it('adds no alias rows of its own, and breaks a tie by plays before id, ahead of the limit', async () => {
+    process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+    resetAliasConfig();
+
+    await modern('zorbolan');
+
+    expect(statementOf('fuzzy')).not.toContain('alias_hits');
+    expect(statementOf('fuzzy')).toMatch(
+      /DENSE_RANK\(\) OVER \(ORDER BY GREATEST\(.*\) DESC, COALESCE\(.*plays.*, 0\) DESC, .*id.* ASC\) AS album_rank/
+    );
+    expect(statementOf('fuzzy')).toContain('ORDER BY album_score DESC, album_plays_count DESC, id ASC');
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['genres', { genres: ['Rock'] }, 'genres.genre_name IN (Rock)'],
+    ['formats', { formats: ['cd'] }, 'format.format_name IN (cd)'],
+    ['rotation_bins', { rotation_bins: ['H'] }, 'AND rotation.rotation_bin IN (H)'],
+    ['on_streaming', { on_streaming: false }, 'library.on_streaming = false'],
+    ['missing=false', { missing: false }, 'NOT (library.date_lost IS NOT NULL'],
+  ])('filters fuzzy and compilation in SQL by %s', async (_label, filter, predicate) => {
+    db.select.mockReturnValue({
+      from: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([{ name: 'Rock' }, { name: 'cd' }]),
+    });
+
+    await modern('zorbolan', filter);
+
+    expect(statementOf('fuzzy')).toContain(predicate);
+    expect(statementOf('compilation')).toContain(predicate);
+  });
+
+  it('is skipped, with the rest of the chain, when only missing records are asked for', async () => {
+    await modern('zorbolan', { missing: true });
+
+    expect(steps()).toEqual(['match']);
+  });
+
+  it('matches spelling against the latest 16 words of a longer query', async () => {
+    const words = Array.from({ length: 17 }, (_, i) => `word${i + 1}`);
+
+    await modern(words.join(' '));
+
+    expect(statementOf('fuzzy')).toContain(words.slice(1).join(' '));
+    expect(statementOf('fuzzy')).not.toContain(words.join(' '));
+  });
+
+  // The search returns closest first: the first has the fewest plays and the last title.
+  const closestFirst = [
+    row(9, { album_title: 'Zed', album_plays_count: 1, album_score: 0.9 }),
+    row(4, { album_title: 'Aluminum Tunes', album_plays_count: 50, album_score: 0.4 }),
+  ];
+
+  it.each<[string, string, number[]]>([
+    ['relevance', 'asc', [9, 4]],
+    ['relevance', 'desc', [9, 4]],
+    ['album', 'asc', [4, 9]],
+    ['plays', 'desc', [4, 9]],
+    ['plays', 'asc', [9, 4]],
+  ])('orders its rows under sort=%s, order=%s, by the album_plays count', async (sort, order, ids) => {
+    found = { fuzzy: closestFirst };
+
+    const results = await modern('zorbolan', { sort, order });
+
+    expect(results.map((result) => result.id)).toEqual(ids);
+    expect(results.map((result) => result.plays)).toEqual(ids.map((id) => (id === 9 ? 1 : 50)));
+    expect(results[0]).not.toHaveProperty('album_score');
+  });
+});
+
+describe('the compilation step', () => {
+  it('chooses its rows by plays, then id, before the limit', async () => {
+    await modern('zorbolan');
+
+    expect(statementOf('compilation')).toMatch(
+      /DENSE_RANK\(\) OVER \(ORDER BY COALESCE\(.*plays.*, 0\) DESC, .*id.*\) AS library_rank/
+    );
+  });
+});
