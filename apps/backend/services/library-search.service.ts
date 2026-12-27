@@ -357,9 +357,14 @@ export async function searchLibrary(
     });
     // Names filed with quote marks inside them (`Eddie "Lockjaw" Davis`) read as a whole-value term, so a mixed query
     // that names nothing is searched once more as bare words, before any fallback. Alias records alone do not stop it.
+    // Its answer stands if it names a record, or if it holds alias records and the first answer is empty.
     if (flat.found === 0 && mixesQuotedAndBare(conditions)) {
-      const retry = await search(params.page, params.limit, planBranches(withoutQuotes(conditions)));
-      if (retry.found > 0) return answerFrom(retry);
+      // Quoted blanks leave no word to search, and an empty plan is not a query.
+      const unquoted = planBranches(withoutQuotes(conditions));
+      if (unquoted.length > 0) {
+        const retry = await search(params.page, params.limit, unquoted);
+        if (retry.found > 0 || (flat.total === 0 && retry.total > 0)) return answerFrom(retry);
+      }
     }
     const answer = answerFrom(flat);
     if (flat.found > 0 || !isPlainTextQuery(conditions)) return answer;
