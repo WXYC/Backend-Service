@@ -590,4 +590,102 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       expect(relevance[RELEVANCE.length]).toEqual(empty[0]);
     });
   });
+
+  // Declared after the relevance records, and read by key, so neither set turns up in the other's answers.
+  describe('a field word ignores punctuation differences', () => {
+    // [key, the value of the searched field]. `null` leaves the column empty.
+    const VALUES = [
+      ['inner', 'Godspeed You! Black Emperor'],
+      ['filed', 'Godspeed You Black Emperor!'],
+      ['bayou', 'Godspeed Bayou Black Emperor'],
+      ['hyphen', 'Ping-Pong Orchestra'],
+      ['spaced', 'Ping Pong Orchestra'],
+      ['straight', "Don't Look Back"],
+      ['curly', 'Don’t Look Back'],
+      ['accented', 'Nilüfer Yanya'],
+      ['empty', null],
+    ];
+    const ALL = VALUES.map(([key]) => key);
+    const without = (keys, ...left) => keys.filter((key) => !left.includes(key));
+
+    // [rule, the query for a field prefix, expected keys]
+    const RULES = [
+      ['punctuation the filed name lacks', (f) => `${f}Godspeed ${f}You! ${f}Black ${f}Emperor`, ['inner', 'filed']],
+      // A plain `You` still matches inside "Bayou".
+      [
+        'punctuation the filed name has',
+        (f) => `${f}Godspeed ${f}You ${f}Black ${f}Emperor!`,
+        ['inner', 'filed', 'bayou'],
+      ],
+      ['whole words only', (f) => `${f}You!`, ['inner', 'filed']],
+      ['a hyphen, filed or typed', (f) => `${f}Ping-Pong`, ['hyphen', 'spaced']],
+      ['a straight apostrophe', (f) => `${f}Don't`, ['straight', 'curly']],
+      ['a curly apostrophe', (f) => `${f}Don’t`, ['straight', 'curly']],
+      ['an accented name', (f) => `${f}(NILÜFER-yanya),`, ['accented']],
+      ['still part of a longer word', (f) => `${f}ng-Po`, ['hyphen']],
+      ['an apostrophe left out is another word', (f) => `${f}Dont`, []],
+      ['every term must hold', (f) => `${f}You! ${f}Yanya`, []],
+      ['a quoted term is the whole value', (f) => `${f}"Godspeed You! Black Emperor"`, ['inner']],
+      ['a negated term excludes the typed substring only', (f) => `NOT ${f}You!`, without(ALL, 'inner')],
+    ];
+    // An album title is never empty.
+    const FIELDS = ['artist', 'album', 'label'];
+    const valuesFor = (field) => (field === 'album' ? VALUES.filter(([, value]) => value !== null) : VALUES);
+    const ROWS = FIELDS.flatMap((field) => {
+      const keys = valuesFor(field).map(([key]) => key);
+      return RULES.map(([rule, query, expected]) => [
+        field,
+        rule,
+        query(`${field}:`),
+        expected.filter((key) => keys.includes(key)),
+      ]);
+    });
+
+    const punctuated = {};
+    let on;
+    let off;
+
+    beforeAll(async () => {
+      let codeNumber = 200;
+      for (const field of FIELDS) {
+        for (const [key, value] of valuesFor(field)) {
+          const id = await insertRecord(
+            'Stereolab',
+            ROCK,
+            field === 'album' ? value : 'Aluminum Tunes',
+            field === 'label' ? value : null,
+            null,
+            codeNumber++,
+            field === 'artist' ? value : 'Stereolab'
+          );
+          punctuated[`${field}:${key}`] = id;
+          ids[`punctuated:${field}:${key}`] = id;
+        }
+      }
+      on = search(
+        ROWS.map(([, , q]) => ({ q, limit: 100000 })),
+        'true'
+      );
+      off = search([{ q: 'album:You!', limit: 100000 }], 'false');
+    }, 300000);
+
+    const found = (field, answer) => {
+      const returned = new Set(answer.rows.map((row) => row.id));
+      return valuesFor(field)
+        .map(([key]) => key)
+        .filter((key) => returned.has(punctuated[`${field}:${key}`]));
+    };
+
+    test.each(ROWS.map(([field, rule, q, expected], index) => [field, rule, q, expected, index]))(
+      '%s, %s: %j -> %j',
+      (field, _rule, _q, expected, index) => {
+        expect(found(field, on[index])).toEqual(expected);
+        expect(on[index].total).toBe(on[index].rows.length);
+      }
+    );
+
+    test('the flag-off search still wants the punctuation as typed', () => {
+      expect(found('album', off[0])).toEqual(['inner']);
+    });
+  });
 });

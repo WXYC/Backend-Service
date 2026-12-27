@@ -74,12 +74,26 @@ const FLAT_COLUMNS: Record<CatalogField, Column> = {
   label: library.label,
 };
 
+/**
+ * The case-insensitive regular expression for a word's letters and digits as whole words, with any punctuation or
+ * spaces between them and around them, so `You!` finds "You" but not "Bayou" and `Ping-Pong` finds "Ping Pong".
+ * Undefined when it could find nothing the substring test does not: a word of only letters and digits, or one with
+ * neither. The runs hold no regular expression syntax, so nothing needs escaping.
+ */
+function wholeWordsPattern(word: string): string | undefined {
+  const runs = word.match(/[\p{L}\p{M}\p{N}]+/gu);
+  if (!runs || runs[0] === word || !/[\p{L}\p{N}]/u.test(word)) return undefined;
+  return `(^|[^[:alnum:]])${runs.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
+}
+
 function termPredicate({ field, value, exact, negated }: SearchCondition<CatalogField>): SQL {
   const columns = field === 'all' ? Object.values(FLAT_COLUMNS) : [FLAT_COLUMNS[field]];
-  const match = sql`(${sql.join(
-    columns.map((column) => ilikeEscaped(column, value, exact ? 'exact' : 'contains')),
-    sql` OR `
-  )})`;
+  const tests = columns.map((column) => ilikeEscaped(column, value, exact ? 'exact' : 'contains'));
+  // A negated or quoted term keeps to the text as typed: the wider test would also exclude more.
+  const pattern = exact || negated ? undefined : wholeWordsPattern(value);
+  // `~*`, not a `tsvector` test: it can use the trigram indexes, and the tokenizer keeps "AC/DC" as one word.
+  if (pattern) tests.push(...columns.map((column) => sql`${column} ~* ${pattern}`));
+  const match = sql`(${sql.join(tests, sql` OR `)})`;
   // `label` and `artist_name` are nullable: `NOT (NULL)` would drop those records, `IS NOT TRUE` keeps them.
   return negated ? sql`${match} IS NOT TRUE` : match;
 }
