@@ -1,5 +1,5 @@
 import { APIError } from 'better-auth/api';
-import { WXYCRoles } from './auth.roles';
+import { WXYCRoles, type WXYCRole } from './auth.roles';
 
 // QR device-authorization session TTL (ADR 0008). Browser sessions created
 // via /device/token live for 12h, long enough to cover a longest-possible
@@ -8,6 +8,12 @@ import { WXYCRoles } from './auth.roles';
 // session.expiresIn default; the auth.definition.ts after-hook clamps
 // device-auth sessions to this constant without affecting password sign-in.
 export const DEVICE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+/** The better-auth route that mints a QR sign-in session. Both session hooks key on it. */
+export const DEVICE_TOKEN_PATH = '/device/token';
+
+/** The role a QR sign-in session is capped at (BS#3857). */
+export const DEVICE_SESSION_ROLE_CEILING = 'dj' satisfies WXYCRole;
 
 /**
  * Reject non-DJ users at /device/approve. Exported so the unit test can
@@ -69,15 +75,16 @@ export async function applyDeviceTokenSessionTtl(
 /**
  * Cap a session that /device/token is creating at DJ (BS#3857), whatever the
  * approver's role. Fed by `databaseHooks.session.create.before`, so the ceiling
- * is part of the row's insert and no QR session can exist without it. A ceiling
- * that is already set is left as it is.
+ * is part of the row's insert and no QR session can exist without it.
  */
 export function stampRoleCeilingOnDeviceSession(
   data: Record<string, unknown>,
   ctx: { path?: string } | null | undefined
 ): { data: Record<string, unknown> } | undefined {
-  if (ctx?.path !== '/device/token' || data.roleCeiling) return undefined;
-  return { data: { ...data, roleCeiling: 'dj' } };
+  if (ctx?.path !== DEVICE_TOKEN_PATH) {
+    return undefined;
+  }
+  return { data: { ...data, roleCeiling: DEVICE_SESSION_ROLE_CEILING } };
 }
 
 /**

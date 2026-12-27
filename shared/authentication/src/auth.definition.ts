@@ -41,6 +41,7 @@ import {
   capSessionUpdateAgainstDeviceFlow,
   stampRoleCeilingOnDeviceSession,
   DEVICE_SESSION_TTL_MS,
+  DEVICE_TOKEN_PATH,
 } from './device-authorization';
 import { deriveUserNameOnCreate, deriveOrRejectUserNameOnUpdate } from './derive-user-display-name';
 import { sendEmail, sendOTPEmail, sendResetPasswordEmail, sendVerificationEmailMessage } from './email';
@@ -533,7 +534,7 @@ export const auth = betterAuth({
       // the dispatcher is invoked with asResponse=false (see
       // node_modules/better-auth/dist/api/dispatch.mjs:225) — mutating
       // expires_in on it propagates to the HTTP response.
-      if (ctx.path === '/device/token') {
+      if (ctx.path === DEVICE_TOKEN_PATH) {
         const newSession = ctx.context.newSession;
         const token = newSession?.session?.token;
         const body = ctx.context.returned as { expires_in?: number } | undefined;
