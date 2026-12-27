@@ -31,12 +31,9 @@ const positionKey = (position: SQL): SQL =>
 
 /**
  * A query word or term as the track levels and the name levels compare it. `word` is its text, `query` the `tsquery`
- * track data is searched with, and `inNames` the predicate on `library` under which the record's names hold it. A
- * `whole` one has no letter or decimal digit, so no `tsquery`: it is held by a title or credit equal to `word`.
+ * track data is searched with, and `inNames` the predicate on `library` under which the record's names hold it.
  */
-export type HintTerm = { word: string; inNames: SQL } & (
-  { query: SQL; whole?: never } | { whole: true; query?: never }
-);
+export type HintTerm = { word: string; query: SQL; inNames: SQL };
 
 /**
  * The longest lexeme the database reads from a word. A track holding the word holds every one of its lexemes, each as
@@ -70,8 +67,7 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
   // A `<` is blanked: the text search would read a tag, which may hold spaces, and drop it.
   const parsed = sql`to_tsvector('simple', replace(folded, '<', ' '))`;
   const vector = gapped ? sql`ts_delete(${parsed}, ${GAP_WORD}::text)` : parsed;
-  const holds = ({ word, query }: HintTerm) =>
-    query ? sql`doc @@ ${query}` : sql`(track->>'title' = ${word} OR jsonb_exists(track->'artist_credits', ${word}))`;
+  const holds = ({ query }: HintTerm) => sql`doc @@ ${query}`;
   const held = sql.join(
     terms.map((term) => sql`(${holds(term)})::int`),
     sql` + `
@@ -86,7 +82,7 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
     sql` + `
   );
   const mayHold = sql.join(
-    terms.map((term) => sql`strpos(folded, ${term.whole ? foldedTerm(term.word) : needle(term.word)}) > 0`),
+    terms.map((term) => sql`strpos(folded, ${needle(term.word)}) > 0`),
     sql` OR `
   );
   const best = sql`lacking DESC, hits DESC, (position IS NULL) ASC, position_key ASC, ord ASC`;

@@ -35,7 +35,7 @@ import {
   searchLibraryByTrigramBoth,
 } from '../../../apps/backend/services/library.service';
 import { buildAliasHitsCte } from '../../../apps/backend/utils/alias-hits';
-import { normalizeQueryWords } from '../../../apps/backend/services/library-shared-matcher.service';
+import { normalizeQueryWords, planBranches } from '../../../apps/backend/services/library-shared-matcher.service';
 import { CATALOG_TRACK_PARSER_CONFIG, parseSearchQuery } from '../../../apps/backend/services/search-parser.service';
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
@@ -1388,15 +1388,29 @@ describe('shared catalog matcher', () => {
       expect(data).toContain('page_turn');
     });
 
-    it.each(['!!!', '½'])(
-      'compares %j, which the track index cannot hold, with whole titles and credits',
-      async (value) => {
-        const [data] = await flat(`track:"${value}"`);
+    it.each(['"!!!"', '"½"', 'Stereolab "&"', 'NOT "?!"'])(
+      'reads no track table for %j, a quoted value the text search reads nothing of',
+      async (q) => {
+        const statements = (await flat(q)).join(' ');
 
-        expect(data).toContain('jsonb_path_exists(library_track_data.tracks');
-        expect(data).not.toContain('library_track_index');
+        expect(statements).not.toContain('library_track_data');
+        expect(statements).not.toContain('phraseto_tsquery');
       }
     );
+
+    it.each([
+      ['track:rock track:& track:roll', ['rock', 'roll']],
+      ['rock track:½ NOT track:-', []],
+      ["track:&amp; track:' album:x", ['x']],
+      ['track:&', ['&']],
+      ['track:& NOT track:-', ['&']],
+      ['NOT track:&', []],
+      ['track:8 track:"&"', ['8', '&']],
+    ])('%j keeps the terms %j: an unread track: word only where nothing else is', (q, kept) => {
+      const branches = planBranches(parseSearchQuery(q, CATALOG_TRACK_PARSER_CONFIG));
+
+      expect(branches.flatMap((branch) => branch.terms.map((term) => term.value))).toEqual(kept);
+    });
 
     it('excludes by id, so that a record with no track data is kept', async () => {
       const [data] = await flat('Stereolab NOT track:jungle');

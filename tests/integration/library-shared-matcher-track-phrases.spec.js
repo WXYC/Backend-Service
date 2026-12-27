@@ -41,6 +41,12 @@ const RECORDS = {
   bangsCredit: ['Stereolab', 'Zq Bangs Credit', [song('Zqplain Two', '?!')]],
   marks: ['Stereolab', 'Zq Marks', [song('"Zqheroes"')]],
   tag: ['Stereolab', 'Zq Tag', [song('Zqlt <Zqtag> Song')]],
+  ampersand: ['Stereolab', 'Zq Ampersand', [song('Zqampa & Zqampo')]],
+  ampersandName: ['Zqnrock & Zqnroll', 'Zq Ampersand Name'],
+  bangsName: ['!!!', 'Zq Louden'],
+  variantOne: ['Zqvariant Holder', 'Zq Variant One'],
+  variantTwo: ['Zqvariant Holder', 'Zq Variant Two'],
+  variantSong: ['Stereolab', 'Zq Variant Song', [song('Zeddie Lockjawz Davisz')]],
   // Found by the quoted words in a track only; and by the same words apart, in a name.
   retryTrack: ['Cat Power', 'Zq Retry Track', [song('Zqfiled Song'), song('Zqalpha Zqbeta')]],
   retryName: ['Zqalpha Zqfiled Zqbeta', 'Zq Retry Name'],
@@ -49,6 +55,16 @@ const RECORDS = {
 const UPSETTERS = ['upsetters'];
 const SONG = ['upsetters', 'longer'];
 const BOTH_WORDS = ['upsetters', 'apart', 'reversed', 'longer'];
+
+// Values the text search reads nothing of. A quote mark opens a value that runs to the end, so it is typed last.
+const UNREAD = [
+  ['&', '&'],
+  ['½', '½'],
+  ['an apostrophe', "'"],
+  ['a hyphen', '-'],
+  ['an HTML entity', '&amp;'],
+  ['a lone quote mark', '"'],
+];
 
 // [rule, q, the records found, in any order]
 const CASES = [
@@ -90,15 +106,25 @@ const CASES = [
   ['a space for a hyphen, not with a word before it', 'track:"zqhy rock n roll"', []],
   // The text search drops `½`, so a title of the digit alone is found too.
   ['a fraction is not read by the track index', 'track:"zqhalf 8½"', ['half', 'eight']],
-  ['a title of punctuation, as a whole', '"!!!"', ['bangs']],
-  ['track: a title of punctuation', 'track:"!!!"', ['bangs']],
-  ['track: a credit of punctuation', 'track:"?!"', ['bangsCredit']],
-  ['NOT a title of punctuation', 'zqplain NOT "!!!"', ['bangsCredit']],
+  ['a quoted value of punctuation reads names only', '"!!!"', ['bangsName']],
+  ['track: a quoted value of punctuation has no name to read', 'track:"!!!"', []],
+  ['a quoted mark between words, the words in a track', 'zqampa "&" zqampo', ['ampersand']],
+  ['a quoted mark between words, the words in a name', 'zqnrock "&" zqnroll', ['ampersandName']],
+  ...UNREAD.flatMap(([what, mark]) => [
+    [`track: ${what} beside words is ignored`, `track:zqampa track:zqampo track:${mark}`, ['ampersand']],
+    [`NOT track: ${what} excludes nothing`, `track:zqampa NOT track:${mark}`, ['ampersand']],
+  ]),
+  ['track: a mark between words, as the DJ site sends a row', 'track:Zqampa track:& track:Zqampo', ['ampersand']],
+  ['track: a mark beside a bare word', 'zqampa track:&', ['ampersand']],
+  ['track: a mark beside a field', 'track:& album:"zq ampersand"', ['ampersand', 'ampersandName']],
+  ['a branch of a mark alone adds nothing', 'track:zqampa OR track:&', ['ampersand']],
+  ['track: a mark alone finds nothing', 'track:&', []],
+  ['track: marks alone find nothing', 'track:& track:-', []],
 ];
 
 // Every title, typed exactly as stored. One with quote marks in it cannot be typed inside quote marks.
 const TITLES = Object.entries(RECORDS).flatMap(([key, [, , tracks = []]]) =>
-  tracks.filter((t) => !t.title.includes('"')).map((t) => [t.title, key])
+  tracks.filter((t) => !t.title.includes('"') && /[\p{L}0-9]/u.test(t.title)).map((t) => [t.title, key])
 );
 const AS_STORED = [
   ...TITLES.flatMap(([title, key]) => [
@@ -122,7 +148,8 @@ const NAMED = [
   ['retry', 'zqfiled "zqalpha zqbeta"'],
   ['hint', 'track:"jungle lion"'],
   ['hint of a word', 'track:kentuck'],
-  ['hint of punctuation', 'track:"!!!"'],
+  ['marks alone', 'track:&'],
+  ['all of a marked row', 'track:zqampa track:& track:zqampo'],
 ];
 
 // A name variant of the artist of `longer` and `reversed`: [q, the records its alias family holds].
@@ -132,6 +159,10 @@ const BY_VARIANT = [
   [`${VARIANT} "lion jungle"`, ['reversed']],
   [`${VARIANT} NOT track:"lion jungle"`, ['longer']],
 ];
+
+// A variant filed with quote marks: the second search finds its artist's two records, and the first only a song.
+const QUOTED_VARIANT = 'Zeddie "Lockjawz" Davisz';
+const VARIANT_PAGES = ['relevance', 'album'];
 
 const PAGE_QUERIES = [
   { q: '"jungle lion"' },
@@ -150,6 +181,7 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
   let off;
   let paged;
   let byVariant;
+  let variantPages;
 
   const QUERIES = [...CASES.map(([, q]) => q), ...NAMED.map(([, q]) => q), ...AS_STORED.map(([, q]) => q)];
 
@@ -202,6 +234,11 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
        VALUES ($1, $2, 'discogs_name_variation', 'name_variation', 0.9, now())`,
       [artistIds['Jessica Pratt'], VARIANT]
     );
+    await sql.unsafe(
+      `INSERT INTO "${SCHEMA}".artist_search_alias (artist_id, variant, source, method, confidence, last_verified_at)
+       VALUES ($1, $2, 'discogs_name_variation', 'name_variation', 0.9, now())`,
+      [artistIds['Zqvariant Holder'], QUOTED_VARIANT]
+    );
     await writeTrackRows(
       tracked.map((row) => ({
         ...row,
@@ -237,6 +274,17 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
       BY_VARIANT.map(([q]) => ({ path: '/library/query', query: { q, limit: '100' } })),
       { CATALOG_SEARCH_ALIAS_ENABLED: 'true' }
     ).map(own);
+
+    const variantWalk = ask(
+      VARIANT_PAGES.flatMap((sort) =>
+        PAGES.map((page) => ({
+          path: '/library/query',
+          query: { q: QUOTED_VARIANT, sort, limit: '1', page: String(page) },
+        }))
+      ),
+      { CATALOG_SEARCH_ALIAS_ENABLED: 'true' }
+    ).map(own);
+    variantPages = VARIANT_PAGES.map((_, i) => variantWalk.slice(i * PAGES.length, (i + 1) * PAGES.length));
 
     off = ask(
       ['track:jungle', '"jungle lion"'].map((q) => ({ path: '/library/query', query: { q, limit: '100' } })),
@@ -290,10 +338,14 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
     test.each([
       ['hint', 'upsetters', ['Jungle Lion']],
       ['hint of a word', 'upsetters', ['Kentucky Skank']],
-      ['hint of punctuation', 'bangs', ['!!!']],
+      ['all of a marked row', 'ampersand', ['Zqampa & Zqampo']],
       ['ranked', 'longer', ['The Jungle Lion Returns']],
     ])('%s: the matched song', (name, key, titles) => {
       expect(named(name).hints[key].map((hint) => hint.title)).toEqual(titles);
+    });
+
+    test('a query of nothing but an unread track: word is answered with nothing, not the whole catalog', () => {
+      expect(named('marks alone').results).toEqual([]);
     });
 
     test('a name match has no matched song', () => {
@@ -318,6 +370,18 @@ describe('shared catalog matcher, songs by phrase and track:', () => {
       expect(rows).toHaveLength(whole.total);
       expect(rows.sort()).toEqual(whole.results.map((row) => row.id).sort());
       expect(pages.slice(0, whole.total).map((page) => page.total)).toEqual(Array(whole.total).fill(whole.total));
+    }
+  );
+
+  test.each(VARIANT_PAGES.map((sort, i) => [sort, i]))(
+    'sort=%s: one total on every page when a variant answers the second search',
+    (_sort, i) => {
+      const pages = variantPages[i];
+      const { total } = pages[0];
+
+      expect(pages.map((page) => page.total)).toEqual(pages.map(() => total));
+      expect(pages.flatMap((page) => page.keys)).toEqual(expect.arrayContaining(['variantOne', 'variantTwo']));
+      expect(pages.flatMap((page) => page.results)).toHaveLength(total);
     }
   );
 
