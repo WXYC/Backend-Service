@@ -288,9 +288,23 @@ function nameSubstring(word: string): SQL {
 const LAST_NAME_LEVEL = sql.raw('3');
 
 /**
+ * The `relevance` scores of a branch with words: `ts_rank` of all its words as whole words and as word starts, for
+ * the records `below` level 3. A substring match (level 3, or any later level) scores 0; `ts_rank` alone can give a
+ * partial match a tiny positive.
+ */
+function branchScores(words: string[], below: SQL): SQL {
+  const rank = (suffix: string) => {
+    const query = words.map((word) => toLexeme(word) + suffix).join(' & ');
+    return sql`CASE WHEN ${below} THEN ts_rank(${library.search_doc}, to_tsquery('simple', ${query})) ELSE 0 END`;
+  };
+  return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
+}
+
+/**
  * The CTE `name`: one word's `(id, level)` rows, the best level at which each `library` record holds it. `after`
  * names the CTE of the branch's words before this one: the rows are then those of its records that hold this word
- * too, at the higher of the two levels. A short punctuated word is scanned for only among those, their ids passed as
+ * too, at the higher of the two levels. `scored`, set for a branch's last word, is all the branch's words: the rows
+ * then carry its {@link branchScores}. A short punctuated word is scanned for only among those, their ids passed as
  * an array: joined alone, Postgres may test every record's names first.
  *
  * Each table is read once, the level told apart by a `CASE`, and each read is of one table so that it can use that
@@ -298,7 +312,7 @@ const LAST_NAME_LEVEL = sql.raw('3');
  * from its terms. With `tracks`, the names are a CTE of their own, `<name>n`, and the track read leaves out the
  * records it holds.
  */
-function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL): SQL {
+function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL, scored?: string[]): SQL {
   const lexeme = toLexeme(word);
   const prefix = `${lexeme}:*`;
   const holds = (column: Column, query: string) => sql`${column} @@ to_tsquery('simple', ${query})`;
@@ -313,7 +327,12 @@ function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL): SQL
   const level = sql`CASE WHEN ${holds(library.search_doc, lexeme)} THEN 1 WHEN ${holds(library.search_doc, prefix)} THEN 2 ELSE 3 END`;
   const chained = (own: SQL) => (after ? sql`GREATEST(${after}.level, ${own})` : own);
   const join = (id: Column) => (after ? sql` INNER JOIN ${after} ON ${after}.id = ${id}` : sql``);
-  const names = sql`SELECT ${library.id}, ${chained(level)} AS level FROM ${library}${join(library.id)} WHERE ${sql.join(terms, sql` OR `)}`;
+  // Below level 3 when this word starts a word of the names and so did those before it.
+  const below = after
+    ? sql`${holds(library.search_doc, prefix)} AND ${after}.level < 3`
+    : holds(library.search_doc, prefix);
+  const scores = scored ? branchScores(scored, below) : sql``;
+  const names = sql`SELECT ${library.id}, ${chained(level)} AS level${scores} FROM ${library}${join(library.id)} WHERE ${sql.join(terms, sql` OR `)}`;
   if (!tracks) return sql`${name} AS MATERIALIZED (${names})`;
 
   // Letters and digits only: `o)))` as a word start is every word starting with `o`.
@@ -322,20 +341,8 @@ function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL): SQL
   const trackLevel = starts ? sql`CASE WHEN ${holds(trackDoc, lexeme)} THEN 4 ELSE 5 END` : sql`4`;
   const namesCte = sql`${name}n`;
   return sql`${namesCte} AS MATERIALIZED (${names}), ${name} AS MATERIALIZED (SELECT * FROM ${namesCte}
-    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holds(trackDoc, starts ? prefix : lexeme)}
+    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level${scored ? sql`, 0, 0` : sql``} FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holds(trackDoc, starts ? prefix : lexeme)}
     AND NOT EXISTS (SELECT 1 FROM ${namesCte} WHERE ${namesCte}.id = ${library_track_index.library_id}))`;
-}
-
-/**
- * The `relevance` scores of a branch with words: `ts_rank` of all its words as whole words and as word starts. A substring match
- * (level 3, or any later level) scores 0; `ts_rank` alone can give a partial match a tiny positive.
- */
-function branchScores(words: string[], level: SQL): SQL {
-  const rank = (suffix: string) => {
-    const query = words.map((word) => toLexeme(word) + suffix).join(' & ');
-    return sql`CASE WHEN ${level} < 3 THEN ts_rank(${library.search_doc}, to_tsquery('simple', ${query})) ELSE 0 END`;
-  };
-  return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
 }
 
 /** A name or query with its case, punctuation and spaces removed, or NULL when nothing is left, so no two are equal. */
@@ -425,13 +432,14 @@ function matchedCte(
   // One CTE per chain of words, shared by every branch and polarity that starts with the same chain.
   const links = new Map<string, SQL>();
   const ctes: SQL[] = [];
-  const link = (word: string, after?: { key: string; name: SQL }) => {
-    const key = `${after?.key ?? ''} ${word.toLowerCase()}`;
+  const link = (word: string, after?: { key: string; name: SQL }, scoring?: string[]) => {
+    // A space is in no word, so keys cannot run together.
+    const key = `${after?.key ?? ''} ${word.toLowerCase()}${scoring ? `  ${scoring.join(' ').toLowerCase()}` : ''}`;
     let name = links.get(key);
     if (!name) {
       name = sql.raw(`w${links.size}`);
       links.set(key, name);
-      ctes.push(wordMatches(name, word, tracks, after?.name));
+      ctes.push(wordMatches(name, word, tracks, after?.name, scoring));
     }
     return { key, name };
   };
@@ -439,7 +447,10 @@ function matchedCte(
   const chain = (words: string[]) =>
     [...words]
       .sort((a, b) => lettersAndDigits(b) - lettersAndDigits(a))
-      .reduce<{ key: string; name: SQL } | undefined>((after, word) => link(word, after), undefined);
+      .reduce<{ key: string; name: SQL } | undefined>(
+        (after, word, i) => link(word, after, scored && i === words.length - 1 ? words : undefined),
+        undefined
+      );
 
   const similar: SQL[] = [];
   const selects = branches.map(({ words, excluded, predicates, substrings }) => {
@@ -460,11 +471,9 @@ function matchedCte(
     }
 
     const { name } = held;
-    const level = sql`${name}.level`;
-    const onLibrary =
-      scored || conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${name}.id${where}` : sql``;
-    const scores = scored ? branchScores(words, level) : sql``;
-    return sql`SELECT ${name}.id, ${level}${scores} FROM ${name}${onLibrary}`;
+    const onLibrary = conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${name}.id${where}` : sql``;
+    const scores = scored ? sql`, ${name}.exact_score, ${name}.album_score` : sql``;
+    return sql`SELECT ${name}.id, ${name}.level${scores} FROM ${name}${onLibrary}`;
   });
 
   const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
