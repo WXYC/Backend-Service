@@ -145,8 +145,11 @@ function wholeWordsPattern(word: string): string | undefined {
   if (word.length > MAX_WHOLE_WORD_LENGTH) return undefined;
   const runs = word.match(/[\p{L}\p{M}\p{N}]+/gu)?.filter((run) => /[\p{L}\p{N}]/u.test(run)) ?? [];
   if (runs.length === 0 || runs.length > MAX_WHOLE_WORD_RUNS || runs[0] === word) return undefined;
-  return `(^|[^[:alnum:]])${runs.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
+  return asWholeWords(runs);
 }
+
+/** The regular expression for runs of letters and digits as whole words, anything else between and around them. */
+const asWholeWords = (runs: string[]): string => `(^|[^[:alnum:]])${runs.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
 
 /** The array literal of the accented records that can hold a typed text (see {@link AccentedRecords}). */
 type Accented = string | undefined;
@@ -186,11 +189,18 @@ function inEitherSpelling(
 const asWords = (text: Column | SQL): SQL =>
   sql`' ' || NULLIF(btrim(regexp_replace(lower(normalize(${text}, NFC)), '[^[:alnum:]]+', ' ', 'g')), '') || ' '`;
 
+/** Words of one or two ASCII letters and digits, which give a trigram index nothing to look up. */
+const SHORT_ASCII_WORD = /^[A-Za-z0-9]{1,2}$/;
+
 /**
  * The tests under any of which a name holds the words of a quoted value together and in order, or none when it has no
  * word. Each column is tested on its own, so no phrase runs from one name into the next. The `ILIKE` for the runs of
  * letters and digits in order rejects no name that holds the words, and its trigrams let an index find the rows, which
  * `search_doc` cannot do: its parser keeps "AC/DC" and "R.E.M." whole.
+ *
+ * With only short words the `ILIKE` keeps most records and no index narrows it, so the names as filed are first tested
+ * for the words by regular expression, which rejects a name far sooner than rewriting it does. It can differ from the
+ * word test only on a name with a character outside ASCII, and those are also compared folded, without it.
  */
 function quotedNameTests(value: string, columns: Column[], accented: Accented): SQL[] {
   const runs = value
@@ -199,13 +209,18 @@ function quotedNameTests(value: string, columns: Column[], accented: Accented): 
     ?.filter((run) => HAS_LETTER_OR_DIGIT.test(run));
   if (!runs) return [];
   const near = `%${runs.join('%')}%`;
+  const short = runs.length <= MAX_WHOLE_WORD_RUNS && runs.every((run) => SHORT_ASCII_WORD.test(run));
   return inEitherSpelling(value, accented, (text, folded) => {
-    const like = folded ? foldedTerm(near) : near;
+    // The pattern is folded whenever the text is, whichever side of the names it is compared with.
+    const like = text === value ? near : foldedTerm(near);
     const words = asWords(sql`${text}::text`);
-    return columns.map(
-      (column) =>
-        sql`(${ilikePattern(stored(column, folded), like)} AND strpos(${asWords(stored(column, folded))}, ${words}) > 0)`
-    );
+    return columns.map((column) => {
+      const name = stored(column, folded);
+      const tests = [ilikePattern(name, like)];
+      if (short && !folded) tests.push(sql`${column} ~* ${asWholeWords(runs)}`);
+      tests.push(sql`strpos(${asWords(name)}, ${words}) > 0`);
+      return sql`(${sql.join(tests, sql` AND `)})`;
+    });
   });
 }
 
@@ -884,9 +899,10 @@ export async function searchFlatFirst(
     // field and negated terms never affect rank, and neither side of an `OR` is the whole query.
     if (branches.some((b) => quotedNames(b.terms).length > 0)) {
       byName = true;
-      // A name typed as it is filed, its quote marks among its words, is still the whole query.
+      // A name typed as it is filed, its quote marks among its words, is still the whole query: it goes ahead of one
+      // equal to a quoted part only, in groups below theirs, exact first.
       const group = isWordsAndQuotes(branches)
-        ? sql`LEAST(matched.name_group, ${nameGroup(typedQuery.trim(), accented(typedQuery))})`
+        ? sql`CASE ${nameGroup(typedQuery.trim(), accented(typedQuery))} WHEN 1 THEN -1 WHEN 2 THEN 0 ELSE matched.name_group END`
         : sql`matched.name_group`;
       columns = sql`${onNames(group)} AS page_name_group, ${columns}`;
       lead = sql`page_name_group ASC, `;

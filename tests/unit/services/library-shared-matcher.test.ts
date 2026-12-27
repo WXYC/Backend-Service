@@ -452,6 +452,16 @@ describe('shared catalog matcher', () => {
     const everyName = ['artist_name', 'album_title', 'label', 'alternate_artist_name'];
 
     it.each([
+      ['"to be"', true],
+      ['"o)))"', true],
+      ['"to love"', false],
+      ['"té"', false],
+      ['to be', false],
+    ])('%j tests the names as filed by regular expression first: %s', async (q, tested) => {
+      expect(/library\.artist_name ~\*/.test(await flat(q))).toBe(tested);
+    });
+
+    it.each([
       ['artist:Stereolab', `(${term('artist_name', '%Stereolab%')})`],
       ['album:Aluminum', `(${term('album_title', '%Aluminum%')})`],
       ['label:Sonamos', `(${term('label', '%Sonamos%')})`],
@@ -919,7 +929,7 @@ describe('shared catalog matcher', () => {
         expect(data).toContain('matched.name_group');
         expect(data).toContain('AS page_name_group');
         // Bare words beside the quoted term, such as a name filed with quote marks: the typed text is compared too.
-        expect(data.includes('LEAST(matched.name_group, CASE')).toBe(q === 'Juana "DOGA"');
+        expect(data.includes('WHEN 1 THEN -1 WHEN 2 THEN 0 ELSE matched.name_group END')).toBe(q === 'Juana "DOGA"');
         expect(data).toContain('ORDER BY page_name_group ASC, page_level ASC');
       });
 
