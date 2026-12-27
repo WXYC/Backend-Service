@@ -142,7 +142,22 @@ describe('shared catalog matcher', () => {
       expect(count).toBe(expectedCount);
     });
 
-    it.each(['& - /', '!!! ???'])('a query of only ignored words (%j) behaves as an empty query', async (q) => {
+    it.each([
+      ['of', 0],
+      ['it', 0],
+      // two characters, punctuation included
+      ['a.', 0],
+      ['o)))', 4],
+      ["a's", 4],
+      ['R&B', 4],
+      ['++t', 4],
+    ])('a short word %j gets %i substring terms', async (word, terms) => {
+      const [data] = await statementsFor(`${word} Jessica`);
+
+      expect(occurrences(data, `ILIKE %${word}% ESCAPE`)).toBe(terms);
+    });
+
+    it.each(['NOT &', '& OR -'])('a query of operators and ignored words (%j) behaves as an empty query', async (q) => {
       const [data, count] = await statementsFor(q);
 
       expect(data).not.toContain('MATERIALIZED');
@@ -511,7 +526,7 @@ describe('shared catalog matcher', () => {
 
     it('orders by level, exact score, text score, plays and id, with the same keys on both sides of the page', async () => {
       const [data] = await run('Juana Molina');
-      const keys = 'ORDER BY page_level ASC, page_name_group ASC, page_exact DESC, page_album DESC, page_plays DESC';
+      const keys = 'ORDER BY page_name_group ASC, page_level ASC, page_exact DESC, page_album DESC, page_plays DESC';
 
       expect(data).toContain(
         'matched.exact_score AS page_exact, matched.album_score AS page_album, COALESCE(album_plays.plays, 0) AS page_plays'
@@ -568,7 +583,7 @@ describe('shared catalog matcher', () => {
       ]);
     });
 
-    it.each(['', '& -', 'NOT &'])('%j takes the view query, by plays then id, for either order', async (q) => {
+    it.each(['', 'NOT &', '& OR -'])('%j takes the view query, by plays then id, for either order', async (q) => {
       for (const order of ['asc', 'desc'] as const) {
         const [data, count] = await run(q, order);
 
@@ -579,17 +594,21 @@ describe('shared catalog matcher', () => {
     });
 
     describe('names equal to the whole query', () => {
-      const group = 'page_level ASC, page_name_group ASC, page_exact DESC';
+      const group = 'page_name_group ASC, page_level ASC, page_exact DESC';
       const loose = (text: string) => `NULLIF(regexp_replace(lower(${text}), '[[:punct:][:space:]]+', '', 'g'), '')`;
       const names = ['library.artist_name', 'library.album_title', 'library.alternate_artist_name'];
 
-      it('groups level 1 by the stored names against the whole query, ahead of the scores on both sides of the page', async () => {
+      it('groups every level by the stored names against the whole query, ahead of the level on both sides of the page', async () => {
         const [data] = await run('  Hall & Oates ');
         const query = 'Hall & Oates::text';
+        // A name is normalized only when it starts as the query does: every level is compared, so this is what
+        // keeps a broad query from normalizing three names per record.
+        const startsLike = `'^[[:punct:][:space:]]*' || regexp_replace(left(${loose(query)}, 8), '(.)', '\\1[[:punct:][:space:]]*', 'g')`;
+        const candidate = (name: string) => `CASE WHEN lower(${name}) ~ (${startsLike}) THEN ${loose(name)} END`;
 
         expect(data).toContain(
-          `CASE WHEN matched.level > 1 THEN 3 WHEN lower(${query}) IN (${names.map((n) => `lower(${n})`).join(', ')}) THEN 1 ` +
-            `WHEN ${loose(query)} IN (${names.map(loose).join(', ')}) THEN 2 ELSE 3 END AS page_name_group`
+          `CASE WHEN lower(${query}) IN (${names.map((n) => `lower(${n})`).join(', ')}) THEN 1 ` +
+            `WHEN ${loose(query)} IN (${names.map(candidate).join(', ')}) THEN 2 ELSE 3 END AS page_name_group`
         );
         expect(occurrences(data, group)).toBe(2);
       });
@@ -646,6 +665,60 @@ describe('shared catalog matcher', () => {
       const statements = await run('Juana Molina');
 
       expect(statements[2]).toContain('ORDER BY (alias_max_sim IS NOT NULL) ASC, plays DESC, id ASC LIMIT');
+    });
+  });
+
+  describe('flag on, a query with no letter or digit', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+    });
+
+    const flat = async (q: string, overrides: object = { sort: 'relevance' }) =>
+      (await statementsFor(q, overrides)).map((s) => s.replace(/\s+/g, ' '));
+    const anyName = (pattern: string) =>
+      `(${['artist_name', 'album_title', 'label', 'alternate_artist_name']
+        .map((column) => `library.${column} ILIKE ${pattern} ESCAPE '\\'`)
+        .join(' OR ')})`;
+
+    it.each([
+      ['!!!', ['%!!!%']],
+      ['?', ['%?%']],
+      ['( )', ['%(%', '%)%']],
+      ['% _', ['%\\%%', '%\\_%']],
+      ['\\', ['%\\\\%']],
+    ])('%j finds each token as a substring of the four names', async (q, patterns) => {
+      const [data, count] = await flat(q);
+      const where = `FROM WHERE ${patterns.map(anyName).join(' AND ')})`;
+
+      expect(data).toContain(`SELECT library.id, 1 AS level, 0 AS exact_score, 0 AS album_score ${where}`);
+      expect(count).toContain(`SELECT library.id, 1 AS level ${where}`);
+      expect(data).not.toContain('@@');
+    });
+
+    it('compares names with the whole typed text, ahead of plays', async () => {
+      const [data] = await flat(' ( ) ');
+
+      expect(data).toContain('lower(( )::text)');
+      expect(data).toContain('ORDER BY page_name_group ASC, page_level ASC');
+    });
+
+    it('matches the same records under a column sort', async () => {
+      const [data] = await flat('!!!', { sort: 'album' });
+
+      expect(data).toContain(anyName('%!!!%'));
+      expect(data).not.toContain('page_name_group');
+    });
+
+    it('cuts to the latest 16 tokens instead of refusing', async () => {
+      const marks = [...'!#$&*+,-./:;<=>?@'];
+      const [data] = await flat(marks.join(' '));
+
+      expect(marks).toHaveLength(17);
+      expect(data).not.toContain('ILIKE %!% ESCAPE');
+      expect(data).toContain('ILIKE %@% ESCAPE');
+      expect(occurrences(data.slice(0, data.indexOf('page AS (')), 'library.label ILIKE')).toBe(16);
+      expect(data).toContain(`lower(${marks.join(' ')}::text)`);
     });
   });
 

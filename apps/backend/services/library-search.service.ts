@@ -257,9 +257,10 @@ export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<
  * empty, the call degenerates to a sorted page over the filter intersection.
  *
  * `sort=relevance` ignores `order`. With the shared matcher on, matched records
- * are ordered by level, how closely a stored name equals the whole query (bare
- * words only), exact-word rank, word-start rank, plays, then `id`; a
- * query with no text, or only ignored words, has no ranks and is ordered by
+ * are ordered by how closely a stored name equals the whole query (bare words
+ * only), level, exact-word rank, word-start rank, plays, then `id`. A query
+ * with no letter or digit matches its terms as substrings. A query with no
+ * text, or only operators and ignored words, has no ranks and is ordered by
  * plays (highest first), then `id`, with no recency special case. With the
  * matcher off it is `album asc`.
  */

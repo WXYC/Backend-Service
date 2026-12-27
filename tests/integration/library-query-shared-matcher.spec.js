@@ -543,7 +543,7 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
       }
       await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
-      const queries = [...RELEVANCE.map(([, q]) => q), '!!!'].map((q) => ({ q, sort: 'relevance' }));
+      const queries = RELEVANCE.map(([, q]) => ({ q, sort: 'relevance' }));
       relevance = search(queries, 'true');
       byPlays = search(
         RELEVANCE.map(([, q]) => ({ q, sort: 'plays', order: 'desc' })),
@@ -585,10 +585,89 @@ describe('shared catalog matcher (CATALOG_SHARED_MATCHER_ENABLED)', () => {
 
       expect([...first.rows, ...second.rows]).toEqual(all.rows.slice(0, 2));
     });
+  });
 
-    test('a query with no letter or digit compares no name', () => {
-      expect(relevance[RELEVANCE.length]).toEqual(empty[0]);
-    });
+  describe('punctuation-only queries, short words with punctuation, and name groups above level 1', () => {
+    // [key, artist, album, label, alternate artist name, plays]. Each well-played record would lead on plays alone.
+    const RECORDS = [
+      ['chk', 'Chk Chk Chk', 'Louden Up Now', null, '!!!', 0],
+      ['enough', 'Cat Power', 'Enough!!!', null, null, 6],
+      ['bangLabel', 'Juana Molina', 'Wed 21', '!!!', null, 3],
+      ['alice', 'Sir Alice', '?', null, null, 0],
+      ['why', 'Stereolab', 'Why?', null, null, 4],
+      ['parens', 'Sigur Ros', '( )', null, null, 0],
+      ['mars', 'Stereolab', 'Mars (Audiac) Quintet', null, null, 5],
+      ['halfParen', 'Jessica Pratt', 'Half (', null, null, 7],
+      ['percent', 'Juana Molina', '100% Halo', null, null, 0],
+      ['sunno', 'Sunno)))', 'Black One', null, null, 0],
+      ['superman', 'Sunn', 'O Superman', null, null, 6],
+      ['sunny', 'King Sunny Ade', 'Juju Music', null, null, 5],
+      ['sofa', 'Jessica Pratt', "Sofa's Edge", null, null, 0],
+      ['profit', 'Cat Power', 'Profit Margins', null, null, 0],
+      ['tapes', 'Cat Power', 'The Stereo Lab Tapes', null, null, 9],
+    ];
+
+    // [rule, query, the block's records that match, in order, params]
+    const CASES_3892 = [
+      ['an alternate name leads, then titles and labels by plays', '!!!', ['chk', 'enough', 'bangLabel']],
+      ['an album title equal to the query leads', '?', ['alice', 'why']],
+      ['every token is found, and the whole text is compared', '( )', ['parens', 'mars']],
+      ['a LIKE wildcard is text', '%', ['percent']],
+      ['a column sort ignores the name groups', '!!!', ['enough', 'bangLabel', 'chk'], { sort: 'plays' }],
+      ['a short word with punctuation matches inside a name', 'sunn o)))', ['sunno', 'superman']],
+      ['an apostrophe counts toward the three characters', "a's", ['sofa']],
+      ['a column sort keeps the levels', 'sunn o)))', ['superman', 'sunno'], { sort: 'plays' }],
+      ['a plain two-letter word matches nothing inside a word', 'of', []],
+      ['a name equal apart from spacing leads from level 3', 'stereo lab', ['mars', 'why', 'tapes']],
+    ];
+
+    const names = {};
+    let answers;
+
+    beforeAll(async () => {
+      let playOrder = 9700;
+      for (const [index, [key, artist, album, label, alternate, plays]] of RECORDS.entries()) {
+        if (!artistIds[artist]) {
+          const [row] = await sql.unsafe(
+            `INSERT INTO "${SCHEMA}".artists (artist_name, alphabetical_name, code_letters)
+             VALUES ($1, $1, 'ZQ') RETURNING id`,
+            [artist]
+          );
+          artistIds[artist] = row.id;
+          await sql.unsafe(
+            `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+             VALUES ($1, $2, $3)`,
+            [row.id, ROCK, 900 + index]
+          );
+        }
+        names[key] = await insertRecord(artist, ROCK, album, label, alternate, 200 + index);
+        ids[`punct:${key}`] = names[key];
+        for (let play = 0; play < plays; play++) {
+          await sql.unsafe(
+            `INSERT INTO "${SCHEMA}".flowsheet (album_id, entry_type, play_order, artist_name, album_title, track_title)
+             VALUES ($1, 'track', $2, 'Juana Molina', 'probe', 'probe')`,
+            [names[key], playOrder++]
+          );
+        }
+      }
+      await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
+      answers = search(
+        CASES_3892.map(([, q, , params]) => ({ q, sort: 'relevance', order: 'desc', limit: 100, ...params })),
+        'true'
+      );
+    }, 300000);
+
+    test.each(CASES_3892.map(([rule, q, expected], index) => [rule, q, expected, index]))(
+      '%s: %j -> %j',
+      (_rule, _q, expected, index) => {
+        const byId = new Map(Object.entries(names).map(([key, id]) => [id, key]));
+        const found = answers[index].rows.map((row) => byId.get(row.id)).filter(Boolean);
+
+        expect(found).toEqual(expected);
+        // Far fewer than the table holds: never the browse page.
+        expect(answers[index].total).toBeLessThan(20);
+      }
+    );
   });
 
   // Declared after the relevance records, and read by key, so neither set turns up in the other's answers.
