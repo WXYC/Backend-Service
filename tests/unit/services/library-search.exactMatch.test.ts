@@ -25,6 +25,7 @@ import { renderSql } from '../../utils/render-sql';
 // The cascade is a separate read path with its own suites, and a quoted term
 // fails the cascade gate anyway; the primary SELECT carries the predicate.
 jest.mock('../../../apps/backend/services/library.service', () => ({
+  searchLibraryByTrigramBoth: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
   runCatalogTrackSearchCascade: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
 }));
 

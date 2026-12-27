@@ -17,15 +17,21 @@ import {
   type CatalogField,
   type SearchCondition,
 } from './search-parser.service.js';
-import { runCatalogTrackSearchCascade, type TaggedLibraryViewEntry } from './library.service.js';
+import {
+  runCatalogTrackSearchCascade,
+  searchLibraryByTrigramBoth,
+  type CatalogFallback,
+  type TaggedLibraryViewEntry,
+} from './library.service.js';
 import { buildCard, type RotationCardWire } from '../utils/rotation-card.js';
 import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/types.js';
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
-import { planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
+import { fallbackFilter, planBranches, searchFlatFirst } from './library-shared-matcher.service.js';
 import { checkLibraryArtistNameHealth } from './library-artist-name-assertion.service.js';
 import WxycError from '../utils/error.js';
 import { ilikeEscaped } from '../utils/sql-like.js';
+import { hasAlphanumeric } from '../utils/text-query.js';
 import { missingSql } from '../utils/library-missing.js';
 import {
   buildAliasHitsCte,
@@ -278,13 +284,22 @@ const SECONDARY_SORT_UNQUALIFIED: Record<ColumnSort, SQL> = {
   date: sql`artist_name`,
 };
 
+/** Shorter text has no spelling for the fuzzy step to compare. */
+const MIN_FUZZY_QUERY_LENGTH = 2;
 export const MIN_CASCADE_QUERY_LENGTH = 4;
 export const MAX_CASCADE_CONDITIONS = 6;
 
-/** At most {@link MAX_CASCADE_CONDITIONS} unqualified, unquoted, AND-ed words: no field term, quote, `NOT` or `OR`. */
+/** Unqualified, unquoted, AND-ed words, however many: no field term, quote, `NOT` or `OR`. */
+function isBareWordQuery(conditions: SearchCondition<CatalogField>[]): boolean {
+  return (
+    conditions.length > 0 &&
+    conditions.every((c) => c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND')
+  );
+}
+
+/** A {@link isBareWordQuery | bare-word query} of at most {@link MAX_CASCADE_CONDITIONS} words. */
 export function isPlainTextQuery(conditions: SearchCondition<CatalogField>[]): boolean {
-  if (conditions.length === 0 || conditions.length > MAX_CASCADE_CONDITIONS) return false;
-  return conditions.every((c) => c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND');
+  return conditions.length <= MAX_CASCADE_CONDITIONS && isBareWordQuery(conditions);
 }
 
 /**
@@ -381,7 +396,8 @@ export async function searchLibraryViewRows(
  *
  * `sort=relevance` ignores `order`. With the shared matcher on, matched records
  * are ordered by how closely a stored name equals the whole query (bare words
- * only), level, exact-word rank, word-start rank, plays, then `id`. A query
+ * only), level, exact-word rank, word-start rank, plays, then `id`. When no
+ * record matches, fallback rows are ordered as {@link runFallbacks} says. A query
  * with no letter or digit matches its terms as substrings. A query with no
  * text, or only operators and ignored words, has no ranks and is ordered by
  * plays (highest first), then `id`, with no recency special case. With the
@@ -447,8 +463,8 @@ async function searchCatalog<T extends SortableRow>(
   const hasExpandableAllField = conditions.some((c) => c.field === 'all' && !c.exact);
   const aliasConfig = getCatalogSearchAliasConfig();
   const aliasActive = aliasConfig.enabled && params.q.trim().length > 0 && hasExpandableAllField;
-  // BS#3741: the flat-first path, with the alias records. It is final for a name match and for a query the fallbacks
-  // cannot serve. Alias records alone still take the fallbacks, and with no record at all the view query below runs.
+  // BS#3741: the flat-first path, with the alias records, and then the fallbacks when no name or track matches. Alias
+  // records alone still take them. The view query below never runs for text the matcher planned.
   if (sharedMatcher && conditions.length > 0) {
     if (branches.length === 0) return searchCatalog({ ...params, q: '' }, format);
     const search = (page: number, limit: number, planned = branches) =>
@@ -476,13 +492,11 @@ async function searchCatalog<T extends SortableRow>(
       }
     }
     const answer = answerFrom(flat);
-    if (flat.found > 0 || !isPlainTextQuery(conditions)) return answer;
-    if (flat.total > 0) {
-      // A first page as large as the whole answer holds it in order: exact variants' records, then the aliases.
-      const whole = async () =>
-        (flat.total > flat.rows.length ? (await search(0, flat.total)).rows : flat.rows) as FlatAliasRow[];
-      return (await withFallbacks(params, conditions, format, whole)) ?? answer;
-    }
+    if (flat.found > 0) return answer;
+    // A first page as large as the whole answer holds it in order: exact variants' records, then the aliases.
+    const whole = async () =>
+      (flat.total > flat.rows.length ? (await search(0, flat.total)).rows : flat.rows) as FlatAliasRow[];
+    return (await withFallbacks(params, conditions, format, whole)) ?? answer;
   }
   const filterWhere = buildFilterClause(params);
 
@@ -703,7 +717,7 @@ async function searchCatalog<T extends SortableRow>(
 type FlatAliasRow = RawRow & { page_family: number };
 
 /**
- * One page of an answer that alias records alone made, once the fallbacks have added their rows: the exact variants'
+ * One page of an answer with no name or track match, once the fallbacks have added their rows: the exact variants'
  * records, then the fallback rows, then the other alias records, each record once. The fallback list is bounded by the
  * page size but may belong on any page, so every page asks for it. `undefined` when the fallbacks add nothing.
  */
@@ -713,10 +727,7 @@ async function withFallbacks<T extends SortableRow>(
   format: RowFormat<T>,
   whole: () => Promise<FlatAliasRow[]>
 ): Promise<{ results: T[]; total: number } | undefined> {
-  const trimmed = params.q.trim();
-  // Cascade rows are never known-missing (BS#1552).
-  if (params.missing === true || !passesCascadeGate(trimmed, conditions)) return undefined;
-  const cascade = await runCascade(params, trimmed, format);
+  const cascade = await runFallbacks(params, conditions, format);
   if (cascade.length === 0) return undefined;
 
   const rows = await whole();
@@ -742,18 +753,49 @@ async function withFallbacks<T extends SortableRow>(
   return { results: merged.slice(offset, offset + params.limit), total: merged.length };
 }
 
+/**
+ * The shared matcher's fallbacks, each run only when the one before it has no row: fuzzy (closest spelling), then
+ * compilation track credits, then LML. They serve bare words only, and never a request for missing records. At most
+ * `params.limit` rows, ordered by the requested sort. Under `relevance`: fuzzy rows come closest first, then by plays
+ * and `id`; the others by plays, then `id`.
+ */
+async function runFallbacks<T extends SortableRow>(
+  params: LibraryQueryParams,
+  conditions: SearchCondition<CatalogField>[],
+  format: RowFormat<T>
+): Promise<T[]> {
+  if (params.missing === true || !isBareWordQuery(conditions)) return [];
+  const q = params.q.trim();
+  const catalog = { filter: fallbackFilter(params) };
+  if (q.length >= MIN_FUZZY_QUERY_LENGTH && hasAlphanumeric(q)) {
+    const fuzzy = await searchLibraryByTrigramBoth(q, params.limit, undefined, catalog);
+    if (fuzzy.length > 0) {
+      const rows = fuzzy.map(format.fromCascade);
+      // They arrive closest first, which no in-memory sort can reproduce.
+      return params.sort === 'relevance' ? rows : sortAlbumRows(rows, params);
+    }
+  }
+  return passesCascadeGate(q, conditions) ? runCascade(params, q, format, catalog) : [];
+}
+
+/** The compilation and LML arms. `catalog` is set for the shared matcher's chain. */
 async function runCascade<T extends SortableRow>(
   params: LibraryQueryParams,
   q: string,
-  format: RowFormat<T>
+  format: RowFormat<T>,
+  catalog?: CatalogFallback
 ): Promise<T[]> {
-  const cascade: TaggedLibraryViewEntry[] = await runCatalogTrackSearchCascade(q, params.limit, params.on_streaming);
+  const cascade: TaggedLibraryViewEntry[] = await runCatalogTrackSearchCascade(
+    q,
+    params.limit,
+    params.on_streaming,
+    catalog
+  );
   if (cascade.length === 0) return [];
 
-  // Neither raw cascade primitive applies enum filters (genre/format), and
-  // `searchLibraryByTrackRaw` does not honor `on_streaming` (`searchLibraryByCTARaw`
-  // already does, but re-checking is a harmless no-op). Apply both filters
-  // in-memory over the bounded fallback list before serializing.
+  // `searchLibraryByTrackRaw` applies no enum filter (genre/format) and not `on_streaming`, and `searchLibraryByCTARaw`
+  // applies only the latter unless `catalog` carries the filters. Apply them in memory over the bounded list: for rows
+  // already filtered in SQL this drops nothing.
   const filtered = cascade.filter((row) => {
     if (params.on_streaming !== undefined && row.on_streaming !== params.on_streaming) return false;
     if (params.genres !== undefined && params.genres.length > 0 && !params.genres.includes(row.genre_name)) {

@@ -3573,6 +3573,19 @@ async function runAliasRankedQuery({
 }
 
 /**
+ * What the shared catalog matcher asks of a fallback search, in place of the request line's defaults. Its records are
+ * chosen with their `album_plays` counts and `filter` applied ahead of the limit, and no alias rows are added: the
+ * matcher has its own.
+ *
+ * `filter` is a predicate over `library` and the joined `rotation` row.
+ */
+export type CatalogFallback = { filter?: SQL };
+
+// Functions, so that nothing reads a table when the module loads.
+const catalogPlays = () => sql`COALESCE(${album_plays.plays}, 0)`;
+const catalogPlaysJoin = () => sql` LEFT JOIN ${album_plays} ON ${album_plays.album_id} = ${library.id}`;
+
+/**
  * Trigram fallback for Both-mode: typos and weird casing that the prefix
  * tsquery won't match. Operates on the denormalized `library.artist_name`
  * (backfilled in A.2) so the predicate is single-table and reachable by the
@@ -3583,15 +3596,18 @@ async function runAliasRankedQuery({
  * is misspellings (`pikn floyd`), an incomplete earlier token (`stereola
  * transien` — only the last token is a prefix), and queries whose literal
  * words no row holds together, such as `cat or power` (ADR 0015).
+ *
+ * It is also the shared matcher's fuzzy step, which passes `catalog` (see {@link CatalogFallback}).
  */
-async function searchLibraryByTrigramBoth(
+export async function searchLibraryByTrigramBoth(
   query: string,
   n: number,
-  on_streaming?: boolean
+  on_streaming?: boolean,
+  catalog?: CatalogFallback
 ): Promise<TaggedLibraryViewEntry[]> {
   const { enabled: aliasEnabled, minSimilarity: aliasMinSimilarity } = getCatalogSearchAliasConfig();
 
-  if (!aliasEnabled) {
+  if (catalog || !aliasEnabled) {
     // Moved off the chained builder so the limit can count albums rather than
     // rotation fan-out rows (see `albumScopedQuery`). The comment this replaced
     // warned that the chained shape was required to reach the per-column GIN
@@ -3602,25 +3618,31 @@ async function searchLibraryByTrigramBoth(
     // `title_trgm_idx` at the same costs and row counts.
     const trigramPredicate = sql`(${library.artist_name} % ${query} OR ${library.album_title} % ${query})`;
     const streamingPredicate = on_streaming !== undefined ? eq(library.on_streaming, on_streaming) : undefined;
-    const where = streamingPredicate ? and(trigramPredicate, streamingPredicate) : trigramPredicate;
+    const matching = streamingPredicate ? and(trigramPredicate, streamingPredicate) : trigramPredicate;
+    const where = catalog?.filter ? sql`${matching} AND ${catalog.filter}` : matching;
     const score = sql`GREATEST(similarity(${library.artist_name}, ${query}), similarity(${library.album_title}, ${query}))`;
 
+    // The catalog breaks a tie by plays before id, and returns that count as `plays`.
+    const plays = catalog ? sql`, ${catalogPlays()} AS album_plays_count` : sql``;
+    const tieBreak = catalog ? sql`${catalogPlays()} DESC, ` : sql``;
     const rows = (await db.execute(
       albumScopedQuery({
         inner: sql`
           SELECT ${LIBRARY_VIEW_PROJECTION_RAW},
-                 ${score} AS album_score,
-                 DENSE_RANK() OVER (ORDER BY ${score} DESC, ${library.id} ASC) AS album_rank
+                 ${score} AS album_score${plays},
+                 DENSE_RANK() OVER (ORDER BY ${score} DESC, ${tieBreak}${library.id} ASC) AS album_rank
           FROM ${library}
-          ${LIBRARY_VIEW_JOINS_RAW}
+          ${LIBRARY_VIEW_JOINS_RAW}${catalog ? catalogPlaysJoin() : sql``}
           WHERE ${where}
         `,
         limit: n,
-        outerOrderBy: sql`album_score DESC, id ASC`,
+        outerOrderBy: catalog ? sql`album_score DESC, album_plays_count DESC, id ASC` : sql`album_score DESC, id ASC`,
       })
     )) as unknown as Array<TaggedLibraryViewEntry & AlbumRankHelperColumns>;
 
-    return rows.map(toLibraryViewRow) as TaggedLibraryViewEntry[];
+    return rows.map((row) =>
+      catalog ? { ...toLibraryViewRow(row), plays: row.album_plays_count as number } : toLibraryViewRow(row)
+    ) as TaggedLibraryViewEntry[];
   }
 
   // Alias-enabled path: ALT1 UNION ALL (BS#1318). The CTE runs the trigram
@@ -3729,13 +3751,14 @@ const ALIAS_RESERVE_PAGE_DIVISOR = 10;
 export async function runCatalogTrackSearchCascade(
   query: string,
   limit: number,
-  on_streaming?: boolean
+  on_streaming?: boolean,
+  catalog?: CatalogFallback
 ): Promise<TaggedLibraryViewEntry[]> {
   const flags = getCatalogTrackSearchConfig();
   if (!flags.ctaEnabled && !flags.discogsEnabled) return [];
 
   if (flags.ctaEnabled) {
-    const ctaResults = await searchLibraryByCTARaw(query, limit, on_streaming);
+    const ctaResults = await searchLibraryByCTARaw(query, limit, on_streaming, catalog);
     if (ctaResults.length > 0) return ctaResults;
   }
   if (flags.discogsEnabled) {
@@ -8811,12 +8834,14 @@ type CTASearchRow = LibraryArtistViewEntry & {
  * @param query - Free text query matched against `track_title` and `artist_name`
  * @param limit - Maximum results to return (counts library rows, not CTA rows)
  * @param on_streaming - Optional filter on `library.on_streaming`
+ * @param catalog - Set by the shared matcher's chain, which chooses releases by plays, then id (see {@link CatalogFallback})
  * @returns Array of tagged view rows with `matched_via` populated
  */
 export async function searchLibraryByCTARaw(
   query: string,
   limit: number,
-  on_streaming?: boolean
+  on_streaming?: boolean,
+  catalog?: CatalogFallback
 ): Promise<TaggedLibraryViewEntry[]> {
   const trimmed = query.trim();
   // Mirror searchLibraryBothMode's guard: pure-punctuation queries (`!!!`,
@@ -8827,6 +8852,8 @@ export async function searchLibraryByCTARaw(
 
   const matchPredicate = sql`(${ilikeEscaped(compilation_track_artist.track_title, trimmed, 'contains')} OR ${ilikeEscaped(compilation_track_artist.artist_name, trimmed, 'contains')})`;
   const streamingPredicate = on_streaming !== undefined ? sql` AND ${library.on_streaming} = ${on_streaming}` : sql``;
+  const filter = catalog?.filter ? sql` AND ${catalog.filter}` : sql``;
+  const order = catalog ? sql`${catalogPlays()} DESC, ${library.id}` : sql`${library.id}`;
 
   // Raw SQL because we need both the library_artist_view projection and the
   // matched-track columns from `compilation_track_artist` in a single row,
@@ -8839,11 +8866,11 @@ export async function searchLibraryByCTARaw(
         ${LIBRARY_VIEW_PROJECTION_RAW},
         ${compilation_track_artist.track_title} AS cta_track_title,
         ${compilation_track_artist.artist_name} AS cta_artist_name,
-        DENSE_RANK() OVER (ORDER BY ${library.id}) AS library_rank
+        DENSE_RANK() OVER (ORDER BY ${order}) AS library_rank
       FROM ${compilation_track_artist}
       INNER JOIN ${library} ON ${library.id} = ${compilation_track_artist.library_id}
-      ${LIBRARY_VIEW_JOINS_RAW}
-      WHERE ${matchPredicate}${streamingPredicate}
+      ${LIBRARY_VIEW_JOINS_RAW}${catalog ? catalogPlaysJoin() : sql``}
+      WHERE ${matchPredicate}${streamingPredicate}${filter}
     ) ranked
     WHERE library_rank <= ${limit}
     ORDER BY library_rank, cta_track_title
