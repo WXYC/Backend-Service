@@ -675,8 +675,17 @@ export function firstPageShares(
  */
 function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
   const texts: (string | SQL)[] = whole === undefined ? [...similar] : [...similar, whole];
-  // So that the variant an accented query is exactly, filed plain, is the closest of those reported.
-  if (whole !== undefined && foldedTerm(whole) !== whole) texts.push(foldedTerm(whole));
+  // So that the variant an accented query is exactly, filed plain, is the closest of those reported. A variant equal to
+  // the text as typed goes ahead of it: the two score the same.
+  const accented = whole !== undefined && foldedTerm(whole) !== whole ? whole : undefined;
+  if (accented !== undefined) texts.push(foldedTerm(accented));
+  const asTypedFirst =
+    accented === undefined
+      ? sql``
+      : sql`lower(asa.variant) IN (${sql.join(
+          [...new Set([accented, accented.normalize('NFC')])].map((spelling) => sql`lower(${spelling})`),
+          sql`, `
+        )}) DESC, `;
   const tests = [
     ...similar.map((text) => aliasVariantMatches(text, minSimilarity)),
     ...(whole === undefined ? [] : [variantIs(whole)]),
@@ -693,7 +702,7 @@ function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
         tests.map((test) => sql`(${test})`),
         sql` OR `
       )})
-    ORDER BY alias_max_sim DESC, asa.variant ASC LIMIT 1
+    ORDER BY ${asTypedFirst}alias_max_sim DESC, asa.variant ASC LIMIT 1
   ) AS hint ON TRUE`;
 }
 

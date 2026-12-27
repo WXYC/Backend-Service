@@ -700,6 +700,8 @@ describe('shared catalog matcher', () => {
         expect(statement).toContain('"fold_artist_name"(Múm::text)');
       }
       expect(hint).toMatch(/GREATEST\(.*similarity\(asa\.variant, translate\(.*\) AS alias_max_sim/);
+      // A variant equal to the text as typed is reported ahead of one equal only to its fold, which scores the same.
+      expect(hint).toContain('ORDER BY lower(asa.variant) IN (lower(Múm)) DESC, alias_max_sim DESC, asa.variant ASC');
     });
 
     it.each(['NOT Stereolab', 'artist:Stereolab', '"Cat Power"'])('%j reads no alias table', async (q) => {

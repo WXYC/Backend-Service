@@ -58,6 +58,10 @@ const OTHER_NAMES = {
   // The accented one is merely similar to the query, and must not be reported ahead of the one that is it.
   otherHusker: ['Qvusker Du', 'Qvüsker Düo'],
   otherMum: ['Znpum'],
+  // Each filed both ways: the variant reported is the one typed.
+  otherTwin: ['Qzum', 'Qzúm'],
+  otherStrokeTwin: ['Wxmorke Dag', 'Wxmørke Dag'],
+  otherLongTwin: ['Vbromquist Halvard', 'Vbrömquist Halvard'],
 };
 
 // [rule, q, what it finds in order, as [record, the other name reported]]
@@ -80,6 +84,15 @@ const OTHER_NAME_CASES = [
     ],
   ],
   ['a quoted name, which other names do not answer', '"Znpúm"', []],
+  ['an accented name, filed both ways', 'Qzúm', [['otherTwin', 'Qzúm']]],
+  // Long enough that similarity finds the composed variant, which is not equal to the text as typed.
+  [
+    'a decomposed accented name, filed both ways',
+    'Vbrömquist Halvard'.normalize('NFD'),
+    [['otherLongTwin', 'Vbrömquist Halvard']],
+  ],
+  ['the plain name, filed both ways', 'Qzum', [['otherTwin', 'Qzum']]],
+  ['a letter with no decomposition, filed both ways', 'Wxmørke Dag', [['otherStrokeTwin', 'Wxmørke Dag']]],
 ];
 
 // [rule, q, the records it finds]
