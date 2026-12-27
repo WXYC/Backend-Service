@@ -58,6 +58,8 @@ const CASES = [
   ['alternate artist name, whole word', 'presley', ['1:back']],
   ['alternate artist name, inside a word', 'resle', ['3:back']],
   ['weakest word decides the level', 'juana son', ['1:son', '3:doga']],
+  // The longer word is read first, so its level has to be carried past the shorter word's better one.
+  ['a longer word that is the weaker match decides the level', 'olina son', ['3:doga', '3:son']],
   ['every word must match, across fields', 'stereolab loops', ['1:dots']],
   ['a two-letter word matches a whole word only, never inside one or in a label', 'on', ['1:love']],
   ['a two-letter word matches a word start', 'pr', ['2:back', '2:love']],
@@ -82,6 +84,8 @@ const SYNTAX_CASES = [
   ['AND binds tighter than OR', 'eureka OR juana son', ['eureka', 'son', 'doga']],
   ['an OR query ranks by its best branch', 'olina OR son', ['son', 'doga']],
   ['a word repeated across OR branches', 'juana doga OR juana son', ['doga', 'son']],
+  // `molina` is the last word of one branch and not of the other, so only one of its reads carries the ranks.
+  ['a word ranked in one OR branch alone', 'molina juana OR molina', ['doga', 'son'], {}, { sort: 'relevance' }],
   ['a negated word does not affect rank', 'stereo NOT loops', ['total', 'transient', 'back']],
   ['a field term does not affect rank', 'stereo NOT artist:"Stereo Total"', ['dots', 'transient', 'back']],
   ['a word and its negation', 'eureka NOT eureka', []],

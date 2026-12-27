@@ -49,6 +49,7 @@ const RECORDS = [
   track('Various Artists Probe', 'compilation', 'Zz Compiled', 'Cat Power Vrombek'),
   ['orName', 'Juana Molina Probe', 'Qxname'],
   track('Juana Molina Probe', 'orTrack', 'Zz Other', 'Qxtrack'),
+  track('Stereolab Probe', 'nameAndTrack', 'Zz Qxboth', 'Qxboth Reprise'),
   ['liveNone', 'Stereolab Probe', 'Gronk Studio'],
   track('Stereolab Probe', 'liveTrack', 'Gronk Sessions', 'Grelv at the Station'),
 
@@ -106,6 +107,8 @@ const CASES = [
   ['a two-letter word matches a whole track word', { q: 'zorvak to' }, ['path']],
   ['a three-letter word matches a track word start', { q: 'zorvak tow' }, ['towers']],
   ['NOT reads tracks', { q: 'gronk NOT grelv' }, ['liveNone']],
+  // The page shows a record once however often it was counted, so the total is what tells.
+  ['a word in both the title and a track is one name match', { q: 'qxboth', limit: 50 }, ['nameAndTrack']],
   ['one OR branch on a name, one on a track', { q: 'qxname OR qxtrack', sort: 'album' }, ['orName', 'orTrack']],
   ['the genre membership bounds tracks', { q: 'splonge', sort: 'album' }, ['plain', 'jazz', 'lost']],
   ['a genre filter', { q: 'splonge', genres: ['Jazz'] }, ['jazz']],
@@ -152,6 +155,7 @@ const CASES = [
   ],
 ];
 const TOTALS = {
+  qxboth: 1,
   wobblex: 60,
   fribblex: FRIBBLE.length,
 };
