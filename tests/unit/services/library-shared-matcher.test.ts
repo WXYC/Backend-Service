@@ -1267,6 +1267,76 @@ describe('shared catalog matcher', () => {
       expect(await statementsFor('Juana Molina')).toEqual(unset);
     });
 
+    describe('track hints', () => {
+      const pageRow = (id: number, page_level: number | null, page_named = true) => ({
+        id,
+        page_level,
+        page_named,
+        page_total: 1,
+        page_found: page_named ? 1 : 0,
+      });
+      const hint = { source: 'override', title: 'Towers of Dub', position: 'B1', artist_credit: null };
+
+      /** Runs `searchLibrary` with the page statement answering `page`, then the hint read answering `hints`. */
+      async function search(q: string, page: object[], hints: object[] = []) {
+        execute.mockReset();
+        execute.mockResolvedValueOnce(page).mockResolvedValueOnce(hints).mockResolvedValue([]);
+        const answer = await searchLibrary({ ...BASE, q });
+        return { ...answer, statements: execute.mock.calls.map((call) => renderSql(call[0]).replace(/\s+/g, ' ')) };
+      }
+
+      it('reads the tracks of the rows matched on a track level, once, by the positive words', async () => {
+        const page = [pageRow(1, 1), pageRow(2, 4), pageRow(3, 5), pageRow(4, null), pageRow(5, null, false)];
+        const { statements } = await search('Orb Towers NOT live', page);
+
+        expect(statements).toHaveLength(2);
+        const [, read] = statements;
+        expect(read).toContain('library_track_data');
+        expect(read).not.toContain('library_track_index');
+        expect(read).toContain("to_tsquery('simple', 'Orb':*)");
+        expect(read).toContain("to_tsquery('simple', 'Towers':*)");
+        expect(read).not.toContain("'live'");
+        expect(read).toContain('library_track_data.library_id IN (2, 3, 4)');
+      });
+
+      it('tests a track text for a word before vectorizing it, by lexemes the database reads from the word', async () => {
+        const { statements } = await search('Orb', [pageRow(2, 4)]);
+
+        expect(statements[1]).toContain("unnest(tsvector_to_array(to_tsvector('simple', Orb)))");
+        expect(statements[1]).toContain('strpos(lower(');
+      });
+
+      it.each([
+        ['override', 'discogs_release'],
+        ['album_metadata', 'discogs_release'],
+        ['compilation', 'cta'],
+      ])('a %s row gives source %s, with title, credit and position only', async (source, wire) => {
+        const { results } = await search('Towers', [pageRow(2, 4)], [{ ...hint, id: 2, source }]);
+
+        expect(results[0].matched_via).toEqual([
+          { title: 'Towers of Dub', position: 'B1', artist_credit: null, source: wire },
+        ]);
+      });
+
+      it.each([
+        ['names matched them all', [pageRow(1, 1), pageRow(2, 3)]],
+        ['only an alias brought them in', [pageRow(1, null, false)]],
+      ])('reads nothing when %s', async (_why, page) => {
+        const { statements } = await search('Towers', page);
+
+        expect(statements.join(' ')).not.toContain('library_track_data');
+      });
+
+      it('reads nothing with the track flag off', async () => {
+        delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+        resetTrackIndexConfig();
+        const { statements, results } = await search('Towers', [pageRow(2, 4)]);
+
+        expect(statements).toHaveLength(1);
+        expect(results[0]).not.toHaveProperty('matched_via');
+      });
+    });
+
     it('has no effect without the first flag', async () => {
       delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
       resetSharedMatcherConfig();

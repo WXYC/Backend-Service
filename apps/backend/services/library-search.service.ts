@@ -480,8 +480,12 @@ async function searchCatalog<T extends SortableRow>(
         aliasActive ? aliasConfig : undefined
       );
     const flat = await search(params.page, params.limit);
-    const answerFrom = ({ rows, total }: typeof flat) => ({
-      results: (rows as RawRow[]).map(format.fromRaw),
+    const answerFrom = ({ rows, total, trackHints }: typeof flat) => ({
+      results: (rows as RawRow[]).map((row) => {
+        const result = format.fromRaw(row);
+        const matched_via = trackHints?.get(row.id);
+        return matched_via ? { ...result, matched_via } : result;
+      }),
       total,
     });
     // Names filed with quote marks inside them (`Eddie "Lockjaw" Davis`) read as a whole-value term, so a mixed query
