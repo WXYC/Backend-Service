@@ -43,6 +43,7 @@ import {
   DEVICE_SESSION_TTL_MS,
   DEVICE_TOKEN_PATH,
 } from './device-authorization';
+import { stepUpRevocationPlugin, type CarriedSessionApi } from './step-up-revocation-plugin';
 import { deriveUserNameOnCreate, deriveOrRejectUserNameOnUpdate } from './derive-user-display-name';
 import { sendEmail, sendOTPEmail, sendResetPasswordEmail, sendVerificationEmailMessage } from './email';
 import { buildTrustedClients } from './oidc-trusted-clients';
@@ -468,6 +469,8 @@ export const auth = betterAuth({
       allowedAttempts: 5,
       storeOTP: process.env.NODE_ENV === 'production' ? 'hashed' : 'plain',
     }),
+    // BS#3862. Keep it after anonymous(); see the plugin's doc comment.
+    stepUpRevocationPlugin(() => auth as unknown as CarriedSessionApi),
   ],
 
   hooks: {

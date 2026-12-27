@@ -116,3 +116,40 @@ export function capSessionUpdateAgainstDeviceFlow(
   if (incoming.getTime() <= currentCap.getTime()) return undefined;
   return { data: { expiresAt: currentCap } };
 }
+
+/**
+ * The password and emailed-code sign-in routes. Completing one while holding a
+ * QR session is the step-up that lifts its cap (BS#3862).
+ */
+export const STEP_UP_SIGN_IN_PATHS: readonly string[] = ['/sign-in/username', '/sign-in/email', '/sign-in/email-otp'];
+
+/** The parts of an `auth.api.getSession` result the step-up revocation reads. */
+export type CarriedSession = {
+  session: { token: string; roleCeiling?: string | null };
+  user: { id: string };
+};
+
+/**
+ * Delete the capped session a step-up sign-in replaces, so a leaked QR token
+ * stops working now and not at its 12h expiry (BS#3862). Only the signed-in
+ * user's own session is deleted, and only if it is capped.
+ *
+ * `newSession` is absent when the sign-in failed, and then nothing is touched.
+ * A failed read or delete goes to `onError` and is not thrown: the sign-in has
+ * already succeeded, and the QR session still expires on its own.
+ */
+export async function revokeSteppedUpDeviceSession(
+  newSession: { user: { id: string } } | null | undefined,
+  readCarriedSession: () => Promise<CarriedSession | null>,
+  deleteSession: (token: string) => Promise<void>,
+  onError: (error: unknown) => void
+): Promise<void> {
+  if (!newSession) return;
+  try {
+    const carried = await readCarriedSession();
+    if (!carried?.session.roleCeiling || carried.user.id !== newSession.user.id) return;
+    await deleteSession(carried.session.token);
+  } catch (error) {
+    onError(error);
+  }
+}

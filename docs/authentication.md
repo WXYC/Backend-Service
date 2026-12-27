@@ -141,7 +141,7 @@ Endpoint and bootstrap list moved verbatim out of `CLAUDE.md`.
 
 ## Session role ceiling (BS#3857)
 
-`auth_session.role_ceiling` (`varchar(32)`, nullable) is the most a session may do. It is `'dj'` on every session `POST /auth/device/token` creates, DJs' and station managers' alike, and `NULL` (no ceiling) on every other session, including password and emailed-code sign-ins.
+`auth_session.role_ceiling` (`varchar(32)`, nullable) is the most a session may do. It is `'dj'` on every session `POST /auth/device/token` creates, DJs' and station managers' alike, and `NULL` (no ceiling) on every other session, including password and emailed-code sign-ins. It is enforced by the JWT cap (BS#3858) and the route guard (BS#3859), and the step-up revocation below (BS#3862) also reads it.
 
 **What it does to the JWT (BS#3858).** `definePayload` passes the session's ceiling to `buildJwtPayload`, so both mint points (`GET /auth/token` and the `set-auth-jwt` header on `/auth/get-session`) are covered. Under any ceiling:
 
@@ -154,6 +154,7 @@ Endpoint and bootstrap list moved verbatim out of `CLAUDE.md`.
 - **Written when the row is created**, by `databaseHooks.session.create.before` through `stampRoleCeilingOnDeviceSession`, keyed on `ctx.path === '/device/token'`. The ceiling is part of the insert, so there is no QR session without it and nothing to clean up if a later write fails. It does not replace a ceiling that is already set, and it never writes `NULL`. `tests/integration/device-authorization.spec.js` is what proves better-auth still passes that path to the hook; re-run it on a better-auth upgrade.
 - **Clients cannot write it.** It is declared as `session.additionalFields.roleCeiling` with `input: false`, so `POST /auth/update-session` refuses it. The declaration is also what puts it on better-auth's `session` objects (`auth.api.getSession`, `/get-session`).
 - **Do not use `device_flow_expires_at` for this.** That column means "expires at", and is written after the row exists by an after-hook that only logs on failure.
+- **A step-up sign-in deletes the QR session (BS#3862).** A cap is lifted by signing in again in the same browser, without signing out. When `POST /auth/sign-in/username`, `/auth/sign-in/email` or `/auth/sign-in/email-otp` succeeds and the request carried a capped session (cookie or bearer) of the same user, an after-hook deletes that session row (`step-up-revocation-plugin.ts`, listed after `anonymous()` so that plugin's own `/sign-in` hook still finds the carried session), so a leaked QR token stops working then. The new session has no ceiling. Another user's session, an uncapped session and a failed sign-in change nothing. A failed delete is reported and does not fail the sign-in; the QR session then lasts until its 12h expiry. `/auth/verify-email` and `/auth/email-otp/verify-email` can also create a session (`autoSignInAfterVerification`), but they are not step-up paths and delete nothing.
 
 ### Routes refused to a capped session (BS#3859)
 
