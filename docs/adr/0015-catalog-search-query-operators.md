@@ -71,7 +71,13 @@ With `CATALOG_SHARED_MATCHER_ENABLED` on, a name is found by whichever spelling 
 
 - **Accents are ignored in names, typed or filed.** Artist name, album title, label, alternate artist name, track titles and credits are compared with accents folded (`foldedText`, `shared/database/src/fold-text.ts`), for bare words, field terms, quoted terms and the terms under `NOT` alike. The typed spelling also matches everything it would without the fold. Under `relevance` the order is the one punctuation already has: a name equal to the typed text comes first, then a name equal once accents, punctuation and spaces are ignored, then the rest.
 
-Alias variants are not folded: a variant matches by similarity, or as a whole value, on the text as typed. The closest-spelling and other fallbacks are unchanged too. They run only when no name or track matches, so a search that accents alone had kept from a name now answers with the name and does not reach them.
+Alias variants are compared as filed, and only one direction is covered (WXYC/Backend-Service#3936).
+
+<!-- @rule id=catalog-shared-matcher-accented-variant enforced-by=tests/integration/library-query-shared-matcher-name-accents.spec.js added=2026-12-27 -->
+
+- **An accented query is exactly a variant filed plain.** A variant matches as a whole value when it equals the text as typed or its fold, so `Hüsker Dü` finds the variant `Husker Du`, ranks its artist as it does for that spelling, and reports it in `matched_via_alias`. A variant filed with an accent is not found by the plain spelling: that needs the stored side folded. Similarity still compares the text as typed.
+
+The closest-spelling and other fallbacks are unchanged too. They run only when no name or track matches, so a search that accents alone had kept from a name now answers with the name and does not reach them.
 
 Names are stored as filed. The typed word is folded in the query, which reaches every name filed in ASCII. A record filed with any other character is also compared folded on its own side; no index or column marks these, so the matcher reads their ids and folded names once and keeps them until the catalog watermark is written again (`library-accented-records.service.ts`).
 

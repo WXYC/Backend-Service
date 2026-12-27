@@ -48,7 +48,39 @@ const RECORDS = {
   // Named as the query, while a compilation holds both words in its songs.
   named: { artist: 'Znlos Panchós' },
   compilation: { artist: 'Various Artists', album: 'Znvarious' },
+  // Only starts as the other name `Znpum` does, so it ranks after that artist's records.
+  longerName: { album: 'Znpúmbles' },
 };
+
+// Each filed under a name that holds none of the query words, so only the artist's other names bring it in.
+// key: the other names of its artist
+const OTHER_NAMES = {
+  // The accented one is merely similar to the query, and must not be reported ahead of the one that is it.
+  otherHusker: ['Qvusker Du', 'Qvüsker Düo'],
+  otherMum: ['Znpum'],
+};
+
+// [rule, q, what it finds in order, as [record, the other name reported]]
+const OTHER_NAME_CASES = [
+  ['an accented name, a plain other name', 'Qvüsker Dü', [['otherHusker', 'Qvusker Du']]],
+  [
+    'a short accented name, a plain other name',
+    'Znpúm',
+    [
+      ['otherMum', 'Znpum'],
+      ['longerName', null],
+    ],
+  ],
+  [
+    'a decomposed name, a plain other name',
+    decomposed('Znpúm'),
+    [
+      ['otherMum', 'Znpum'],
+      ['longerName', null],
+    ],
+  ],
+  ['a quoted name, which other names do not answer', '"Znpúm"', []],
+];
 
 // [rule, q, the records it finds]
 const CASES = [
@@ -178,7 +210,20 @@ describe('shared catalog matcher name accents', () => {
       await insertRecord(aliased, { artist: 'Cat Power', album: 'Moon Pix' });
     }
 
+    for (const [index, [key, variants]] of Object.entries(OTHER_NAMES).entries()) {
+      const other = await insertArtist(`Jessica Pratt Accent Probe ${index}`, 2402 + index);
+      for (const variant of variants) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".artist_search_alias (artist_id, source, variant, method, confidence, last_verified_at)
+           VALUES ($1, 'discogs_name_variation', $2, 'probe', 1, now())`,
+          [other, variant]
+        );
+      }
+      ids[key] = await insertRecord(other, { artist: 'Jessica Pratt', album: 'Zz Other Name' });
+    }
+
     const queries = CASES.map(([, q]) => ({ q }));
+    const otherNameQueries = OTHER_NAME_CASES.map(([, q]) => ({ q }));
     for (const [name, tracks] of Object.entries(FLAGS)) {
       const answers = run(
         [
@@ -189,6 +234,8 @@ describe('shared catalog matcher name accents', () => {
           { q: 'Znlos Panchos' },
           { q: 'Znlos Pànchos' },
           { q: PLACES, limit: 10 },
+          ...otherNameQueries,
+          ...otherNameQueries.map((query) => ({ ...query, view: true })),
         ],
         { CATALOG_TRACK_INDEX_MATCH_ENABLED: tracks, CATALOG_SEARCH_ALIAS_ENABLED: 'true' }
       );
@@ -198,6 +245,7 @@ describe('shared catalog matcher name accents', () => {
         orders: [take(ORDERS.length), take(ORDERS.length)],
         named: take(2),
         places: take(1)[0],
+        otherNames: [take(OTHER_NAME_CASES.length), take(OTHER_NAME_CASES.length)],
       };
     }
   }, 600000);
@@ -229,6 +277,15 @@ describe('shared catalog matcher name accents', () => {
             next += group.length;
           }
           expect(found).toHaveLength(next);
+        }
+      );
+
+      test.each(OTHER_NAME_CASES.map((testCase, index) => [...testCase, index]))(
+        '%s: %j',
+        (_rule, _q, expected, index) => {
+          const answer = results[flags].otherNames[endpoint][index];
+          const aliases = answer.rows.map((row) => row.alias);
+          expect(keys(answer).map((key, i) => [key, aliases[i]])).toEqual(expected);
         }
       );
     });
