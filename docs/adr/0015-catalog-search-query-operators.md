@@ -42,7 +42,7 @@ WXYC/Backend-Service#2726 moved the flowsheet surface's own tsvector branch onto
 
 ## A mixed quoted query on the shared matcher
 
-With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a whole-value match, and some artist names and album titles are filed with quote marks inside them (`Eddie "Lockjaw" Davis`). Read by the shared parser, such a name matches nothing. The maintainer decided on 2026-12-26 that the matcher searches again with the quote marks removed, rather than accepting the loss. A name typed exactly as it is filed, quote marks included, is found.
+With `CATALOG_SHARED_MATCHER_ENABLED` on, a quoted term is a whole-value match, and some artist names and album titles are filed with quote marks inside them (`Eddie "Lockjaw" Davis`). Read by the shared parser, such a name matches nothing. The maintainer decided on 2026-12-26 that the matcher searches again with the quote marks removed, rather than accepting the loss. A name typed exactly as it is filed, quote marks included, is found, with one known exception: a mixed quoted query whose first search names something is not searched again, so the whole typed name is not looked for. `Alphonse "Boisec" Ardoin` returns the one record titled `Boisec`, and not the other records filed under that artist name.
 
 <!-- @rule id=catalog-shared-matcher-unquoted-retry enforced-by=tests/integration/library-shared-matcher-quotes.spec.js added=2026-12-26 -->
 
