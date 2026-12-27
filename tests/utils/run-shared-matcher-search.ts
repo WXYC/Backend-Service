@@ -14,6 +14,7 @@ import { sql } from 'drizzle-orm';
 import { searchLibrary } from '../../apps/backend/services/library-search.service.js';
 import { planBranches, searchFlatFirst } from '../../apps/backend/services/library-shared-matcher.service.js';
 import { CATALOG_PARSER_CONFIG, parseSearchQuery } from '../../apps/backend/services/search-parser.service.js';
+import { runDriver } from './run-driver.js';
 
 type Query = Partial<Parameters<typeof searchLibrary>[0]> & { q: string; levels?: boolean };
 
@@ -41,10 +42,4 @@ const main = async (): Promise<void> => {
   await closeDatabaseConnection();
 };
 
-main().then(
-  () => process.exit(0),
-  (err) => {
-    console.error(err);
-    process.exit(1);
-  }
-);
+runDriver(main);
