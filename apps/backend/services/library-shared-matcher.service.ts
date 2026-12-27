@@ -2,8 +2,8 @@
  * The shared catalog matcher's flat-first query path (WXYC/Backend-Service#3741), behind
  * `CATALOG_SHARED_MATCHER_ENABLED`. It works in three stages:
  *
- *   1. Match: each word is a `UNION ALL` of single-table terms on `library` (so each can use its own index),
- *      keeping the best (lowest) level per record. A record matches an `OR` branch when it holds every word of it
+ *   1. Match: each word is read once from `library`, its level a `CASE` over the terms that found the record, and
+ *      once from the track table. Each read is of one table, so it can use its indexes. A record matches an `OR` branch when it holds every word of it
  *      and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1. A query with no letter or digit has no
@@ -288,34 +288,38 @@ function nameSubstring(word: string): SQL {
 const LAST_NAME_LEVEL = sql.raw('3');
 
 /**
- * One word's `(id, level)` rows: the best level at which each `library` record holds it, its track data included
- * when `tracks`. `within` names the CTE of another word, to whose records the substring scan is limited. The ids are
- * passed as an array: written as `IN (SELECT ...)`, Postgres joins them only after testing every record's names.
+ * The CTE `name`: one word's `(id, level)` rows, the best level at which each `library` record holds it. `within`
+ * names the CTE of another word, to whose records the substring scan is limited. The ids are passed as an array:
+ * written as `IN (SELECT ...)`, Postgres joins them only after testing every record's names.
  *
- * Every term reads one table, so that each can use its own index; a predicate across a join could use none.
+ * Each table is read once, the level told apart by a `CASE`, and each read is of one table so that it can use that
+ * table's indexes; a predicate across a join could use none. No rows are grouped, so the planner estimates a word
+ * from its terms. With `tracks`, the names are a CTE of their own, `<name>n`, and the track read leaves out the
+ * records it holds.
  */
-function wordMatches(word: string, tracks: boolean, within?: SQL): SQL {
+function wordMatches(name: SQL, word: string, tracks: boolean, within?: SQL): SQL {
   const lexeme = toLexeme(word);
-  const term = (level: number, predicate: SQL) =>
-    sql`SELECT ${library.id}, ${sql.raw(String(level))} AS level FROM ${library} WHERE ${predicate}`;
+  const prefix = `${lexeme}:*`;
+  const holds = (column: Column, query: string) => sql`${column} @@ to_tsquery('simple', ${query})`;
 
-  const terms = [
-    term(1, sql`${library.search_doc} @@ to_tsquery('simple', ${lexeme})`),
-    term(2, sql`${library.search_doc} @@ to_tsquery('simple', ${`${lexeme}:*`})`),
-  ];
+  const terms = [holds(library.search_doc, prefix)];
   const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
   if (length >= MIN_SUBSTRING_LENGTH) {
     const narrowed = within ? sql`${library.id} = ANY(ARRAY(SELECT id FROM ${within})) AND ` : sql``;
-    terms.push(term(3, sql`${narrowed}${nameSubstring(word)}`));
+    terms.push(sql`(${narrowed}${nameSubstring(word)})`);
   }
-  if (tracks) {
-    const trackTerm = (level: number, query: string) =>
-      sql`SELECT ${library_track_index.library_id} AS id, ${sql.raw(String(level))} AS level FROM ${library_track_index} WHERE ${library_track_index.search_doc} @@ to_tsquery('simple', ${query})`;
-    terms.push(trackTerm(4, lexeme));
-    // Letters and digits only: `o)))` as a word start is every word starting with `o`.
-    if (lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH) terms.push(trackTerm(5, `${lexeme}:*`));
-  }
-  return sql`SELECT id, MIN(level) AS level FROM (${sql.join(terms, sql` UNION ALL `)}) AS terms GROUP BY id`;
+  const level = sql`CASE WHEN ${holds(library.search_doc, lexeme)} THEN 1 WHEN ${holds(library.search_doc, prefix)} THEN 2 ELSE 3 END`;
+  const names = sql`SELECT ${library.id}, ${level} AS level FROM ${library} WHERE ${sql.join(terms, sql` OR `)}`;
+  if (!tracks) return sql`${name} AS MATERIALIZED (${names})`;
+
+  // Letters and digits only: `o)))` as a word start is every word starting with `o`.
+  const starts = lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH;
+  const trackDoc = library_track_index.search_doc;
+  const trackLevel = starts ? sql`CASE WHEN ${holds(trackDoc, lexeme)} THEN 4 ELSE 5 END` : sql`4`;
+  const namesCte = sql`${name}n`;
+  return sql`${namesCte} AS MATERIALIZED (${names}), ${name} AS MATERIALIZED (SELECT * FROM ${namesCte}
+    UNION ALL SELECT ${library_track_index.library_id} AS id, ${trackLevel} AS level FROM ${library_track_index} WHERE ${holds(trackDoc, starts ? prefix : lexeme)}
+    AND NOT EXISTS (SELECT 1 FROM ${namesCte} WHERE ${namesCte}.id = ${library_track_index.library_id}))`;
 }
 
 /**
@@ -482,7 +486,7 @@ function matchedCte(
   // A `WITH` query reads only those before it, so the narrowed words come last.
   const ctes = [...wordCtes.values()]
     .sort((a, b) => Number(Boolean(a.within)) - Number(Boolean(b.within)))
-    .map(({ name, word, within }) => sql`${name} AS MATERIALIZED (${wordMatches(word, tracks, within)}), `);
+    .map(({ name, word, within }) => sql`${wordMatches(name, word, tracks, within)}, `);
   const chain = sql`WITH ${sql.join(ctes, sql``)}matched AS MATERIALIZED (${matched})`;
   if (!alias) return chain;
 
