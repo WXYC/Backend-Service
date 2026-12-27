@@ -129,7 +129,7 @@ const RECORDS = [
     'Various Artists Hint Probe',
     'Zh Seam',
     'compilation',
-    [t('Zhsaid he', '1', 'Sun Zhra'), t('Zhother', '2', 'Zhasked he', 'Stereolab')],
+    [t('Zhsaid he', '1', 'Sun Zhra'), t('Zhother', '2', 'Zhasked he', 'Stereolab'), t('Zhgone', '3')],
   ],
   // The text search would take the bracketed words for a tag, and drop them.
   ['bracket', 'Stereolab Hint Probe', 'Zh Bracket', 'override', [t('Zhlead <Zhinside> Tail', '1')]],
@@ -212,6 +212,7 @@ const CASES = [
     ],
   ],
   ['a word does not match across a title and a credit, or two credits', "he's", 'seam', null],
+  ['nor beside a word of letters alone', "he's zhgone", 'seam', [['Zhgone', '3', null]]],
   ['a bracket is read as a space', 'zhinside', 'bracket', [['Zhlead <Zhinside> Tail', '1', null]]],
   ['a word the search splits is still found', 'zhleft;zhright', 'split', [['Zhleft Zhright', '1', null]]],
   ['the first OR branch', 'zhorleft OR zhorright', 'orLeft', [['Zhorleft', '1', null]]],
