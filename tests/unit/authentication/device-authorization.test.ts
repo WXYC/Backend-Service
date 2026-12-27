@@ -162,7 +162,9 @@ describe('stampRoleCeilingOnDeviceSession', () => {
     expect(stampRoleCeilingOnDeviceSession(data, ctx)).toBeUndefined();
   });
 
-  it.each(['dj', 'member'])('does not replace an existing %s ceiling', (roleCeiling) => {
-    expect(stampRoleCeilingOnDeviceSession({ ...data, roleCeiling }, { path: '/device/token' })).toBeUndefined();
+  it.each(['dj', 'stationManager'])('caps at dj even when the payload already carries %s', (roleCeiling) => {
+    expect(stampRoleCeilingOnDeviceSession({ ...data, roleCeiling }, { path: '/device/token' })).toEqual({
+      data: { ...data, roleCeiling: 'dj' },
+    });
   });
 });
