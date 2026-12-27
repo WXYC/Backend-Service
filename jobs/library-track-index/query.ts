@@ -150,16 +150,21 @@ export const SEARCH_TEXT_CAP_BYTES = 256 * 1024;
  * the vector. `ts_delete` leaves every other lexeme's position alone, so its
  * position stays empty. The matcher's phrases are all `<->`, which a gap of one
  * position stops, so none matches across two titles or credits.
+ *
+ * Changing it or {@link searchText} does not rebuild stored rows (see the README).
  */
 const GAP_WORD = 'xqzj';
 
 /**
- * The text a record's `search_doc` is built from, before the cap. `<` is blanked
- * because a tag, the one token that may hold spaces, would swallow a gap word.
+ * The text a record's `search_doc` is built from, before the cap: each distinct
+ * title and credit once, in stored order. `<` is blanked because a tag, the one
+ * token that may hold spaces, would swallow a gap word.
+ *
+ * Repeats change no `@@` match and use up word positions, so nothing may rank on
+ * `search_doc` while they are left out. A change here does not rebuild stored rows.
  */
 export const searchText = (tracks: TrackRow['tracks']): string =>
-  tracks
-    .flatMap((track) => [track.title, ...track.artist_credits])
+  [...new Set(tracks.flatMap((track) => [track.title, ...track.artist_credits]))]
     .map((piece) => piece.replaceAll('<', ' '))
     .join(` ${GAP_WORD} `);
 

@@ -633,12 +633,31 @@ describe('library-track-index write pass', () => {
     ],
     // A tag may hold spaces, so an unclosed one would swallow the gap word and close in a later title.
     ['angle brackets', [track(1, 'Make <Love'), track(2, 'me> eras')], gapped('Make  Love', 'me> eras')],
+    ['two angle brackets in one title', [track(1, '<Make <Love'), track(2, 'eras')], gapped(' Make  Love', 'eras')],
+    [
+      // Repeats change no match and use up word positions.
+      'the first of each repeated title and credit',
+      [
+        { ...track(1, 'eras'), artist_credits: ['Stereolab'] },
+        { ...track(2, 'la paradoja'), artist_credits: ['Stereolab', 'eras'] },
+        track(3, 'eras'),
+      ],
+      gapped('eras', 'Stereolab', 'la paradoja'),
+    ],
   ])('keeps a gap between %s in search_doc', async (_name, tracks, text) => {
     pins = { 12: album({ tracks }) };
 
     await pass();
 
     expect(searchDoc(7)).toBe(text);
+  });
+
+  it.each(['Cybele x', 'Cybele xq', 'Cybele xqz'])('keeps the end of %s, which the cap did not cut', async (title) => {
+    pins = { 12: album({ tracks: [track(1, title)] }) };
+
+    await pass();
+
+    expect(searchDoc(7)).toBe(title);
   });
 
   // The title is 500 characters or fewer, so long credits are what fill the cap.
@@ -1828,7 +1847,7 @@ describe('library-track-index track sources', () => {
   it('cuts titles and search text from compilation rows too', async () => {
     cta(1, 'a'.repeat(501));
     for (let i = 0; i < 1200; i++) {
-      cta(2, 'eras', 'A1', 'Stereolab '.repeat(25));
+      cta(2, 'eras', 'A1', `${i} ${'Stereolab '.repeat(25)}`);
     }
     pins = { 9999: album() };
     table.push(row(4, 9999));
