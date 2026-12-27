@@ -37,6 +37,10 @@ const record = (artist, key, album, titles = [], traits = {}) => [
 
 const [UPSETTERS, VARIOUS, STEREOLAB, JUANA, JESSICA, CAT, NILUFER, HERMANOS] = Object.keys(ARTISTS);
 
+// A record whose stored track list is not the shape the job writes. Its index still holds the words.
+const unreadable = (key, album, stored) => [key, VARIOUS, album, { tracks: [], stored, indexed: 'Vexil Krumb' }];
+const badCredits = (artist_credits) => ({ title: 'Vexil Krumb', position: null, artist_credits });
+
 // [key, artist, album, traits]. Ties in plays go by id, which is this order.
 const RECORDS = [
   record(JESSICA, 'jungleAlias', 'Quiet Signs'),
@@ -84,6 +88,41 @@ const RECORDS = [
   record(HERMANOS, 'gBoth', 'Gc', ['Skank Grelv']),
   record(HERMANOS, 'gAliasOnly', 'Gd'),
   record(HERMANOS, 'gAliasSpread', 'Ge', ['Grelv', 'Skank']),
+
+  // Words of one or two letters and digits match whole words only. Each spread record holds its two words on two songs,
+  // and also has a title holding both only inside a longer word or number.
+  record(VARIOUS, 'sToSpread', 'Ha', ['Quorl To', 'Be Mine', 'Tobe Obtuse']),
+  record(JUANA, 'sToOne', 'Hb', ['To Be Quorl']),
+  record(VARIOUS, 'sStSpread', 'Ja', ['St Louis', 'Ti Amo', 'Last Tide']),
+  record(JUANA, 'sStOne', 'Jb', ['St. Ti']),
+  record(VARIOUS, 'sAccentSpread', 'La', ['Né Vu', 'Ti Amo', 'Anetie']),
+  record(JUANA, 'sAccentOne', 'Lb', ['Né Ti']),
+  record(VARIOUS, 'sDigitSpread', 'Ma', ['Zimbel', '3 Cheers', '13 Zimbel']),
+  record(JUANA, 'sDigitOne', 'Mb', ['Zimbel 3']),
+  // The text search reads `+2x` as the number `+2` and the word `x`, so a word can follow a digit directly.
+  record(VARIOUS, 'sNumberSpread', 'Na', ['Frazzit', 'X Offender']),
+  record(JUANA, 'sNumberOne', 'Nb', ['Frazzit +2x']),
+
+  // No one-song match where the track list cannot be read, though a title in it holds both words.
+  unreadable('kListObject', 'Ka', song('Vexil Krumb')),
+  unreadable('kListText', 'Kb', 'Vexil Krumb'),
+  unreadable('kCreditsNull', 'Kc', [badCredits(null)]),
+  unreadable('kCreditsText', 'Kd', [badCredits('Stereolab')]),
+  unreadable('kCreditsObject', 'Ke', [badCredits({ name: 'Stereolab' })]),
+  unreadable('kCreditsNumber', 'Kf', [badCredits(7)]),
+  unreadable('kBesideGood', 'Kg', [song('Vexil Krumb'), { ...badCredits(null), title: 'Untitled' }]),
+  record(VARIOUS, 'kSpread', 'Kh', ['Vexil', 'Krumb']),
+  record(JUANA, 'kOne', 'Ki', ['Vexil Krumb']),
+];
+
+const UNREADABLE = [
+  'kListObject',
+  'kListText',
+  'kCreditsNull',
+  'kCreditsText',
+  'kCreditsObject',
+  'kCreditsNumber',
+  'kBesideGood',
 ];
 
 const keysOf = (prefix, count) => many(count, (i) => `${prefix}${i}`);
@@ -169,6 +208,23 @@ const CASES = [
     ['gWhole5', 'gWhole6', 'gBoth', 'gStart0', 'gStart1'],
   ],
   ['all in order', { q: 'grelv skank', sort: 'album' }, GRELV],
+
+  ['two short words on one song', { q: 'to be', sort: 'album' }, ['sToOne', 'sToSpread']],
+  ['inside longer words they are not on a song', { q: 'st ti', sort: 'album' }, ['sStOne', 'sStSpread']],
+  ['a short word with an accent', { q: 'né ti', sort: 'album' }, ['sAccentOne', 'sAccentSpread']],
+  ['a one-digit word', { q: 'zimbel 3', sort: 'album' }, ['sDigitOne', 'sDigitSpread']],
+  ['a short word straight after a digit', { q: 'frazzit x', sort: 'album' }, ['sNumberOne', 'sNumberSpread']],
+
+  [
+    'a track list that cannot be read makes no one-song match and fails no search',
+    { q: 'vexil krumb', sort: 'album' },
+    ['kOne', ...UNREADABLE, 'kSpread'],
+  ],
+  [
+    'with one word the index settles it, so no list is read to order them',
+    { q: 'vexil', sort: 'album' },
+    [...UNREADABLE, 'kSpread', 'kOne'],
+  ],
 ];
 
 const TOTALS = { 'plonk wibble': PLONK.length, 'grelv skank': GRELV.length };
@@ -241,14 +297,18 @@ describe('shared catalog matcher one-song matches', () => {
         [artistIds[artist], ROCK, CD, album, 800 + index, artist, traits.label ?? null]
       );
       ids[key] = row.id;
-      if (traits.tracks.length > 0) {
+      const stored = traits.stored ?? (traits.tracks.length > 0 ? traits.tracks : undefined);
+      if (stored !== undefined) {
         await sql`INSERT INTO ${sql(SCHEMA)}.library_track_data (library_id, source, tracks, fingerprint)
-          VALUES (${row.id}, 'compilation', ${sql.json(traits.tracks)}, 'probe')`;
-        // As `jobs/library-track-index` builds it: a gap word between titles and credits, deleted from the vector.
-        const pieces = [...new Set(traits.tracks.flatMap((track) => [track.title, ...track.artist_credits]))];
+          VALUES (${row.id}, 'compilation', ${sql.json(stored)}, 'probe')`;
+        // As `jobs/library-track-index` builds it: accent folded, with a gap word between titles and credits that is
+        // deleted from the vector.
+        const pieces = traits.indexed
+          ? [traits.indexed]
+          : [...new Set(traits.tracks.flatMap((track) => [track.title, ...track.artist_credits]))];
         await sql.unsafe(
           `INSERT INTO "${SCHEMA}".library_track_index (library_id, search_doc)
-           VALUES ($1, ts_delete(to_tsvector('simple', $2), 'xqzj'::text))`,
+           VALUES ($1, ts_delete(to_tsvector('simple', "${SCHEMA}".fold_artist_name($2)), 'xqzj'::text))`,
           [row.id, pieces.join(' xqzj ')]
         );
       }
@@ -303,6 +363,14 @@ describe('shared catalog matcher one-song matches', () => {
       }
     }
   );
+
+  test('a track with unreadable credits still hints its title, and an unreadable list hints nothing', () => {
+    const { rows } = answers[CASES.findIndex(([, query]) => query.q === 'vexil krumb')];
+    const hintOf = (key) => rows.find((row) => row.id === ids[key]).hints;
+
+    expect(hintOf('kCreditsText')).toEqual([expect.objectContaining({ title: 'Vexil Krumb', artist_credit: null })]);
+    expect(hintOf('kListObject')).toBeNull();
+  });
 
   test('a one-song match that another name also finds still says so', () => {
     const { rows } = answers[CASES.findIndex(([, query]) => query.q === 'fribblex gronk')];

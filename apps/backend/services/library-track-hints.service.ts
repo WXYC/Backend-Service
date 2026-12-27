@@ -48,6 +48,10 @@ export const needle = (word: string): SQL =>
   sql`(SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ${foldedTerm(word)}))) AS parsed(lexeme)
     ORDER BY length(lexeme) DESC LIMIT 1)`;
 
+/** `value` if it is a JSON array, and otherwise an empty one: a stored value of another shape has no items. */
+const itemsOf = (value: SQL | Column): SQL =>
+  sql`CASE WHEN jsonb_typeof(${value}) = 'array' THEN ${value} ELSE '[]'::jsonb END`;
+
 /**
  * A `FROM` list of the tracks in `tracks`, one row each, with the text of its title and credits as `jobs/library-track-index`
  * reads it: `track` (the stored element), `ord`, `artist_credit`, `folded` (that text, lower-cased and accent folded) and
@@ -63,7 +67,7 @@ export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, 
   // A `<` is blanked: the text search would read a tag, which may hold spaces, and drop it.
   const parsed = sql`to_tsvector('simple', replace(folded, '<', ' '))`;
   const vector = gapped ? sql`ts_delete(${parsed}, ${GAP_WORD}::text)` : parsed;
-  const elements = sql`jsonb_array_elements(${tracks}) WITH ORDINALITY AS listed(track, ord)`;
+  const elements = sql`jsonb_array_elements(${itemsOf(tracks)}) WITH ORDINALITY AS listed(track, ord)`;
   // `plain` is the element's title and credits as stored, lowered and folded. Each `OFFSET 0` computes its columns once,
   // however often they are read. ASCII text needs no fold, and lowering it under `C` is much the cheaper.
   const listed = withPlain
@@ -76,7 +80,7 @@ export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, 
           CROSS JOIN LATERAL (
             SELECT string_agg(name, ', ' ORDER BY n) AS artist_credit,
                    string_agg(name, ${between} ORDER BY n) AS credited
-            FROM jsonb_array_elements_text(track->'artist_credits') WITH ORDINALITY AS credit(name, n)
+            FROM jsonb_array_elements_text(${itemsOf(sql`track->'artist_credits'`)}) WITH ORDINALITY AS credit(name, n)
           ) AS credits
           CROSS JOIN LATERAL (SELECT concat_ws(${between}, track->>'title', credits.credited) AS text) AS joined
           CROSS JOIN LATERAL (

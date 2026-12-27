@@ -18,6 +18,29 @@ import { needle, trackTexts } from './library-track-hints.service.js';
  */
 export type SongTerm = { word: string; query: SQL; whole: SQL; inTitle: SQL };
 
+/** A word of one or two ASCII letters and digits, which the text search reads as that one word. */
+const SHORT_WORD = /^[a-z0-9]{1,2}$/i;
+
+/** The kind of character that would make a longer word of a word ending in `edge`. */
+const kindOf = (edge: string): string => (edge >= 'a' ? 'a-z' : '0-9');
+
+/**
+ * Whether a track's folded text may hold `word`, tested before the work of parsing it. It must pass every text the text
+ * search reads the word from.
+ *
+ * A short word matches whole words only, yet is a substring of most tracks, so it is also tested as a whole word. The
+ * text search never splits a run of letters or of digits, but it can start a word where a digit meets a letter (`+2x`
+ * holds the word `x`), so only a neighbor of the same kind as the word's own end rules a text out. Any other word, an
+ * accented one included, is tested as a substring alone.
+ */
+export function mayHoldWord(word: string): SQL {
+  const substring = sql`strpos(folded, ${needle(word)}) > 0`;
+  if (!SHORT_WORD.test(word)) return substring;
+  const lower = word.toLowerCase();
+  const pattern = `(^|[^${kindOf(lower[0])}])${lower}([^${kindOf(lower.slice(-1))}]|$)`;
+  return sql`${substring} AND folded ~ ${pattern}`;
+}
+
 const column = (name: string, i: number): SQL => sql.raw(`${name}${i}`);
 
 /** Every term the record's names lack passes `test`. */
@@ -29,7 +52,8 @@ const everyLacked = (terms: SongTerm[], test: (term: SongTerm, i: number) => SQL
 
 /**
  * The level at which one song of the record `id` holds what its names lack: 4 as whole words, 5 with a word start, NULL
- * when no song holds it all, or the names lack nothing.
+ * when no song holds it all, or the names lack nothing. It is also NULL when the track list has to be read and a
+ * track's credits are not a list, or the list itself is not one.
  */
 function branchSongLevel(id: SQL, terms: SongTerm[]): SQL {
   const inIndex = (query: SQL) => sql`${library_track_index.search_doc} @@ ${query}`;
@@ -46,15 +70,21 @@ function branchSongLevel(id: SQL, terms: SongTerm[]): SQL {
   const songs = trackTexts(
     library_track_data.tracks,
     terms.map(({ word }) => word),
-    everyLacked(terms, ({ word }) => sql`strpos(folded, ${needle(word)}) > 0`),
+    everyLacked(terms, ({ word }) => mayHoldWord(word)),
     true
   );
   return sql`(SELECT CASE
       WHEN ${lacking} = 0 THEN NULL
       WHEN ${lacking} = 1 THEN CASE WHEN ${everyLacked(terms, ({ whole }) => inIndex(whole))} THEN 4 ELSE 5 END
-      ELSE (SELECT MIN(CASE WHEN ${everyLacked(terms, ({ whole }) => sql`doc @@ ${whole}`)} THEN 4 ELSE 5 END)
-        FROM ${library_track_data} CROSS JOIN LATERAL (SELECT doc FROM ${songs} WHERE ${mayBeOnIt}) AS songs
-        WHERE ${library_track_data.library_id} = ${id} AND ${everyLacked(terms, ({ query }) => sql`doc @@ ${query}`)})
+      ELSE (SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${library_track_data.tracks}) AS listed(track)
+          WHERE jsonb_typeof(track->'artist_credits') <> 'array') THEN found.level END
+        FROM ${library_track_data}
+        CROSS JOIN LATERAL (
+          SELECT MIN(CASE WHEN ${everyLacked(terms, ({ whole }) => sql`doc @@ ${whole}`)} THEN 4 ELSE 5 END) AS level
+          FROM (SELECT doc FROM ${songs} WHERE ${mayBeOnIt}) AS songs
+          WHERE ${everyLacked(terms, ({ query }) => sql`doc @@ ${query}`)}
+        ) AS found
+        WHERE ${library_track_data.library_id} = ${id} AND found.level IS NOT NULL)
     END
     FROM ${library_track_index}
     INNER JOIN ${library} ON ${library.id} = ${library_track_index.library_id}
