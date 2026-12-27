@@ -163,6 +163,8 @@ describe('shared catalog matcher', () => {
       ['+a++', '%++%'],
       ["k's", "%'%"],
       ['b%_', '%\\%\\_%'],
+      // not the circled letter beside it, which case mapping may change
+      ['vⓐ)', '%)%'],
     ])('a short word %j is first looked for by its punctuation, case-sensitively', async (word, run) => {
       const [data] = await statementsFor(word);
 
