@@ -377,7 +377,6 @@ describe('shared catalog matcher', () => {
       ['album:Aluminum', `(${term('album_title', '%Aluminum%')})`],
       ['label:Sonamos', `(${term('label', '%Sonamos%')})`],
       ['artist:"Cat Power"', `(${term('artist_name', 'Cat Power')})`],
-      ['"Juana Molina"', anyColumn('Juana Molina')],
       ['artist:!!!', `(${term('artist_name', '%!!!%')})`],
       ['label:50%', `(${term('label', '%50\\%%')} OR library.label ~* (^|[^[:alnum:]])50([^[:alnum:]]|$))`],
       ['NOT artist:Stereolab', `(${term('artist_name', '%Stereolab%')}) IS NOT TRUE`],
@@ -1099,6 +1098,24 @@ describe('shared catalog matcher', () => {
       expect(statements.filter((s) => s.includes('AS total'))).toHaveLength(1);
       expect(answer).toEqual({ results: [], total: 0 });
     });
+
+    it.each(['"Lockjaw"', '"Guitars from Agadez Vol. 7', '  "The Mando Boys" '])(
+      'also matches the text as typed, quote marks included, for one quoted term: %j',
+      async (q) => {
+        const { data } = await passes(q, [{ total: 1 }]);
+
+        expect(data[0]).toContain(`ILIKE ${q.trim()} ESCAPE`);
+      }
+    );
+
+    it.each(['album:"Moon Pix"', 'NOT "Moon Pix"', '"Moon" "Pix"', 'cat "Moon Pix"'])(
+      'does not match the text as typed for %j',
+      async (q) => {
+        const { data } = await passes(q, [{ total: 1 }]);
+
+        expect(data[0]).not.toContain(`ILIKE ${q} ESCAPE`);
+      }
+    );
 
     it.each([
       ['it matches', 'cat "Moon Pix"', 1],

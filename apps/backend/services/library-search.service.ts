@@ -264,6 +264,19 @@ function withoutQuotes(conditions: SearchCondition<CatalogField>[]): SearchCondi
   );
 }
 
+/**
+ * For a query of one positive quoted term without a field, the text as typed, marks included, as a second exact value:
+ * some names are filed wholly in quote marks, or with only an opening one.
+ */
+function withTypedText(
+  conditions: SearchCondition<CatalogField>[],
+  typedQuery: string
+): SearchCondition<CatalogField>[] {
+  const [only, ...others] = conditions;
+  if (!only || others.length > 0 || only.field !== 'all' || !only.exact || only.negated) return conditions;
+  return [only, { ...only, operator: 'OR', value: typedQuery.trim() }];
+}
+
 export function passesCascadeGate(trimmedQ: string, conditions: SearchCondition<CatalogField>[]): boolean {
   if (trimmedQ.length < MIN_CASCADE_QUERY_LENGTH) return false;
   return isPlainTextQuery(conditions);
@@ -298,7 +311,7 @@ export async function searchLibrary(
   // A cut below rewrites `params.q`; names are still compared with everything typed.
   const typedQuery = params.q;
   // Planned before any database work, so a query over the term limit is refused without costing any.
-  const branches = sharedMatcher ? planBranches(conditions) : [];
+  const branches = sharedMatcher ? planBranches(withTypedText(conditions, typedQuery)) : [];
   if (branches[0]?.cut) {
     // The fallbacks search the kept words too. They are not parsed again, where `OR` or a quote would become syntax.
     const { words } = branches[0];

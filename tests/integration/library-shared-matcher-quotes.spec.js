@@ -1,6 +1,7 @@
 /**
  * The shared catalog matcher's second pass for a mixed quoted query, against Postgres: names filed with quote marks
- * inside them are found, and a quoted query that matches something, or is entirely quoted, keeps its first answer.
+ * inside them are found, and a quoted query that matches something, or is entirely quoted, keeps its first answer. A single quoted term is
+ * also matched with its marks, which finds titles filed wholly in them.
  */
 const { getTestDb } = require('../utils/db');
 const { runTsxDriver } = require('../utils/run-tsx-driver');
@@ -16,6 +17,8 @@ const PROBES = [
   ['moon', 'Cat Power', 'Moon Pix'],
   ['first', 'Stereolab Zzqt', 'Aluminum Tunes'],
   ['second', 'Stereolab Zzqt', 'Dots and Loops'],
+  ['wrapped', 'Probe Mando Zzqt', '"The Zzqt Mando Boys"'],
+  ['opened', 'Probe Agadez Zzqt', '"Guitars from Zzqt Agadez Vol. 7'],
 ];
 
 // [probe whose artist holds it, variant]
@@ -25,6 +28,8 @@ const VARIANT = ['first', 'Zorbo "Quux" Blatt'];
 const CASES = [
   ['finds a name filed with quote marks, exact name first', 'true', 'Eddie "Lockjaw" Davis', ['filed', 'quartet']],
   ['an entirely quoted query is not searched again', 'true', '"Lockjaw"', []],
+  ['finds a title filed wholly in quote marks', 'true', '"The Zzqt Mando Boys"', ['wrapped']],
+  ['finds a title filed with only an opening mark', 'true', '"Guitars from Zzqt Agadez Vol. 7', ['opened']],
   ['a mixed query that matches keeps its whole-value term', 'true', 'cat "Moon Pix"', ['moon']],
   ['flag off is unchanged', 'false', 'Eddie "Lockjaw" Davis', []],
   ['finds a variant filed with quote marks', 'true', VARIANT[1], ['first', 'second']],
