@@ -244,7 +244,7 @@ const isNameTerm = (term: CatalogTerm): term is NameTerm => term.field !== 'trac
  * value the text search reads nothing of (`"!!!"`), which names alone answer.
  */
 const readsTracks = (t: CatalogTerm): boolean =>
-  t.field === 'track' || (t.field === 'all' && t.exact && !t.whole && readsAsText(t.value));
+  t.field === 'track' || (t.field === 'all' && t.exact && !t.whole && readsAsText(asPhraseText(t.value)));
 
 function termPredicate({ field, value, exact, negated, whole }: NameTerm, records: AccentedRecords): SQL {
   const accented = records(value);
@@ -289,6 +289,9 @@ function distinctTerms(group: CatalogTerm[]): CatalogTerm[] {
  */
 const readsAsText = (value: string): boolean =>
   /[\p{L}0-9]/u.test(value.replace(/&(?:#x?[0-9a-f]+|[a-z][a-z0-9]*);|<\/?[a-z!?][^<>]*>/gi, ''));
+
+/** A quoted value as a phrase query reads it: `<` blanked as it is in the indexed text, so that nothing is a tag. */
+const asPhraseText = (value: string): string => value.replace(/[<≮]/g, ' ');
 
 /** An unquoted `track:` word the text search reads nothing of, which could match nothing. */
 const isUnreadTrackWord = (c: SearchCondition<CatalogField>): boolean =>
@@ -478,11 +481,18 @@ function branchScores(words: string[], below: SQL, accented: Accented): SQL {
 }
 
 /**
+ * A word as one lexeme of a track query. The accent fold leaves nothing of a word made of combining accents alone, and
+ * a quoted empty lexeme is a syntax error, so such a word is an empty query, which matches nothing.
+ */
+const toTrackLexeme = (word: string): string =>
+  word.normalize('NFD').replace(/[\u0300-\u036f]/g, '') === '' ? '' : toLexeme(word);
+
+/**
  * A word as track data is searched for it: a whole word or the start of one, and a whole word only when it has fewer
  * than three letters and digits (`o)))` as a word start is every word starting with `o`).
  */
 const trackQuery = (word: string): string =>
-  lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH ? `${toLexeme(word)}:*` : toLexeme(word);
+  lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH ? `${toLexeme(word)}:*` : toTrackLexeme(word);
 
 /** The query against the track table, whose text is stored accent folded. */
 const holdsTrack = (query: string): SQL =>
@@ -501,7 +511,7 @@ const apartAtPunctuation = (value: string): string =>
  * which finds those words filed apart. `<` is blanked as it is in the indexed text.
  */
 function phraseQuery(value: string): SQL {
-  const typed = value.replace(/[<≮]/g, ' ');
+  const typed = asPhraseText(value);
   const apart = apartAtPunctuation(typed);
   const phrase = (text: string) => sql`phraseto_tsquery('simple', ${foldedTerm(text)})`;
   return apart === typed ? phrase(typed) : sql`(${phrase(typed)} || ${phrase(apart)})`;
@@ -514,7 +524,7 @@ function trackRows({ value, exact }: CatalogTerm, besides?: SQL): SQL {
   if (exact) {
     test = sql`${library_track_index.search_doc} @@ ${phraseQuery(value)}`;
   } else {
-    const lexeme = toLexeme(value);
+    const lexeme = toTrackLexeme(value);
     const query = trackQuery(value);
     if (query !== lexeme) level = sql`CASE WHEN ${holdsTrack(lexeme)} THEN 4 ELSE 5 END`;
     test = holdsTrack(query);
