@@ -371,7 +371,7 @@ describe('searchLibrary — alias-only rows sort after real matches in the merge
   });
 });
 
-describe('searchLibrary — sort=relevance over fallback rows', () => {
+describe('searchLibrary — play counts on fallback rows', () => {
   const originalMatcher = process.env.CATALOG_SHARED_MATCHER_ENABLED;
   const originalAlias = process.env.CATALOG_SEARCH_ALIAS_ENABLED;
 
@@ -429,22 +429,47 @@ describe('searchLibrary — sort=relevance over fallback rows', () => {
     expect(db.select).toHaveBeenCalledTimes(1);
   });
 
+  // `library.plays` as the cascade's rows carry it, set to disagree with `album_plays` below.
+  const cascadeFindsStale = () =>
+    mockRunCatalogTrackSearchCascade.mockResolvedValue([
+      cascadeRow({ id: 2, plays: 0 }),
+      cascadeRow({ id: 1, plays: 5 }),
+    ]);
+
   it.each([
-    ['true', 'artist'],
-    ['true', 'album'],
-    ['true', 'plays'],
-    ['true', 'date'],
-    ['false', 'relevance'],
-    ['false', 'plays'],
-  ] as const)('reads no play counts for fallback rows with the flag %s and sort=%s', async (flag, sort) => {
-    process.env.CATALOG_SHARED_MATCHER_ENABLED = flag;
-    resetSharedMatcherConfig();
-    cascadeFinds(2, 1);
+    ['desc', [2, 1], [9, 0]],
+    ['asc', [1, 2], [0, 9]],
+  ] as const)('sorts fallback rows by album_plays under sort=plays, order=%s', async (order, ids, plays) => {
+    cascadeFindsStale();
+    albumPlays([{ album_id: 2, plays: 9 }]);
+
+    const { results } = await searchLibrary({ ...PARAMS, sort: 'plays', order });
+
+    expect(results.map((r) => r.id)).toEqual(ids);
+    expect(results.map((r) => r.plays)).toEqual(plays);
+  });
+
+  it.each(['artist', 'album', 'date'] as const)('sends the album_plays count under sort=%s', async (sort) => {
+    cascadeFindsStale();
     albumPlays([{ album_id: 2, plays: 9 }]);
 
     const { results } = await searchLibrary({ ...PARAMS, sort });
 
-    expect(results.map((r) => r.plays)).toEqual([0, 0]);
-    expect(db.select).not.toHaveBeenCalled();
+    expect(Object.fromEntries(results.map((r) => [r.id, r.plays]))).toEqual({ 1: 0, 2: 9 });
   });
+
+  it.each(['relevance', 'artist', 'plays'] as const)(
+    'reads no play counts for fallback rows with the flag off and sort=%s',
+    async (sort) => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'false';
+      resetSharedMatcherConfig();
+      cascadeFindsStale();
+      albumPlays([{ album_id: 2, plays: 9 }]);
+
+      const { results } = await searchLibrary({ ...PARAMS, sort });
+
+      expect(Object.fromEntries(results.map((r) => [r.id, r.plays]))).toEqual({ 1: 5, 2: 0 });
+      expect(db.select).not.toHaveBeenCalled();
+    }
+  );
 });

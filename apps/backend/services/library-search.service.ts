@@ -816,8 +816,8 @@ async function runCascade<T extends SortableRow>(
   if (filtered.length === 0) return [];
 
   const projected = filtered.map(format.fromCascade);
-  // Before the sort: `relevance` orders these rows by plays.
-  if (params.sort === 'relevance') {
+  // On the matcher's chain, before the sort: `plays` and `relevance` order by the count, and every row sends it.
+  if (catalog) {
     await readAlbumPlays(projected);
   }
   return sortAlbumRows(projected, params);
