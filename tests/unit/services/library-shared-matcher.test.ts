@@ -197,11 +197,11 @@ describe('shared catalog matcher', () => {
       ['o))) Sunn', 1],
       ['Sunn NOT o)))', 1],
       ['Sunn o))) OR Sunn R&B', 2],
-      // no longer word, or not the same one in every branch naming the short word
+      ['of o)))', 1],
+      ['Sunn o))) OR o)))', 1],
+      ['Sunn o))) OR Boris o)))', 2],
+      // no longer word to chain to
       ['o)))', 0],
-      ['of o)))', 0],
-      ['Sunn o))) OR o)))', 0],
-      ['Sunn o))) OR Boris o)))', 0],
       // a plain short word has no substring term to narrow
       ['Sunn of', 0],
     ])('%j narrows %i short-word scans to what a longer word matched', async (q, scans) => {
@@ -213,6 +213,15 @@ describe('shared catalog matcher', () => {
         // a WITH query reads only the ones before it
         for (const match of found) expect(sql.indexOf(`${match[1]} AS MATERIALIZED`)).toBeLessThan(match.index);
       }
+    });
+
+    it('chains the words of a branch, longest first, each reading only what the ones before it hold', async () => {
+      const [data] = await statementsFor('of Stereolab Dots');
+      const reads = [...data.matchAll(/to_tsquery\('simple', ('\w+':\*)\)/g)].map((match) => match[1]);
+
+      expect([...new Set(reads)]).toEqual(["'Stereolab':*", "'Dots':*", "'of':*"]);
+      expect(data.replace(/\s+/g, ' ')).toMatch(/GREATEST\(w0\.level, CASE[^]*INNER JOIN w0 ON w0\.id = library\.id/);
+      expect(data.replace(/\s+/g, ' ')).toMatch(/INNER JOIN w1 ON w1\.id = library\.id/);
     });
 
     it.each(['NOT &', '& OR -'])('a query of operators and ignored words (%j) behaves as an empty query', async (q) => {
@@ -468,40 +477,38 @@ describe('shared catalog matcher', () => {
       [
         'Stereolab artist:Cat',
         1,
-        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 INNER JOIN ON library.id = w0.id ' +
-          `WHERE (${term('artist_name', '%Cat%')}))`,
+        'SELECT w0.id, w0.level FROM w0 INNER JOIN ON library.id = w0.id ' + `WHERE (${term('artist_name', '%Cat%')}))`,
       ],
       [
         'Stereolab NOT artist:"Cat Power"',
         1,
-        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 INNER JOIN ON library.id = w0.id ' +
+        'SELECT w0.id, w0.level FROM w0 INNER JOIN ON library.id = w0.id ' +
           `WHERE (${term('artist_name', 'Cat Power')}) IS NOT TRUE)`,
       ],
       [
         'Stereolab NOT Transient',
         2,
-        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 INNER JOIN ON library.id = w0.id ' +
+        'SELECT w0.id, w0.level FROM w0 INNER JOIN ON library.id = w0.id ' +
           'WHERE NOT EXISTS (SELECT 1 FROM w1 WHERE w1.id = library.id))',
       ],
       [
         'Stereolab OR Juana Molina',
         3,
         'matched AS MATERIALIZED (SELECT id, MIN(level) AS level FROM (' +
-          'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 UNION ALL ' +
-          'SELECT w1.id, GREATEST(w1.level, w2.level) AS level FROM w1 INNER JOIN w2 USING (id)' +
-          ') AS branches GROUP BY id)',
+          'SELECT w0.id, w0.level FROM w0 UNION ALL SELECT w2.id, w2.level FROM w2) AS branches GROUP BY id)',
       ],
       [
         'Stereolab OR artist:Cat artist:Power',
         1,
-        'SELECT w0.id, GREATEST(w0.level) AS level FROM w0 UNION ALL SELECT library.id, 1 AS level FROM ' +
+        'SELECT w0.id, w0.level FROM w0 UNION ALL SELECT library.id, 1 AS level FROM ' +
           `WHERE (${term('artist_name', '%Cat%')}) AND (${term('artist_name', '%Power%')})`,
       ],
-      // a word repeated across OR branches or polarities shares one CTE
-      ['juana doga OR Juana son', 3, 'SELECT w0.id, GREATEST(w0.level, w2.level) AS level FROM w0 INNER JOIN w2'],
-      ['Orb NOT Orb', 1, 'WHERE NOT EXISTS (SELECT 1 FROM w0 WHERE w0.id = library.id))'],
+      // branches starting with the same word share its CTE
+      ['juana doga OR Juana son', 3, 'SELECT w1.id, w1.level FROM w1 UNION ALL SELECT w2.id, w2.level FROM w2'],
+      // an excluded word is read among the records holding the branch's words
+      ['Orb NOT Orb', 2, 'WHERE NOT EXISTS (SELECT 1 FROM w1 WHERE w1.id = library.id))'],
       // lowercase operators are plain words
-      ['Stereolab or not', 3, 'FROM w0 INNER JOIN w1 USING (id) INNER JOIN w2 USING (id))'],
+      ['Stereolab or not', 3, 'matched AS MATERIALIZED (SELECT w2.id, w2.level FROM w2)'],
     ])('%j builds %i word CTEs', async (q, words, fragment) => {
       const data = await flat(q);
 
@@ -653,7 +660,7 @@ describe('shared catalog matcher', () => {
     const run = async (q: string, order: 'asc' | 'desc' = 'asc') =>
       (await statementsFor(q, { sort: 'relevance', order })).map((s) => s.replace(/\s+/g, ' '));
     const score = (query: string) =>
-      `CASE WHEN GREATEST(w0.level, w1.level) < 3 THEN ts_rank(library.search_doc, to_tsquery('simple', ${query})) ELSE 0 END`;
+      `CASE WHEN w1.level < 3 THEN ts_rank(library.search_doc, to_tsquery('simple', ${query})) ELSE 0 END`;
 
     it("ranks all of a branch's words as whole words and as word starts, and scores level 3 zero", async () => {
       const [data] = await run('Juana Molina');
@@ -1168,9 +1175,11 @@ describe('shared catalog matcher', () => {
     it('reads the track table once per word, on it alone, leaving out what the names hold', async () => {
       for (const sql of await flat('Orb Towers')) {
         for (const word of ['Orb', 'Towers']) {
-          expect(sql).toContain(trackRead(wholeOrStart(word), `'${word}':*`));
+          expect(sql).toContain(wholeOrStart(word));
+          expect(sql).toContain(
+            `library_track_index.search_doc @@ to_tsquery('simple', '${word}':*) AND NOT EXISTS (SELECT 1 FROM w`
+          );
         }
-        expect(occurrences(sql, 'FROM WHERE library_track_index.search_doc @@')).toBe(2);
         expect(occurrences(sql, 'AND NOT EXISTS (SELECT 1 FROM w')).toBe(2);
         expect(sql).not.toContain('library_track_data');
         expect(sql).not.toContain('JOIN library_track_index');

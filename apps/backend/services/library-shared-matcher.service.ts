@@ -288,16 +288,17 @@ function nameSubstring(word: string): SQL {
 const LAST_NAME_LEVEL = sql.raw('3');
 
 /**
- * The CTE `name`: one word's `(id, level)` rows, the best level at which each `library` record holds it. `within`
- * names the CTE of another word, to whose records the substring scan is limited. The ids are passed as an array:
- * written as `IN (SELECT ...)`, Postgres joins them only after testing every record's names.
+ * The CTE `name`: one word's `(id, level)` rows, the best level at which each `library` record holds it. `after`
+ * names the CTE of the branch's words before this one: the rows are then those of its records that hold this word
+ * too, at the higher of the two levels. A short punctuated word is scanned for only among those, their ids passed as
+ * an array: joined alone, Postgres may test every record's names first.
  *
  * Each table is read once, the level told apart by a `CASE`, and each read is of one table so that it can use that
  * table's indexes; a predicate across a join could use none. No rows are grouped, so the planner estimates a word
  * from its terms. With `tracks`, the names are a CTE of their own, `<name>n`, and the track read leaves out the
  * records it holds.
  */
-function wordMatches(name: SQL, word: string, tracks: boolean, within?: SQL): SQL {
+function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL): SQL {
   const lexeme = toLexeme(word);
   const prefix = `${lexeme}:*`;
   const holds = (column: Column, query: string) => sql`${column} @@ to_tsquery('simple', ${query})`;
@@ -305,11 +306,14 @@ function wordMatches(name: SQL, word: string, tracks: boolean, within?: SQL): SQ
   const terms = [holds(library.search_doc, prefix)];
   const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
   if (length >= MIN_SUBSTRING_LENGTH) {
-    const narrowed = within ? sql`${library.id} = ANY(ARRAY(SELECT id FROM ${within})) AND ` : sql``;
+    const narrowed =
+      after && isShortPunctuated(word) ? sql`${library.id} = ANY(ARRAY(SELECT id FROM ${after})) AND ` : sql``;
     terms.push(sql`(${narrowed}${nameSubstring(word)})`);
   }
   const level = sql`CASE WHEN ${holds(library.search_doc, lexeme)} THEN 1 WHEN ${holds(library.search_doc, prefix)} THEN 2 ELSE 3 END`;
-  const names = sql`SELECT ${library.id}, ${level} AS level FROM ${library} WHERE ${sql.join(terms, sql` OR `)}`;
+  const chained = (own: SQL) => (after ? sql`GREATEST(${after}.level, ${own})` : own);
+  const join = (id: Column) => (after ? sql` INNER JOIN ${after} ON ${after}.id = ${id}` : sql``);
+  const names = sql`SELECT ${library.id}, ${chained(level)} AS level FROM ${library}${join(library.id)} WHERE ${sql.join(terms, sql` OR `)}`;
   if (!tracks) return sql`${name} AS MATERIALIZED (${names})`;
 
   // Letters and digits only: `o)))` as a word start is every word starting with `o`.
@@ -318,7 +322,7 @@ function wordMatches(name: SQL, word: string, tracks: boolean, within?: SQL): SQ
   const trackLevel = starts ? sql`CASE WHEN ${holds(trackDoc, lexeme)} THEN 4 ELSE 5 END` : sql`4`;
   const namesCte = sql`${name}n`;
   return sql`${namesCte} AS MATERIALIZED (${names}), ${name} AS MATERIALIZED (SELECT * FROM ${namesCte}
-    UNION ALL SELECT ${library_track_index.library_id} AS id, ${trackLevel} AS level FROM ${library_track_index} WHERE ${holds(trackDoc, starts ? prefix : lexeme)}
+    UNION ALL SELECT ${library_track_index.library_id} AS id, ${chained(trackLevel)} AS level FROM ${library_track_index}${join(library_track_index.library_id)} WHERE ${holds(trackDoc, starts ? prefix : lexeme)}
     AND NOT EXISTS (SELECT 1 FROM ${namesCte} WHERE ${namesCte}.id = ${library_track_index.library_id}))`;
 }
 
@@ -418,20 +422,31 @@ function matchedCte(
   branches: FlatBranch[],
   { scored = false, alias, tracks = false, trackFamily = false }: MatchOptions = {}
 ): SQL {
-  // One CTE per distinct word, shared by every branch and polarity that names it.
-  const wordCtes = new Map<string, { name: SQL; word: string; within?: SQL }>();
-  const cteFor = (word: string): SQL => {
-    const key = word.toLowerCase();
-    const cte = wordCtes.get(key) ?? { name: sql.raw(`w${wordCtes.size}`), word };
-    wordCtes.set(key, cte);
-    return cte.name;
+  // One CTE per chain of words, shared by every branch and polarity that starts with the same chain.
+  const links = new Map<string, SQL>();
+  const ctes: SQL[] = [];
+  const link = (word: string, after?: { key: string; name: SQL }) => {
+    const key = `${after?.key ?? ''} ${word.toLowerCase()}`;
+    let name = links.get(key);
+    if (!name) {
+      name = sql.raw(`w${links.size}`);
+      links.set(key, name);
+      ctes.push(wordMatches(name, word, tracks, after?.name));
+    }
+    return { key, name };
   };
+  // Longest first, as the likeliest to hold few records, and ahead of any short punctuated word.
+  const chain = (words: string[]) =>
+    [...words]
+      .sort((a, b) => lettersAndDigits(b) - lettersAndDigits(a))
+      .reduce<{ key: string; name: SQL } | undefined>((after, word) => link(word, after), undefined);
 
   const similar: SQL[] = [];
   const selects = branches.map(({ words, excluded, predicates, substrings }) => {
-    const names = substrings ? [] : words.map(cteFor);
+    const held = substrings ? undefined : chain(words);
+    // Only the records holding the branch's words can be excluded, except that variants' records need not hold them.
     const exclusions = excluded
-      .map(cteFor)
+      .map((word) => link(word, alias && words.length > 0 ? undefined : held).name)
       .map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`);
     const conditions = [...predicates, ...(substrings ? words.map(nameSubstring) : []), ...exclusions];
     if (alias && !substrings && words.length > 0) {
@@ -439,62 +454,33 @@ function matchedCte(
       similar.push(recordsByVariant(test, [...predicates, ...exclusions]));
     }
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
-    if (names.length === 0) {
+    if (!held) {
       const scores = scored ? sql`, 0 AS exact_score, 0 AS album_score` : sql``;
       return sql`SELECT ${library.id}, 1 AS level${scores} FROM ${library}${where}`;
     }
 
-    const levels = sql.join(
-      names.map((name) => sql`${name}.level`),
-      sql`, `
-    );
-    const joins = sql.join(
-      names.slice(1).map((name) => sql` INNER JOIN ${name} USING (id)`),
-      sql``
-    );
-    const level = sql`GREATEST(${levels})`;
+    const { name } = held;
+    const level = sql`${name}.level`;
     const onLibrary =
-      scored || conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${names[0]}.id${where}` : sql``;
+      scored || conditions.length > 0 ? sql` INNER JOIN ${library} ON ${library.id} = ${name}.id${where}` : sql``;
     const scores = scored ? branchScores(words, level) : sql``;
-    return sql`SELECT ${names[0]}.id, ${level} AS level${scores} FROM ${names[0]}${joins}${onLibrary}`;
+    return sql`SELECT ${name}.id, ${level}${scores} FROM ${name}${onLibrary}`;
   });
-
-  // A short punctuated word is scanned for only among the records a longer word matched, when every branch naming
-  // it (to hold it or to exclude it) holds that same word: no other record could use the answer. An excluded one
-  // also bounds variants' records, which need not hold that word.
-  const anchors = new Map<string, string | undefined>();
-  for (const { words, excluded, substrings } of branches) {
-    if (substrings) continue;
-    const anchor = words.find((word) => lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH)?.toLowerCase();
-    const anchored = (word: string, to: string | undefined) => {
-      const key = word.toLowerCase();
-      anchors.set(key, anchors.has(key) && anchors.get(key) !== to ? undefined : to);
-    };
-    for (const word of words) anchored(word, anchor);
-    for (const word of excluded) anchored(word, alias && words.length > 0 ? undefined : anchor);
-  }
-  for (const [key, cte] of wordCtes) {
-    const anchor = anchors.get(key);
-    if (anchor && isShortPunctuated(cte.word)) cte.within = cteFor(anchor);
-  }
 
   const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
   const matched =
     selects.length === 1
       ? selects[0]
       : sql`SELECT id, MIN(level) AS level${bestScores} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
-  // A `WITH` query reads only those before it, so the narrowed words come last.
-  const ctes = [...wordCtes.values()]
-    .sort((a, b) => Number(Boolean(a.within)) - Number(Boolean(b.within)))
-    .map(({ name, word, within }) => sql`${wordMatches(name, word, tracks, within)}, `);
-  const chain = sql`WITH ${sql.join(ctes, sql``)}matched AS MATERIALIZED (${matched})`;
-  if (!alias) return chain;
+  const words = ctes.map((cte) => sql`${cte}, `);
+  const withMatched = sql`WITH ${sql.join(words, sql``)}matched AS MATERIALIZED (${matched})`;
+  if (!alias) return withMatched;
 
   const exact = alias.whole === undefined ? undefined : recordsByVariant(variantIs(alias.whole), []);
   const sources = [...similar, ...(exact ? [sql`SELECT id FROM variant_exact`] : [])];
   const noScores = scored ? sql`, 0, 0` : sql``;
   const union = sql.join(sources, sql` UNION `);
-  return sql`${chain}${exact ? sql`, variant_exact AS MATERIALIZED (${exact})` : sql``}${
+  return sql`${withMatched}${exact ? sql`, variant_exact AS MATERIALIZED (${exact})` : sql``}${
     trackFamily ? sql`, aliased AS MATERIALIZED (${union})` : sql``
   }, candidates AS (
     SELECT * FROM matched
