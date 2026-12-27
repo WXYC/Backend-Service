@@ -25,7 +25,9 @@
  * Levels: 1 names whole word, 2 names prefix (both `library.search_doc`: artist, album, alternate artist name),
  * 3 names substring (those three plus label; see {@link wordMatches} for which words qualify), and, behind
  * `CATALOG_TRACK_INDEX_MATCH_ENABLED`, 4 tracks whole word and 5 tracks prefix (`library_track_index.search_doc`:
- * titles and credits). The track levels ignore accents (see `foldedText`); the name levels do not.
+ * titles and credits). Every level ignores accents (see `foldedText`), typed or filed. Track text is stored folded;
+ * names are not, so each name test is made as {@link inEitherSpelling} makes it. Only alias variants are compared as
+ * typed.
  *
  * A record on level 4 or 5 is in the third family, tracks, unless an alias variant brings it in too: then it is an
  * alias match, or under `relevance` with an exact variant, one of the names. Either way the page's copy of it gets
@@ -46,12 +48,14 @@ import {
   artist_search_alias,
   library_track_index,
   foldedTerm,
+  foldedText,
 } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 import { readTrackHints } from './library-track-hints.service.js';
+import { readAccentedRecords, type AccentedRecords } from './library-accented-records.service.js';
 import type { ColumnSort, LibraryQueryParams } from './library-search.service.js';
 import type { CatalogField, SearchCondition } from './search-parser.service.js';
-import { escapeLikePattern, ilikeEscaped } from '../utils/sql-like.js';
+import { escapeLikePattern, ilikeEscaped, ilikePattern, likePattern } from '../utils/sql-like.js';
 import { ROTATION_BIN_DEDUP_ORDINAL } from '../utils/rotation-bin-order.js';
 import { missingSql } from '../utils/library-missing.js';
 import { aliasVariantMatches } from '../utils/alias-hits.js';
@@ -98,8 +102,8 @@ export type FlatBranch = {
   words: string[];
   /** Words a record must not hold at any level. */
   excluded: string[];
-  /** Field and quoted terms, negated or not, as predicates on `library`. */
-  predicates: SQL[];
+  /** Field and quoted terms, negated or not (see {@link termPredicate}). */
+  terms: SearchCondition<CatalogField>[];
   /** Set when no term of the query has a letter or digit: `words` are then substrings, not words. */
   substrings?: true;
   /** Set when the term limit cut a bare-word query: the caller must search `words` everywhere, fallbacks included. */
@@ -134,15 +138,54 @@ function wholeWordsPattern(word: string): string | undefined {
   return `(^|[^[:alnum:]])${runs.join('[^[:alnum:]]+')}([^[:alnum:]]|$)`;
 }
 
-function termPredicate({ field, value, exact, negated }: SearchCondition<CatalogField>): SQL {
+/** The array literal of the accented records that can hold a typed text (see {@link AccentedRecords}). */
+type Accented = string | undefined;
+
+const isAccented = (accented: string): SQL => sql`${library.id} = ANY(${accented}::int[])`;
+
+/** A name column as filed, or accent folded. */
+const stored = (column: Column, folded: boolean): Column | SQL => (folded ? foldedText(column) : column);
+
+const anyOf = (tests: SQL[]): SQL => (tests.length === 1 ? tests[0] : sql`(${sql.join(tests, sql` OR `)})`);
+
+/**
+ * The tests under any of which a name holds `typed`, whatever accents are typed or filed: as typed against the names
+ * as filed, so typed spelling matches all it did; folded against them, for the names filed plain; and folded on both
+ * sides, for the accented records alone, which keeps every other test one an index can serve.
+ *
+ * @param test The tests of `typed` or its fold, against the names as filed or folded.
+ */
+function inEitherSpelling(
+  typed: string,
+  accented: Accented,
+  test: (text: string | SQL, folded: boolean) => SQL[]
+): SQL[] {
+  const folded = foldedTerm(typed);
+  return [
+    ...test(typed, false),
+    ...(folded === typed ? [] : test(folded, false)),
+    ...(accented ? [sql`(${isAccented(accented)} AND ${anyOf(test(folded, true))})`] : []),
+  ];
+}
+
+function termPredicate({ field, value, exact, negated }: SearchCondition<CatalogField>, records: AccentedRecords): SQL {
+  const accented = records(value);
   const columns = field === 'all' ? Object.values(FLAT_COLUMNS) : [FLAT_COLUMNS[field]];
-  const tests = columns.map((column) => ilikeEscaped(column, value, exact ? 'exact' : 'contains'));
+  const tests = inEitherSpelling(likePattern(value, exact ? 'exact' : 'contains'), accented, (like, folded) =>
+    columns.map((column) => ilikePattern(stored(column, folded), like))
+  );
   // A negated or quoted term keeps to the text as typed: the wider test would also exclude more.
   const pattern = exact || negated ? undefined : wholeWordsPattern(value);
   // `~*`, not a `tsvector` test: the tokenizer keeps "AC/DC" and "R.E.M." as one word each. The trigram indexes serve
   // it only when some run gives them trigrams; when every run has one or two characters (`R&B`, `of,`), or is CJK,
   // the column is read in full.
-  if (pattern) tests.push(...columns.map((column) => sql`${column} ~* ${pattern}`));
+  if (pattern) {
+    tests.push(
+      ...inEitherSpelling(pattern, accented, (words, folded) =>
+        columns.map((column) => sql`${stored(column, folded)} ~* ${words}`)
+      )
+    );
+  }
   const match = sql`(${sql.join(tests, sql` OR `)})`;
   // `label` and `artist_name` are nullable: `NOT (NULL)` would drop those records, `IS NOT TRUE` keeps them.
   return negated ? sql`${match} IS NOT TRUE` : match;
@@ -177,7 +220,7 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
     c.field === 'all' && !c.exact && !c.negated && c.operator === 'AND' && !HAS_LETTER_OR_DIGIT.test(c.value);
   if (conditions.length > 0 && conditions.every(isSymbols)) {
     const words = distinctTerms(conditions).map((c) => c.value);
-    return limitTerms([{ words, excluded: [], predicates: [], substrings: true }], conditions.length);
+    return limitTerms([{ words, excluded: [], terms: [], substrings: true }], conditions.length);
   }
   const groups: SearchCondition<CatalogField>[][] = [[]];
   for (const condition of conditions) {
@@ -200,16 +243,16 @@ export function planBranches(conditions: SearchCondition<CatalogField>[]): FlatB
       return {
         words: words(false),
         excluded: words(true),
-        predicates: group.filter((c) => !isWord(c)).map(termPredicate),
+        terms: group.filter((c) => !isWord(c)),
       };
     })
-    .filter((b) => b.words.length + b.excluded.length + b.predicates.length > 0);
+    .filter((b) => b.words.length + b.excluded.length + b.terms.length > 0);
   return limitTerms(branches, conditions.length);
 }
 
 /** Whether a query is bare words joined by `AND`: one branch, with nothing excluded and no field or quoted term. */
 function isBareWords([first, ...others]: FlatBranch[]): boolean {
-  return first !== undefined && others.length === 0 && first.excluded.length + first.predicates.length === 0;
+  return first !== undefined && others.length === 0 && first.excluded.length + first.terms.length === 0;
 }
 
 function limitTerms(branches: FlatBranch[], conditionCount: number): FlatBranch[] {
@@ -219,7 +262,7 @@ function limitTerms(branches: FlatBranch[], conditionCount: number): FlatBranch[
     if (Math.max(first.words.length, conditionCount) <= MAX_OPERANDS) return branches;
     return [{ ...first, words: first.words.slice(-MAX_OPERANDS), cut: true }];
   }
-  const terms = branches.reduce((sum, b) => sum + b.words.length + b.excluded.length + b.predicates.length, 0);
+  const terms = branches.reduce((sum, b) => sum + b.words.length + b.excluded.length + b.terms.length, 0);
   if (terms > MAX_OPERANDS) {
     throw new WxycError(`A search can have at most ${MAX_OPERANDS} words or terms. Shorten it and try again.`, 400);
   }
@@ -292,15 +335,22 @@ const toLexeme = (word: string): string => `'${word.replace(/\\/g, '\\\\').repla
  * scans every record, so each column is first tested for the word's longest punctuation run: a case-sensitive
  * `LIKE`, which rejects most records far sooner than `ILIKE` and rejects none that `ILIKE` would keep.
  */
-function nameSubstring(word: string): SQL {
+function nameSubstring(word: string, records: AccentedRecords): SQL {
+  const accented = records(word);
   const columns = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
   const runs = isShortPunctuated(word) ? (word.match(ASCII_PUNCTUATION_RUNS) ?? []) : [];
   const [run] = runs.sort((a, b) => b.length - a.length);
-  const holds = (column: Column) =>
+  const holds = (column: Column, like: string | SQL) =>
     run
-      ? sql`(${column} LIKE ${`%${escapeLikePattern(run)}%`} ESCAPE '\\') AND ${ilikeEscaped(column, word)}`
-      : ilikeEscaped(column, word);
-  return sql`(${sql.join(columns.map(holds), sql` OR `)})`;
+      ? sql`(${column} LIKE ${`%${escapeLikePattern(run)}%`} ESCAPE '\\') AND ${ilikePattern(column, like)}`
+      : ilikePattern(column, like);
+  const tests = inEitherSpelling(likePattern(word, 'contains'), accented, (like, folded) => [
+    sql`(${sql.join(
+      columns.map((column) => (folded ? ilikePattern(foldedText(column), like) : holds(column, like))),
+      sql` OR `
+    )})`,
+  ]);
+  return anyOf(tests);
 }
 
 /** The highest level of a name match; the levels above it are track matches. */
@@ -312,10 +362,22 @@ const LAST_NAME_LEVEL_SQL = sql.raw(String(LAST_NAME_LEVEL));
  * the records `below` level 3. A substring match (level 3, or any later level) scores 0; `ts_rank` alone can give a
  * partial match a tiny positive.
  */
-function branchScores(words: string[], below: SQL): SQL {
+function branchScores(words: string[], below: SQL, accented: Accented): SQL {
+  const rankOn = (doc: Column | SQL, query: string | SQL) => sql`ts_rank(${doc}, to_tsquery('simple', ${query}))`;
+  // The highest over the spellings, so that the typed one scores what it did and an accented record, on its folded
+  // names, scores as the same name filed plain does.
+  const score = (query: string) => {
+    const folded = foldedTerm(query);
+    const ranks = [rankOn(library.search_doc, query)];
+    if (folded !== query) ranks.push(rankOn(library.search_doc, folded));
+    if (accented) {
+      ranks.push(sql`CASE WHEN ${isAccented(accented)} THEN ${rankOn(foldedSearchDoc(), folded)} ELSE 0 END`);
+    }
+    return ranks.length === 1 ? ranks[0] : sql`GREATEST(${sql.join(ranks, sql`, `)})`;
+  };
   const rank = (suffix: string) => {
     const query = words.map((word) => toLexeme(word) + suffix).join(' & ');
-    return sql`CASE WHEN ${below} THEN ts_rank(${library.search_doc}, to_tsquery('simple', ${query})) ELSE 0 END`;
+    return sql`CASE WHEN ${below} THEN ${score(query)} ELSE 0 END`;
   };
   return sql`, ${rank('')} AS exact_score, ${rank(':*')} AS album_score`;
 }
@@ -327,18 +389,36 @@ function branchScores(words: string[], below: SQL): SQL {
 const trackQuery = (word: string): string =>
   lettersAndDigits(word) >= MIN_SUBSTRING_LENGTH ? `${toLexeme(word)}:*` : toLexeme(word);
 
-const holds = (column: Column, query: string): SQL => sql`${column} @@ to_tsquery('simple', ${query})`;
-
-/** {@link holds} on the track table, whose text is stored accent folded. */
+/** The query against the track table, whose text is stored accent folded. */
 const holdsTrack = (query: string): SQL =>
   sql`${library_track_index.search_doc} @@ to_tsquery('simple', ${foldedTerm(query)})`;
 
+/**
+ * `library.search_doc` over the folded names, as its generated column builds it: the same weights, and the same gaps
+ * between the names, so that no phrase runs from one into the next.
+ */
+function foldedSearchDoc(): SQL {
+  const part = (column: Column, weight: string) =>
+    sql`setweight(to_tsvector('simple', ${foldedText(column)}), ${sql.raw(`'${weight}'`)})`;
+  const gap = sql`to_tsvector('simple', 'wxycsearchdocgap wxycsearchdocgap wxycsearchdocgap')`;
+  return sql`ts_delete(${part(library.artist_name, 'A')} || ${gap} || ${part(library.album_title, 'B')} || ${gap}
+    || ${part(library.alternate_artist_name, 'C')}, 'wxycsearchdocgap')`;
+}
+
+/** The tests under any of which a record's `search_doc`, as filed or folded, matches the `tsquery`. */
+const searchDocTests = (query: string, accented: Accented): SQL[] =>
+  inEitherSpelling(query, accented, (text, folded) => [
+    sql`${folded ? foldedSearchDoc() : library.search_doc} @@ to_tsquery('simple', ${text})`,
+  ]);
+
 /** The predicates on `library` under any of which a record's names hold a word, at level 1, 2 or 3. */
-function nameTerms(word: string): SQL[] {
-  const terms = [holds(library.search_doc, `${toLexeme(word)}:*`)];
-  const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
+function nameTerms(word: string, records: AccentedRecords): SQL[] {
+  const accented = records(word);
+  const terms = searchDocTests(`${toLexeme(word)}:*`, accented);
+  // Composed, so that a decomposed accent is not counted as a character of its own.
+  const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word.normalize('NFC')].length : lettersAndDigits(word);
   if (length >= MIN_SUBSTRING_LENGTH) {
-    terms.push(sql`(${nameSubstring(word)})`);
+    terms.push(sql`(${nameSubstring(word, records)})`);
   }
   return terms;
 }
@@ -354,18 +434,23 @@ function nameTerms(word: string): SQL[] {
  * from its terms. With `tracks`, the names are a CTE of their own, `<name>n`, and the track read leaves out the
  * records it holds.
  */
-function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL, scored?: string[]): SQL {
+function wordMatches(
+  name: SQL,
+  word: string,
+  { tracks, records }: { tracks: boolean; records: AccentedRecords },
+  after?: SQL,
+  scored?: string[]
+): SQL {
   const lexeme = toLexeme(word);
   const prefix = `${lexeme}:*`;
-  const terms = nameTerms(word);
-  const level = sql`CASE WHEN ${holds(library.search_doc, lexeme)} THEN 1 WHEN ${holds(library.search_doc, prefix)} THEN 2 ELSE 3 END`;
+  const terms = nameTerms(word, records);
+  const holdsNames = (query: string) => anyOf(searchDocTests(query, records(word)));
+  const level = sql`CASE WHEN ${holdsNames(lexeme)} THEN 1 WHEN ${holdsNames(prefix)} THEN 2 ELSE 3 END`;
   const chained = (own: SQL) => (after ? sql`GREATEST(${after}.level, ${own})` : own);
   const join = (id: Column) => (after ? sql` INNER JOIN ${after} ON ${after}.id = ${id}` : sql``);
   // Below level 3 when this word starts a word of the names and so did those before it.
-  const below = after
-    ? sql`${holds(library.search_doc, prefix)} AND ${after}.level < 3`
-    : holds(library.search_doc, prefix);
-  const scores = scored ? branchScores(scored, below) : sql``;
+  const below = after ? sql`${holdsNames(prefix)} AND ${after}.level < 3` : holdsNames(prefix);
+  const scores = scored ? branchScores(scored, below, records(scored.join(' '))) : sql``;
   const names = sql`SELECT ${library.id}, ${chained(level)} AS level${scores} FROM ${library}${join(library.id)} WHERE ${sql.join(terms, sql` OR `)}`;
   if (!tracks) return sql`${name} AS MATERIALIZED (${names})`;
 
@@ -386,7 +471,7 @@ const NAME_PREFILTER_LENGTH = 8;
 
 /**
  * Where a record sorts under `relevance`, ahead of the level: 1 when its artist name, album title or alternate
- * artist name equals the whole query ignoring case, 2 when it does so once punctuation and spaces are ignored on
+ * artist name equals the whole query ignoring case, 2 when it does so once accents, punctuation and spaces are ignored on
  * both sides, 3 otherwise. SQL does both sides of each comparison, so they cannot disagree.
  *
  * Every matched record is compared, so a name is normalized only if it starts as the query does once punctuation
@@ -395,18 +480,27 @@ const NAME_PREFILTER_LENGTH = 8;
  * Each one that is not a letter or digit is escaped, with its backslash kept beside it: the collation decides which
  * characters the normalization already removed.
  */
-function nameGroup(wholeQuery: string): SQL {
-  const query = sql`${wholeQuery}::text`;
-  const names = [library.artist_name, library.album_title, library.alternate_artist_name].map((name) => sql`${name}`);
-  const oneOfNames = (value: SQL, ofName: (name: SQL) => SQL) =>
-    sql`${value} IN (${sql.join(names.map(ofName), sql`, `)})`;
+function nameGroup(wholeQuery: string, accented: Accented): SQL {
+  const query = sql`${foldedTerm(wholeQuery)}::text`;
+  const columns = [library.artist_name, library.album_title, library.alternate_artist_name];
+  const names = columns.map((name) => sql`${name}`);
+  // Only an accented name differs from its fold, so only those are folded, row by row.
+  const folded = accented
+    ? columns.map((name) => sql`CASE WHEN ${isAccented(accented)} THEN ${foldedText(name)} ELSE ${name} END`)
+    : names;
+  const oneOfNames = (value: SQL, forms: SQL[], ofName: (name: SQL) => SQL) =>
+    sql`${value} IN (${sql.join(forms.map(ofName), sql`, `)})`;
   const prefix = sql`left(${withoutPunctuation(query)}, ${sql.raw(String(NAME_PREFILTER_LENGTH))})`;
   const escaped = sql`regexp_replace(${prefix}, '([^[:alnum:]])', '\\\\\\1', 'g')`;
   const startsAsQuery = sql`'^[[:punct:][:space:]]*' || regexp_replace(${escaped}, '(\\\\?.)', '\\1[[:punct:][:space:]]*', 'g')`;
   const normalizedName = (name: SQL) =>
     sql`CASE WHEN lower(${name}) ~ (${startsAsQuery}) THEN ${withoutPunctuation(name)} END`;
-  const equal = oneOfNames(sql`lower(${query})`, (name) => sql`lower(${name})`);
-  const equalApart = oneOfNames(withoutPunctuation(query), normalizedName);
+  // As typed, and with its accents composed, as names are filed.
+  const spellings = [...new Set([wholeQuery, wholeQuery.normalize('NFC')])];
+  const equal = anyOf(
+    spellings.map((typed) => oneOfNames(sql`lower(${typed}::text)`, names, (name) => sql`lower(${name})`))
+  );
+  const equalApart = oneOfNames(withoutPunctuation(query), folded, normalizedName);
   return sql`CASE WHEN ${equal} THEN 1 WHEN ${equalApart} THEN 2 ELSE 3 END`;
 }
 
@@ -444,7 +538,13 @@ function aliasTexts(
   return similar.length > 0 || whole ? { minSimilarity, similar, whole } : undefined;
 }
 
-type MatchOptions = { scored?: boolean; alias?: AliasTexts; tracks?: boolean; trackFamily?: boolean };
+type MatchOptions = {
+  scored?: boolean;
+  alias?: AliasTexts;
+  tracks?: boolean;
+  trackFamily?: boolean;
+  records: AccentedRecords;
+};
 
 /**
  * The `matched(id, level)` CTE chain. `MATERIALIZED`, or Postgres may inline it into the view join. `scored` adds
@@ -459,7 +559,7 @@ type MatchOptions = { scored?: boolean; alias?: AliasTexts; tracks?: boolean; tr
  */
 function matchedCte(
   branches: FlatBranch[],
-  { scored = false, alias, tracks = false, trackFamily = false }: MatchOptions = {}
+  { scored = false, alias, tracks = false, trackFamily = false, records }: MatchOptions
 ): SQL {
   // One CTE per chain of words, shared by every branch and polarity that starts with the same chain.
   const links = new Map<string, SQL>();
@@ -471,7 +571,7 @@ function matchedCte(
     if (!name) {
       name = sql.raw(`w${links.size}`);
       links.set(key, name);
-      ctes.push(wordMatches(name, word, tracks, after?.name, scoring));
+      ctes.push(wordMatches(name, word, { tracks, records }, after?.name, scoring));
     }
     return { key, name };
   };
@@ -486,13 +586,15 @@ function matchedCte(
       );
 
   const similar: SQL[] = [];
-  const selects = branches.map(({ words, excluded, predicates, substrings }) => {
+  const selects = branches.map(({ words, excluded, terms, substrings }) => {
+    const predicates = terms.map((term) => termPredicate(term, records));
     const held = substrings ? undefined : chain(words);
     // Only the records holding the branch's words can be excluded, except that variants' records need not hold them.
     const exclusions = excluded
       .map((word) => link(word, alias && words.length > 0 ? undefined : held).name)
       .map((name) => sql`NOT EXISTS (SELECT 1 FROM ${name} WHERE ${name}.id = ${library.id})`);
-    const conditions = [...predicates, ...(substrings ? words.map(nameSubstring) : []), ...exclusions];
+    const substringTests = substrings ? words.map((word) => nameSubstring(word, records)) : [];
+    const conditions = [...predicates, ...substringTests, ...exclusions];
     if (alias && !substrings && words.length > 0) {
       const test = aliasVariantMatches(words.join(' '), alias.minSimilarity);
       similar.push(recordsByVariant(test, [...predicates, ...exclusions]));
@@ -591,12 +693,16 @@ type MatchedPageRow = { id: number; page_level: number | null; page_named?: bool
  * variant brings the record in too. The words are those a record must hold, never excluded ones. `track:` and quoted
  * track terms, which are not parsed yet, add their terms here.
  */
-function pageTrackHints(rows: MatchedPageRow[], branches: FlatBranch[]): Promise<Map<number, TrackMatchHint[]>> {
+function pageTrackHints(
+  rows: MatchedPageRow[],
+  branches: FlatBranch[],
+  records: AccentedRecords
+): Promise<Map<number, TrackMatchHint[]>> {
   const onTracks = rows.filter((r) => r.page_named && (r.page_level === null || r.page_level > LAST_NAME_LEVEL));
   const words = normalizeQueryWords(branches.flatMap((b) => b.words).join(' '));
   return readTrackHints(
     onTracks.map((r) => r.id),
-    words.map((word) => ({ word, query: trackQuery(word), inNames: sql.join(nameTerms(word), sql` OR `) }))
+    words.map((word) => ({ word, query: trackQuery(word), inNames: sql.join(nameTerms(word, records), sql` OR `) }))
   );
 }
 
@@ -622,6 +728,7 @@ export async function searchFlatFirst(
   alias?: AliasSearch
 ): Promise<{ rows: unknown[]; total: number; found: number; trackHints?: Map<number, TrackMatchHint[]> }> {
   const variants = alias && aliasTexts(branches, typedQuery, alias);
+  const accented = await readAccentedRecords();
   const tracks = getTrackIndexConfig().enabled;
   // Only a word a record must hold can put it on a track level; an excluded one just reads the tracks.
   const trackFamily = tracks && branches.some((b) => !b.substrings && b.words.length > 0);
@@ -675,7 +782,7 @@ export async function searchFlatFirst(
     if (isBareWords(branches)) {
       byName = true;
       // A track match is ranked by level and plays, so its names are not compared.
-      const named = nameGroup(typedQuery.trim());
+      const named = nameGroup(typedQuery.trim(), accented(typedQuery));
       const group = trackFamily
         ? sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 3 ELSE ${named} END`
         : named;
@@ -764,7 +871,7 @@ export async function searchFlatFirst(
   }
 
   const dataQuery = sql`
-    ${matchedCte(branches, { scored: sort === 'relevance', alias: variants, tracks, trackFamily })}, page AS (
+    ${matchedCte(branches, { scored: sort === 'relevance', alias: variants, tracks, trackFamily, records: accented })}, page AS (
       ${page}
       ORDER BY ${position}, page_id ASC
       LIMIT ${params.limit} OFFSET ${params.page * params.limit}
@@ -785,7 +892,7 @@ export async function searchFlatFirst(
     page_found: number;
   })[];
   if (rows.length > 0) {
-    const trackHints = trackFamily ? await pageTrackHints(rows, branches) : undefined;
+    const trackHints = trackFamily ? await pageTrackHints(rows, branches, accented) : undefined;
     return { rows, total: rows[0].page_total, found: rows[0].page_found, trackHints };
   }
   // Every page row carries the counts, so only an empty page past the first needs them read: on the first, an empty
@@ -793,7 +900,7 @@ export async function searchFlatFirst(
   if (params.page === 0) return { rows, total: 0, found: 0 };
 
   const nameCount = variants ? sql`, COUNT(matched.level)::int AS found` : sql``;
-  const countQuery = sql`${matchedCte(branches, { alias: variants, tracks, trackFamily })} SELECT COUNT(*)::int AS total${nameCount} ${from(sql``)}`;
+  const countQuery = sql`${matchedCte(branches, { alias: variants, tracks, trackFamily, records: accented })} SELECT COUNT(*)::int AS total${nameCount} ${from(sql``)}`;
   const [counts] = (await db.execute(countQuery)) as unknown as { total: number; found?: number }[];
   const total = counts?.total ?? 0;
   // With no alias family, every record is a name or track match.

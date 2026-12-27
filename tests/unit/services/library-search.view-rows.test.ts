@@ -11,6 +11,10 @@ jest.mock('../../../apps/backend/services/library.service', () => ({
   searchLibraryByTrigramBoth: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
   runCatalogTrackSearchCascade: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
 }));
+// No record is accented: the read is a statement of its own, which would shift every statement counted here.
+jest.mock('../../../apps/backend/services/library-accented-records.service', () => ({
+  readAccentedRecords: () => Promise.resolve(() => undefined),
+}));
 jest.mock('../../../apps/backend/services/library-artist-name-assertion.service', () => ({
   checkLibraryArtistNameHealth: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));

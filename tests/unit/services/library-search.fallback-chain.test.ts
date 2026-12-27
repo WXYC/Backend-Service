@@ -16,6 +16,10 @@ const mockCapture = jest.fn<(message: unknown) => void>();
 jest.mock('../../../apps/backend/utils/posthog', () => ({
   getServicesPostHogClient: () => ({ capture: mockCapture }),
 }));
+// No record is accented: the read is a statement of its own, which would shift every statement counted here.
+jest.mock('../../../apps/backend/services/library-accented-records.service', () => ({
+  readAccentedRecords: () => Promise.resolve(() => undefined),
+}));
 jest.mock('../../../apps/backend/services/library-artist-name-assertion.service', () => ({
   checkLibraryArtistNameHealth: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));
