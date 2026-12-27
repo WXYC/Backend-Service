@@ -212,7 +212,7 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
       expect.objectContaining({ library_id: empty, tracks: [] }),
     ]);
     expect(first.rows.index.map((r) => r.library_id)).toEqual([tracked, empty]);
-    expect(first.rows.index[0].search_doc).toBe("'juana':3 'la':1 'molina':4 'paradoja':2");
+    expect(first.rows.index[0].search_doc).toBe("'juana':4 'la':1 'molina':5 'paradoja':2");
   });
 
   it('writes nothing on the second run', async () => {
@@ -251,6 +251,41 @@ describe('BS#3753 library-track-index write pass (REAL statements, real PG)', ()
 
     expect(counts).toMatchObject({ written: 1 });
     expect(rows.index).toEqual([expect.objectContaining({ search_doc: first.rows.index[0].search_doc })]);
+  });
+
+  // `he's` is the phrase `'he':* <-> 's':*` to the matcher.
+  it.each([
+    ['a track ending in he and the next starting with s', [['Is it he'], ['s Gone']], false],
+    ['a title ending in he and its credit', [['Is it he', 's Club']], false],
+    ['one credit and the next', [['eras', 'Sir He', 's Club']], false],
+    ['an unclosed angle bracket', [['Make <Love to he'], ['s> Gone']], false],
+    ['a title holding the word', [["He's Gone"]], true],
+    ['a credit holding the word', [['eras', "He's a Juana Molina"]], true],
+  ])('matches a phrase only inside one title or credit: %s', async (_name, tracks, found) => {
+    pins = new Map([
+      [
+        BASE_WRITE + 1,
+        {
+          ...pin('eras'),
+          tracks: tracks.map(([title, ...credits], i) => ({
+            sequence: i + 1,
+            position: `A${i + 1}`,
+            title,
+            artist_credits: credits,
+          })),
+        },
+      ],
+      [BASE_WRITE + 2, pin(null)],
+    ]);
+
+    await runWritePass(lookup, 500, log, HEALTHY);
+    const [row] = await sql`
+      SELECT search_doc @@ to_tsquery('simple', ${"'he''s':*"}) AS phrase, search_doc @@ 'he:*'::tsquery AS word,
+             search_doc @@ 'xqzj:*'::tsquery AS gap
+      FROM ${sql(SCHEMA)}.library_track_index WHERE library_id = ${tracked}
+    `;
+
+    expect(row).toEqual({ phrase: found, word: true, gap: false });
   });
 
   it('inserts nothing when a provenance update finds the pair deleted', async () => {
@@ -614,7 +649,7 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
       source_batch: null,
       discogs_release_id: 55,
       titles: ['Cybele'],
-      search_doc: "'cat':3 'cybele':1 'power':4 'stereolab':2",
+      search_doc: "'cat':5 'cybele':1 'power':6 'stereolab':3",
     });
 
     await uncompile(id);
@@ -628,7 +663,7 @@ describe('BS#3755 library-track-index track sources (REAL statements, real PG)',
       source_batch: null,
       discogs_release_id: null,
       titles: ['Back, Baby'],
-      search_doc: "'baby':2 'back':1 'jessica':3 'pratt':4",
+      search_doc: "'baby':2 'back':1 'jessica':4 'pratt':5",
     });
 
     await undescribe(id);

@@ -460,9 +460,13 @@ const data = (id: number) => stored.library_track_data.get(id);
 /** The text bound into the `to_tsvector` call that built a record's `search_doc`. */
 const searchDoc = (id: number) => {
   const doc = stored.library_track_index.get(id)?.search_doc as { sql: string[]; values: unknown[] };
-  expect(doc.sql.join('?')).toBe("to_tsvector('simple', ?)");
+  expect(doc.sql.join('?')).toBe("ts_delete(to_tsvector('simple', ?), ?::text)");
+  expect(doc.values[1]).toBe('xqzj');
   return doc.values[0];
 };
+
+/** Titles and credits as the job hands them to `to_tsvector`, a gap word between each two. */
+const gapped = (...texts: string[]) => texts.join(' xqzj ');
 
 const BOTH: TableName[] = ['library_track_data', 'library_track_index'];
 const DATA: TableName[] = ['library_track_data'];
@@ -585,7 +589,7 @@ describe('library-track-index write pass', () => {
   });
 
   it.each<[string, Pin, string]>([
-    ['tracks', album(), 'la paradoja eras'],
+    ['tracks', album(), gapped('la paradoja', 'eras')],
     ['an empty tracklist', album({ tracks: [] }), ''],
   ])('writes both rows again for a data row of %s with no index row', async (_name, current, text) => {
     pins = { 12: current };
@@ -620,14 +624,31 @@ describe('library-track-index write pass', () => {
     expect(data(7)).toMatchObject({ source_batch: 'md-user-1' });
   });
 
-  it('builds search_doc from the titles and credits', async () => {
-    pins = {
-      12: album({ tracks: [{ ...track(1, 'la paradoja'), artist_credits: ['Juana Molina'] }, track(2, 'eras')] }),
-    };
+  it.each<[string, ReturnType<typeof track>[], string]>([
+    ['a title and the next', [track(1, 'la paradoja'), track(2, 'eras')], gapped('la paradoja', 'eras')],
+    [
+      'a title, its credits and the next title',
+      [{ ...track(1, 'la paradoja'), artist_credits: ['Juana Molina', 'Cat Power'] }, track(2, 'eras')],
+      gapped('la paradoja', 'Juana Molina', 'Cat Power', 'eras'),
+    ],
+    // A tag may hold spaces, so an unclosed one would swallow the gap word and close in a later title.
+    ['angle brackets', [track(1, 'Make <Love'), track(2, 'me> eras')], gapped('Make  Love', 'me> eras')],
+  ])('keeps a gap between %s in search_doc', async (_name, tracks, text) => {
+    pins = { 12: album({ tracks }) };
 
     await pass();
 
-    expect(searchDoc(7)).toBe('la paradoja Juana Molina eras');
+    expect(searchDoc(7)).toBe(text);
+  });
+
+  // The title is 500 characters or fewer, so long credits are what fill the cap.
+  it.each([1, 2, 3])('never leaves %d bytes of the gap word at the cut', async (kept) => {
+    const credit = 'a'.repeat(256 * 1024 - 'eras xqzj '.length - 1 - kept);
+    pins = { 12: album({ tracks: [{ ...track(1, 'eras'), artist_credits: [credit, 'Stereolab'] }] }) };
+
+    await pass();
+
+    expect(searchDoc(7)).toBe(gapped('eras', credit));
   });
 
   it.each([
@@ -1176,12 +1197,12 @@ describe('library-track-index track sources', () => {
       describeAlbum(1, 'Back, Baby');
     });
     expect(provenance(1)).toEqual(['compilation', null, 55, ['Cybele']]);
-    expect(searchDoc(1)).toBe('Cybele Stereolab');
+    expect(searchDoc(1)).toBe(gapped('Cybele', 'Stereolab'));
 
     uncompile(1);
     await run();
     expect(provenance(1)).toEqual(['override', 'alex-l-2026', 55, ['la paradoja', 'eras']]);
-    expect(searchDoc(1)).toBe('la paradoja eras');
+    expect(searchDoc(1)).toBe(gapped('la paradoja', 'eras'));
 
     delete pins[5000];
     await run();
@@ -1286,7 +1307,7 @@ describe('library-track-index track sources', () => {
     await pass();
 
     expect(data(1)?.fingerprint).not.toBe(before);
-    expect(searchDoc(1)).toBe('Cybele Stereolab Cat Power');
+    expect(searchDoc(1)).toBe(gapped('Cybele', 'Stereolab', 'Cat Power'));
     expect(line('finished')).toMatchObject({ written: 1 });
 
     await pass();

@@ -145,9 +145,30 @@ export const countRowsWithRelease = async (): Promise<number> => {
  */
 export const SEARCH_TEXT_CAP_BYTES = 256 * 1024;
 
-/** The text a record's `search_doc` is built from, before the cap. */
+/**
+ * Put between two titles or credits in what `to_tsvector` reads, then deleted from
+ * the vector. `ts_delete` leaves every other lexeme's position alone, so its
+ * position stays empty. The matcher's phrases are all `<->`, which a gap of one
+ * position stops, so none matches across two titles or credits.
+ */
+const GAP_WORD = 'xqzj';
+
+/**
+ * The text a record's `search_doc` is built from, before the cap. `<` is blanked
+ * because a tag, the one token that may hold spaces, would swallow a gap word.
+ */
 export const searchText = (tracks: TrackRow['tracks']): string =>
-  tracks.flatMap((track) => [track.title, ...track.artist_credits]).join(' ');
+  tracks
+    .flatMap((track) => [track.title, ...track.artist_credits])
+    .map((piece) => piece.replaceAll('<', ' '))
+    .join(` ${GAP_WORD} `);
+
+/** {@link searchText} cut to the cap, less any part of a gap word the cut left, which would be indexed. */
+const cappedSearchText = (tracks: TrackRow['tracks']): string => {
+  const bytes = Buffer.from(searchText(tracks));
+  const text = bytes.subarray(0, SEARCH_TEXT_CAP_BYTES).toString();
+  return bytes.length > SEARCH_TEXT_CAP_BYTES ? text.replace(/ x(?:qz?)?$/, '') : text;
+};
 
 /** Which of these records still exist, locked so that none can be deleted before the transaction ends. */
 const lockRecords = async (tx: Transaction, libraryIds: number[]) =>
@@ -199,10 +220,10 @@ export const writeTrackRows = async (retracked: TrackRow[], moved: TrackRow[], f
     await tx
       .insert(library_track_index)
       .values(
-        present.map(({ library_id, tracks }) => {
-          const text = Buffer.from(searchText(tracks)).subarray(0, SEARCH_TEXT_CAP_BYTES).toString();
-          return { library_id, search_doc: sql`to_tsvector('simple', ${text})` };
-        })
+        present.map(({ library_id, tracks }) => ({
+          library_id,
+          search_doc: sql`ts_delete(to_tsvector('simple', ${cappedSearchText(tracks)}), ${GAP_WORD}::text)`,
+        }))
       )
       .onConflictDoUpdate({ target: library_track_index.library_id, set: { search_doc: sql`excluded.search_doc` } });
     return counts;
