@@ -3,12 +3,14 @@
  * `CATALOG_SHARED_MATCHER_ENABLED`. It works in three stages:
  *
  *   1. Match: each word is read once from `library`, its level a `CASE` over the terms that found the record, and
- *      once from the track table. Each read is of one table, so it can use its indexes. A record matches an `OR` branch when it holds every word of it
- *      and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
+ *      once from the track table. Each read is of one table, so it can use its indexes. The words of an `OR` branch
+ *      are read as a chain, each among the records holding those before it. A record matches a branch when it holds
+ *      every word of it and passes its other terms, and ranks there by its weakest word, the highest of those levels. It matches
  *      the query when any branch does, and ranks by its best branch. Field, quoted and negated terms decide
  *      membership only; a branch with no word puts every match on level 1. A query with no letter or digit has no
  *      word: each of its terms is a substring of a name or the label, on level 1.
- *   2. Filter, order, page and count on `library`, in one statement: each row of the page carries the counts. A sort reorders records within a level, never across levels.
+ *   2. Filter, order, page and count on `library`, in one statement: each row of the page carries the counts. A sort
+ *      reorders records within a level, never across levels.
  *      `relevance` alone is scored, from each branch's words (see {@link matchedCte}), and for a query of bare words
  *      it puts names equal to the whole query ahead of everything, the level included (see {@link nameGroup}).
  *   3. Project: `library_artist_view` joins the page's rows only.
@@ -304,8 +306,7 @@ function branchScores(words: string[], below: SQL): SQL {
  * The CTE `name`: one word's `(id, level)` rows, the best level at which each `library` record holds it. `after`
  * names the CTE of the branch's words before this one: the rows are then those of its records that hold this word
  * too, at the higher of the two levels. `scored`, set for a branch's last word, is all the branch's words: the rows
- * then carry its {@link branchScores}. A short punctuated word is scanned for only among those, their ids passed as
- * an array: joined alone, Postgres may test every record's names first.
+ * then carry its {@link branchScores}.
  *
  * Each table is read once, the level told apart by a `CASE`, and each read is of one table so that it can use that
  * table's indexes; a predicate across a join could use none. No rows are grouped, so the planner estimates a word
@@ -320,9 +321,7 @@ function wordMatches(name: SQL, word: string, tracks: boolean, after?: SQL, scor
   const terms = [holds(library.search_doc, prefix)];
   const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word].length : lettersAndDigits(word);
   if (length >= MIN_SUBSTRING_LENGTH) {
-    const narrowed =
-      after && isShortPunctuated(word) ? sql`${library.id} = ANY(ARRAY(SELECT id FROM ${after})) AND ` : sql``;
-    terms.push(sql`(${narrowed}${nameSubstring(word)})`);
+    terms.push(sql`(${nameSubstring(word)})`);
   }
   const level = sql`CASE WHEN ${holds(library.search_doc, lexeme)} THEN 1 WHEN ${holds(library.search_doc, prefix)} THEN 2 ELSE 3 END`;
   const chained = (own: SQL) => (after ? sql`GREATEST(${after}.level, ${own})` : own);
