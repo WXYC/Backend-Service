@@ -213,6 +213,7 @@ import {
   __resetArtworkCacheForTests,
   __resetNegativeCacheForTests,
 } from '../../../apps/backend/controllers/proxy.controller';
+import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 
 // --- Helpers ---
 
@@ -3421,6 +3422,24 @@ describe('proxy.controller', () => {
       await expect(librarySearch(req, res as Response, mockNext)).rejects.toThrow(
         'At least one of artist, title, or q is required'
       );
+    });
+
+    it('still asks LML when artist and title are one text and the shared catalog matcher is on', async () => {
+      const original = process.env.CATALOG_SHARED_MATCHER_ENABLED;
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+      mockSearchLibrary.mockResolvedValue({ results: [], total: 0, query: null });
+
+      const req = { query: { artist: 'Stereolab', title: 'Stereolab' } } as unknown as Request;
+      const res = createMockRes();
+      await librarySearch(req, res as Response, mockNext);
+
+      expect(mockSearchLibrary).toHaveBeenCalledWith(
+        expect.objectContaining({ artist: 'Stereolab', title: 'Stereolab' })
+      );
+      if (original === undefined) delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+      else process.env.CATALOG_SHARED_MATCHER_ENABLED = original;
+      resetSharedMatcherConfig();
     });
 
     it('forwards artist and title to LML searchLibrary', async () => {

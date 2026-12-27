@@ -36,7 +36,9 @@ export const library_route = Router();
 // cascade for plain-text queries (`searchLibraryBothMode` /
 // `library-search.service.ts`'s cascade gate) — they differ in how a caller
 // reaches that cascade and how the result is shaped on the wire, not in the
-// underlying catalog data. As of this writing all three are live production
+// underlying catalog data. While `CATALOG_SHARED_MATCHER_ENABLED` is on, `GET /`
+// with one text in both fields and `GET /query` run the shared matcher instead,
+// and `GET /search` keeps the cascade above. As of this writing all three are live production
 // surfaces for distinct callers; none is a deprecated shim.
 
 // Public library search endpoint (for request line feature)

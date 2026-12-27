@@ -2,6 +2,7 @@ const postgres = require('postgres');
 const request = require('supertest')(`${process.env.TEST_HOST}:${process.env.PORT}`);
 const { createAuthRequest, expectArray } = require('../utils/test_helpers');
 const charsetTorture = require('../fixtures/charset-torture.json');
+const { runTsxDriver } = require('../utils/run-tsx-driver');
 
 /**
  * Prefix-tsvector catalog search (BS#670).
@@ -33,6 +34,10 @@ const charsetTorture = require('../fixtures/charset-torture.json');
  * pre-tiering, prefix-every-token builder from the superseded
  * WXYC/Backend-Service#2709 and asserted a different contract than the one
  * ADR 0015 and this issue settle on.
+ *
+ * The CI backend runs with `CATALOG_SHARED_MATCHER_ENABLED` off, so every block but the last pins the flag-off path,
+ * which the request line keeps with the flag on. The last block serves the router with the flag on, where ADR 0015
+ * gives the same text the shared parser's operators.
  *
  * Seed/probe ids live in the 7900-7999 block, clear of the shape fixture
  * (7000-7099), the ranking spec's probes (7080-7086), and every other
@@ -509,5 +514,55 @@ describe('GET /library — prefix tsvector (BS#670)', () => {
 
       expectArray(res);
     });
+  });
+
+  describe('with the shared matcher on (ADR 0015 amendment)', () => {
+    const GREAT_ID = 7960;
+    const PLAIN_ID = 7961;
+    const OR_ID = 7962;
+    // [rule, text, probes returned, probes left out]
+    const CASES = [
+      ['a quoted term is the whole value', '"zzflag power"', [PLAIN_ID], [GREAT_ID, OR_ID]],
+      ['a leading "-" is still not exclusion', 'zzflag -great', [GREAT_ID], [PLAIN_ID]],
+      ['a lower-case "or" is still a word', 'zzflag or power', [OR_ID], [GREAT_ID, PLAIN_ID]],
+      ['an upper-case OR is disjunction', 'great OR zzflag', [GREAT_ID, PLAIN_ID, OR_ID], []],
+      ['NOT excludes', 'zzflag NOT great', [PLAIN_ID, OR_ID], [GREAT_ID]],
+    ];
+    let answers;
+
+    beforeAll(async () => {
+      await seedProbe({ id: GREAT_ID, codeNumber: 960, artistName: 'Zzflag Great Power', albumTitle: 'Split Probe A' });
+      await seedProbe({ id: PLAIN_ID, codeNumber: 961, artistName: 'Zzflag Power', albumTitle: 'Split Probe B' });
+      await seedProbe({ id: OR_ID, codeNumber: 962, artistName: 'Zzflag Or Power', albumTitle: 'Split Probe C' });
+      answers = runTsxDriver(
+        'tests/utils/run-catalog-http.ts',
+        [
+          JSON.stringify(
+            CASES.map(([, q]) => ({ path: '/library', query: { artist_name: q, album_title: q, n: '100' } }))
+          ),
+        ],
+        {
+          marker: 'HTTP_RESULT',
+          timeoutMs: 120000,
+          env: { CATALOG_SHARED_MATCHER_ENABLED: 'true', AUTH_BYPASS: 'true', NODE_ENV: 'test' },
+        }
+      );
+    }, 150000);
+
+    afterAll(async () => {
+      await teardownProbes([GREAT_ID, PLAIN_ID, OR_ID]);
+    });
+
+    test.each(CASES.map(([rule, q, kept, left], index) => [rule, q, kept, left, index]))(
+      '%s: %j',
+      (_rule, _q, kept, left, index) => {
+        const ids = answers[index].body.map((row) => row.id);
+
+        expect(ids).toEqual(expect.arrayContaining(kept));
+        for (const id of left) {
+          expect(ids).not.toContain(id);
+        }
+      }
+    );
   });
 });
