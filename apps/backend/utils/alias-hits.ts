@@ -2,6 +2,14 @@ import { sql } from 'drizzle-orm';
 import { artist_search_alias } from '@wxyc/database';
 
 /**
+ * Whether the variant of an `artist_search_alias` row aliased `asa` matches `query`: the trigram index's `%` operator,
+ * and the similarity floor on top of it. Every alias match is this test, here and in the shared catalog matcher.
+ */
+export function aliasVariantMatches(query: string, minSimilarity: number) {
+  return sql`asa.variant % ${query} AND similarity(asa.variant, ${query}) >= ${minSimilarity}`;
+}
+
+/**
  * Build the `alias_hits` CTE used by the UNION ALL alias-aware search paths
  * (BS#1318). The CTE runs the trigram bitmap scan over `artist_search_alias`
  * exactly once and groups by `artist_id`, yielding (artist_id, max_sim,
@@ -54,7 +62,7 @@ export function buildAliasHitsCte(query: string, minSimilarity: number) {
       (array_agg(asa.variant ORDER BY similarity(asa.variant, ${query}) DESC))[1] AS matched_variant,
       (array_agg(asa.source ORDER BY similarity(asa.variant, ${query}) DESC))[1] AS matched_source
     FROM ${artist_search_alias} asa
-    WHERE asa.variant % ${query} AND similarity(asa.variant, ${query}) >= ${minSimilarity}
+    WHERE ${aliasVariantMatches(query, minSimilarity)}
     GROUP BY asa.artist_id
   )`;
 }

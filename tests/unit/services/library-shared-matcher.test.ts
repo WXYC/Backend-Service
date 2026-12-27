@@ -22,6 +22,8 @@ jest.mock('@sentry/node', () => ({
 }));
 
 import { searchLibrary } from '../../../apps/backend/services/library-search.service';
+import { runCatalogTrackSearchCascade } from '../../../apps/backend/services/library.service';
+import { buildAliasHitsCte } from '../../../apps/backend/utils/alias-hits';
 import { normalizeQueryWords } from '../../../apps/backend/services/library-shared-matcher.service';
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
@@ -541,8 +543,10 @@ describe('shared catalog matcher', () => {
     });
 
     it.each([
-      ['Stereolab OR Autechre', true],
-      ['Stereolab NOT Transient', true],
+      ['Autechre', true],
+      // The flat path holds the alias records, so a query the fallbacks cannot serve ends there.
+      ['Stereolab OR Autechre', false],
+      ['Stereolab NOT Transient', false],
       ['artist:Autechre', false],
       ['"Juana Molina"', false],
     ])('with aliases on, %j falls back to the view query: %s', async (q, fallsBack) => {
@@ -550,6 +554,85 @@ describe('shared catalog matcher', () => {
       resetAliasConfig();
 
       expect((await statementsFor(q)).length > 2).toBe(fallsBack);
+    });
+  });
+
+  describe('flag on, alias family', () => {
+    beforeEach(() => {
+      process.env.CATALOG_SHARED_MATCHER_ENABLED = 'true';
+      resetSharedMatcherConfig();
+      process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+      resetAliasConfig();
+    });
+
+    const compared = (sql: string) => [...new Set([...sql.matchAll(/asa\.variant % (.*?) AND/g)].map((m) => m[1]))];
+
+    it.each([
+      ['Juana Molina', ['Juana Molina']],
+      ['Juana Juana & Molina', ['Juana Molina']],
+      ['Juana Molina OR Stereolab NOT Cat', ['Juana Molina', 'Stereolab']],
+      ['Stereolab artist:Cat "Moon Pix"', ['Stereolab']],
+      ['artist:Cat OR Stereolab', ['Stereolab']],
+      ['Stereolab OR NOT Cat', ['Stereolab']],
+      ['NOT Stereolab', []],
+      ['artist:Stereolab', []],
+      ['"Cat Power"', []],
+      ['!!!', []],
+    ])("%j compares variants with each OR branch's positive bare words: %j", async (q, texts) => {
+      const [data, count] = await statementsFor(q);
+
+      expect(compared(data)).toEqual(texts);
+      expect(compared(count)).toEqual(texts);
+    });
+
+    it.each([
+      ['Juana & Molina', true],
+      ['!!!', true],
+      ['Juana OR Molina', false],
+      ['Juana NOT Molina', false],
+      ['Juana label:Sonamos', false],
+    ])('%j is looked up as a whole variant: %s', async (q, wholly) => {
+      const [data] = await statementsFor(q, { sort: 'relevance' });
+
+      expect(data.includes(`lower(asa.variant) = lower(${q})`)).toBe(wholly);
+    });
+
+    it.each(['NOT Stereolab', 'artist:Stereolab', '"Cat Power"'])('%j reads no alias table', async (q) => {
+      for (const sql of await statementsFor(q)) expect(sql).not.toContain('asa.');
+    });
+
+    it.each(['Juana Molina', '!!!', 'Juana NOT Molina'])('with aliases off, %j reads no alias table', async (q) => {
+      delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+      resetAliasConfig();
+
+      for (const sql of (await statementsFor(q, { sort: 'relevance' })).slice(0, 2)) {
+        expect(sql).not.toContain('asa.');
+        expect(sql).not.toContain('page_turn');
+      }
+    });
+
+    it.each([
+      ['a name match stops them', { total: 3, found: 1 }, 0],
+      ['alias records alone do not', { total: 3, found: 0 }, 1],
+    ])('%s', async (_label, counts, runs) => {
+      const cascade = jest.mocked(runCatalogTrackSearchCascade);
+      cascade.mockClear();
+      execute.mockReset();
+      execute.mockResolvedValueOnce([]).mockResolvedValueOnce([counts]).mockResolvedValue([]);
+      const result = await searchLibrary({ ...BASE, q: 'Stereolab' });
+
+      expect(cascade).toHaveBeenCalledTimes(runs);
+      expect(result.total).toBe(3);
+      expect(execute).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps buildAliasHitsCte, which the other two call sites use, as it was', () => {
+      expect(renderSql(buildAliasHitsCte('Juana', 0.4)).replace(/\s+/g, ' ')).toBe(
+        'WITH alias_hits AS ( SELECT asa.artist_id, MAX(similarity(asa.variant, Juana)) AS max_sim, ' +
+          '(array_agg(asa.variant ORDER BY similarity(asa.variant, Juana) DESC))[1] AS matched_variant, ' +
+          '(array_agg(asa.source ORDER BY similarity(asa.variant, Juana) DESC))[1] AS matched_source ' +
+          'FROM asa WHERE asa.variant % Juana AND similarity(asa.variant, Juana) >= 0.4 GROUP BY asa.artist_id )'
+      );
     });
   });
 
@@ -796,11 +879,17 @@ describe('shared catalog matcher', () => {
       ['17 plain words with AND', words.join(' AND '), words.slice(1).join(' ')],
       ['16 words beside repeats and ignored words', `${phrase(16)} & ${phrase(16)} -`, phrase(16)],
       ['one word typed 17 times', Array<string>(17).fill('Stereolab').join(' '), 'Stereolab'],
-    ])('%s search as their latest 16 distinct words, fallbacks included', async (_label, q, equivalent) => {
+    ])('%s search as their latest 16 distinct words', async (_label, q, equivalent) => {
+      expect(await statementsFor(q)).toEqual(await statementsFor(equivalent));
+    });
+
+    it('compares whole variants with everything typed, and similar ones with the kept words', async () => {
       process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
       resetAliasConfig();
+      const [data] = await statementsFor(phrase(17));
 
-      expect(await statementsFor(q)).toEqual(await statementsFor(equivalent));
+      expect(data).toContain(`lower(asa.variant) = lower(${phrase(17)})`);
+      expect(data).toContain(`asa.variant % ${words.slice(1).join(' ')} AND`);
     });
 
     it('keeps every word of a 16-word query', async () => {
@@ -892,10 +981,12 @@ describe('shared catalog matcher', () => {
 
       const statements = await statementsFor(`${phrase(15)} ${joined}`);
 
-      expect(statements.length).toBeGreaterThan(2);
+      // More words than the fallbacks take, so the flat path's answer is final.
+      expect(statements).toHaveLength(2);
       expect(statements[0]).not.toContain('AS branches');
-      expect(statements[2]).toContain(`library_artist_view.artist_name ILIKE %${word}% ESCAPE`);
-      expect(statements[2]).toContain('library_artist_view.artist_name ILIKE %stereolab% ESCAPE');
+      const kept = [...words.slice(0, 15), ...joined.split(/\s+/)].slice(-16).join(' ');
+      expect(statements[0]).toContain(`asa.variant % ${kept} AND`);
+      expect(kept).toContain(word);
     });
 
     it('refuses before any database work, and as a client error that is not reported', async () => {

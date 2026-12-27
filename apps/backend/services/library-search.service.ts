@@ -315,18 +315,26 @@ export async function searchLibrary(
   const hasExpandableAllField = conditions.some((c) => c.field === 'all' && !c.exact);
   const aliasConfig = getCatalogSearchAliasConfig();
   const aliasActive = aliasConfig.enabled && params.q.trim().length > 0 && hasExpandableAllField;
-  // BS#3741: the flat-first path. An empty result that the alias or track fallback could still fill continues into
-  // the view query below. Any other empty result is final.
+  // BS#3741: the flat-first path, with the alias records. It is final for a name match and for a query the fallbacks
+  // cannot serve. Alias records alone still take the fallbacks, and with no record at all the view query below runs.
   if (sharedMatcher && conditions.length > 0) {
     if (branches.length === 0) return searchLibrary({ ...params, q: '' });
-    const flat = await searchFlatFirst(
-      branches,
-      params,
-      { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin },
-      typedQuery
-    );
-    if (flat.total > 0 || !(aliasActive || isPlainTextQuery(conditions))) {
-      return { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
+    const search = (page: number, limit: number) =>
+      searchFlatFirst(
+        branches,
+        { ...params, page, limit },
+        { projection: CATALOG_ROW_PROJECTION, joins: albumPlaysJoin },
+        typedQuery,
+        aliasActive ? aliasConfig : undefined
+      );
+    const flat = await search(params.page, params.limit);
+    const answer = { results: (flat.rows as RawRow[]).map(toAlbumSearchResultRow), total: flat.total };
+    if (flat.found > 0 || !isPlainTextQuery(conditions)) return answer;
+    if (flat.total > 0) {
+      // A first page as large as the whole answer holds it in order: exact variants' records, then the aliases.
+      const whole = async () =>
+        (flat.total > flat.rows.length ? (await search(0, flat.total)).rows : flat.rows) as FlatAliasRow[];
+      return (await withFallbacks(params, conditions, whole)) ?? answer;
     }
   }
   const filterWhere = buildFilterClause(params);
@@ -542,6 +550,48 @@ export async function searchLibrary(
   //     page 0, so the dropped rows are only fuzzy alias noise.
   // Not worth chasing exactness for a bounded fallback page.
   return { results: merged, total: total + added };
+}
+
+/** A flat-path row when aliases are on: family 0 is, with no name match, an exact variant's record. */
+type FlatAliasRow = RawRow & { page_family: number };
+
+/**
+ * One page of an answer that alias records alone made, once the fallbacks have added their rows: the exact variants'
+ * records, then the fallback rows, then the other alias records, each record once. The fallback list is bounded by the
+ * page size but may belong on any page, so every page asks for it. `undefined` when the fallbacks add nothing.
+ */
+async function withFallbacks(
+  params: LibraryQueryParams,
+  conditions: SearchCondition<CatalogField>[],
+  whole: () => Promise<FlatAliasRow[]>
+): Promise<{ results: AlbumSearchResultRow[]; total: number } | undefined> {
+  const trimmed = params.q.trim();
+  // Cascade rows are never known-missing (BS#1552).
+  if (params.missing === true || !passesCascadeGate(trimmed, conditions)) return undefined;
+  const cascade = await runCascade(params, trimmed);
+  if (cascade.length === 0) return undefined;
+
+  const rows = await whole();
+  const fallbackById = new Map(cascade.map((row) => [row.id, row]));
+  const exact = rows
+    .filter((row) => row.page_family === 0)
+    .map(toAlbumSearchResultRow)
+    .map((row) => {
+      const matched_via = fallbackById.get(row.id)?.matched_via;
+      return matched_via ? { ...row, matched_via } : row;
+    });
+  const others = rows.filter((row) => row.page_family !== 0).map(toAlbumSearchResultRow);
+  const exactIds = new Set(exact.map((row) => row.id));
+  const aliasById = new Map(others.map((row) => [row.id, row]));
+  const fallbacks = cascade
+    .filter((row) => !exactIds.has(row.id))
+    .map((row) => {
+      const matched_via_alias = aliasById.get(row.id)?.matched_via_alias;
+      return matched_via_alias ? { ...row, matched_via_alias } : row;
+    });
+  const merged = [...exact, ...fallbacks, ...others.filter((row) => !fallbackById.has(row.id))];
+  const offset = params.page * params.limit;
+  return { results: merged.slice(offset, offset + params.limit), total: merged.length };
 }
 
 async function runCascade(params: LibraryQueryParams, q: string): Promise<AlbumSearchResultRow[]> {
