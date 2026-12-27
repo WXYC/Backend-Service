@@ -3577,9 +3577,16 @@ async function runAliasRankedQuery({
  * chosen with their `album_plays` counts and `filter` applied ahead of the limit, and no alias rows are added: the
  * matcher has its own.
  *
- * `filter` is a predicate over `library` and the joined `rotation` row.
+ * `filter` is a predicate over `library` and the joined `rotation` row. `onLml` is told of each run of the LML step.
  */
-export type CatalogFallback = { filter?: SQL };
+export type CatalogFallback = { filter?: SQL; onLml?: (run: LmlFallbackRun) => void };
+
+/**
+ * One run of the LML track step. `rowCount` counts its rows before any caller's filter. `failed`: the lookup or its
+ * catalog read threw, or LML did not give a full answer (shed, timed out, or degraded). A cached answer is never
+ * `failed`.
+ */
+export type LmlFallbackRun = { rowCount: number; failed: boolean; cacheHit: boolean };
 
 // Functions, so that nothing reads a table when the module loads.
 const catalogPlays = () => sql`COALESCE(${album_plays.plays}, 0)`;
@@ -3762,7 +3769,7 @@ export async function runCatalogTrackSearchCascade(
     if (ctaResults.length > 0) return ctaResults;
   }
   if (flags.discogsEnabled) {
-    const trackResults = await searchLibraryByTrackRaw(query, limit);
+    const trackResults = await searchLibraryByTrackRaw(query, limit, catalog?.onLml);
     // BS#1885: `searchLibraryByTrackRaw` (unlike `searchLibraryByCTARaw`) does
     // not honor `on_streaming`, so scope its rows here — at the shared cascade
     // boundary — rather than only in the `/library/query` caller. Both-mode
@@ -8500,7 +8507,7 @@ export async function searchAlbumsByTitle(albumTitle: string, limit = 5): Promis
  */
 async function searchLibraryByTrackUncachedOrThrow(
   query: string
-): Promise<{ results: TaggedLibraryViewEntry[]; cacheable: boolean }> {
+): Promise<{ results: TaggedLibraryViewEntry[]; cacheable: boolean; incomplete: boolean }> {
   const response = await lookupBySong(query, {
     caller: 'library-track-search',
   });
@@ -8509,15 +8516,16 @@ async function searchLibraryByTrackUncachedOrThrow(
   // `isCallerRelativeDegradation` can't see (`timeout`/`degraded` are
   // `false` on a shed reply by construction).
   const cacheable = !shedReasonOf(response) && !isCallerRelativeDegradation(response);
+  const incomplete = Boolean(shedReasonOf(response) || response.timeout || response.degraded);
 
   const items = response.results ?? [];
-  if (items.length === 0) return { results: [], cacheable };
+  if (items.length === 0) return { results: [], cacheable, incomplete };
 
   // LML's library_item.id is the legacy MySQL surrogate; BS stores it as
   // library.legacy_release_id. Bridge that to BS library.id so callers get
   // the row id their controllers and dj-site links expect.
   const legacyIds = items.map((item) => item.library_item?.id).filter((id): id is number => typeof id === 'number');
-  if (legacyIds.length === 0) return { results: [], cacheable };
+  if (legacyIds.length === 0) return { results: [], cacheable, incomplete };
 
   // Read the view shape, which carries legacy_release_id (BS#2128), so we
   // can re-order BS rows in LML's response order below.
@@ -8583,7 +8591,7 @@ async function searchLibraryByTrackUncachedOrThrow(
     }
     results.push(tagged);
   }
-  return { results, cacheable };
+  return { results, cacheable, incomplete };
 }
 
 // --- Track 2 result cache ---
@@ -8684,11 +8692,16 @@ export function __resetTrackSearchCacheForTests(): void {
  * @param limit - Maximum results to return
  * @returns Array of enriched library results with `matched_via` populated
  */
-export async function searchLibraryByTrackRaw(query: string, limit: number): Promise<TaggedLibraryViewEntry[]> {
+export async function searchLibraryByTrackRaw(
+  query: string,
+  limit: number,
+  onRun?: CatalogFallback['onLml']
+): Promise<TaggedLibraryViewEntry[]> {
   // `cacheable` starts false so neither the catch arm (LML threw) nor the
   // cache-hit arm (the inner call never runs) reaches `trackSearchCache.set`
   // below.
   let cacheable = false;
+  let failed = false;
   let results: TaggedLibraryViewEntry[];
 
   const key = trackSearchCacheKey(query);
@@ -8702,8 +8715,10 @@ export async function searchLibraryByTrackRaw(query: string, limit: number): Pro
       const outcome = await searchLibraryByTrackUncachedOrThrow(query);
       results = outcome.results;
       cacheable = outcome.cacheable;
+      failed = outcome.incomplete;
     } catch {
       results = [];
+      failed = true;
     }
     if (cacheable) {
       trackSearchCache.set(key, results);
@@ -8714,6 +8729,7 @@ export async function searchLibraryByTrackRaw(query: string, limit: number): Pro
   // `.set()` above so the recorded `cache_size` reflects the post-touch
   // occupancy.
   recordCacheLookup('track_search', cacheHit, trackSearchCache);
+  onRun?.({ rowCount: results.length, failed, cacheHit });
 
   return results;
 }
