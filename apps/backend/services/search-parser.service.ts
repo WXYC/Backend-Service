@@ -72,7 +72,11 @@ export const FLOWSHEET_PARSER_CONFIG: ParserConfig<FlowsheetField> = {
   },
 };
 
-export type CatalogField = 'artist_name' | 'album_title' | 'label';
+/** The catalog fields that are columns of a record. */
+export type CatalogColumnField = 'artist_name' | 'album_title' | 'label';
+
+/** `track` is no column: only the shared catalog matcher reads it, from the track tables. */
+export type CatalogField = CatalogColumnField | 'track';
 
 export const CATALOG_PARSER_CONFIG: ParserConfig<CatalogField> = {
   fieldPrefixes: {
@@ -80,6 +84,14 @@ export const CATALOG_PARSER_CONFIG: ParserConfig<CatalogField> = {
     'album:': 'album_title',
     'label:': 'label',
   },
+};
+
+/**
+ * {@link CATALOG_PARSER_CONFIG} with `track:`, for a request that can search track data. Anywhere else `track:x` must
+ * stay a bare word.
+ */
+export const CATALOG_TRACK_PARSER_CONFIG: ParserConfig<CatalogField> = {
+  fieldPrefixes: { ...CATALOG_PARSER_CONFIG.fieldPrefixes, 'track:': 'track' },
 };
 
 /** Parse a search query string into structured conditions. */
