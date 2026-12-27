@@ -2,6 +2,7 @@ import { adminAc } from 'better-auth/plugins/organization/access';
 import {
   WXYCRoles,
   normalizeRole,
+  clampRoleToCeiling,
   WXYC_GRANTS,
   ORG_ADMIN_GRANTS,
   STATEMENT_ACTIONS,
@@ -55,6 +56,45 @@ describe('normalizeRole', () => {
 
   it('should return undefined for an unrecognized role', () => {
     expect(normalizeRole('unknown')).toBeUndefined();
+  });
+});
+
+describe('clampRoleToCeiling', () => {
+  // [role, ceiling, expected]. A null ceiling is no ceiling; 'bogus' is one `canonicalizeRole` does not know.
+  it.each([
+    ['member', null, 'member'],
+    ['member', 'dj', 'member'],
+    ['member', 'member', 'member'],
+    ['member', 'bogus', 'member'],
+    ['dj', null, 'dj'],
+    ['dj', 'dj', 'dj'],
+    ['dj', 'member', 'member'],
+    ['dj', 'bogus', 'member'],
+    ['musicDirector', null, 'musicDirector'],
+    ['musicDirector', 'dj', 'dj'],
+    ['musicDirector', 'member', 'member'],
+    ['musicDirector', 'bogus', 'member'],
+    ['stationManager', null, 'stationManager'],
+    ['stationManager', 'dj', 'dj'],
+    ['stationManager', 'member', 'member'],
+    ['stationManager', 'bogus', 'member'],
+    ['admin', null, 'admin'],
+    ['admin', 'dj', 'dj'],
+    ['admin', 'member', 'member'],
+    ['admin', 'bogus', 'member'],
+    [undefined, null, undefined],
+    [undefined, undefined, undefined],
+    ['stationManager', undefined, 'stationManager'],
+    ['wizard', null, 'wizard'],
+    [undefined, 'dj', 'member'],
+    [null, 'dj', 'member'],
+    ['', 'dj', 'member'],
+    ['wizard', 'dj', 'member'],
+    ['toString', 'dj', 'member'],
+    ['stationManager', 'toString', 'member'],
+    ['stationManager', '', 'member'],
+  ] as const)('role %s under ceiling %s is %s', (role, ceiling, expected) => {
+    expect(clampRoleToCeiling(role, ceiling)).toBe(expected);
   });
 });
 

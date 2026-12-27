@@ -95,6 +95,67 @@ describe('buildJwtPayload', () => {
   });
 });
 
+describe('buildJwtPayload under a session role ceiling (BS#3858)', () => {
+  const onError = () => undefined;
+  const user = { id: 'u1', email: 'dj@wxyc.org', role: 'admin', capabilities: ['editor', 'reviews_beta'] };
+  const found = (role: string | undefined) => () => Promise.resolve(role === undefined ? undefined : { role });
+  const lookupFails = () => Promise.reject(new Error('down'));
+
+  it.each([
+    ['a station manager', found('stationManager'), 'dj', 'dj'],
+    ['a music director', found('musicDirector'), 'dj', 'dj'],
+    ['a DJ', found('dj'), 'dj', 'dj'],
+    ['a member', found('member'), 'dj', 'member'],
+    // `user.role` is the admin flag; through the `admin` alias it would clamp to 'dj'.
+    ['a user with no membership', found(undefined), 'dj', 'member'],
+    ['a user whose lookup fails', lookupFails, 'dj', 'member'],
+    ['a station manager under a member ceiling', found('stationManager'), 'member', 'member'],
+    ['a station manager under an unknown ceiling', found('stationManager'), 'bogus', 'member'],
+    ['a station manager under an empty ceiling', found('stationManager'), '', 'member'],
+  ])('caps %s and drops capabilities', async (_who, fetch, ceiling, role) => {
+    const payload = await buildJwtPayload(user, fetch, onError, ceiling);
+
+    expect(payload).toEqual({ id: 'u1', email: 'dj@wxyc.org', role, capabilities: [], roleCeiling: 'dj' });
+  });
+
+  it('caps a user with no id', async () => {
+    const noId = { id: undefined, role: 'admin' };
+    const payload = await buildJwtPayload(noId, found('stationManager'), onError, 'dj');
+
+    expect(payload).toEqual({ role: 'member', capabilities: [], roleCeiling: 'dj' });
+  });
+
+  it('still reports a failed lookup', async () => {
+    const report = jest.fn();
+    await buildJwtPayload(user, lookupFails, report, 'dj');
+
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ message: 'down' }));
+  });
+
+  // Byte-identical: the serialized claim set, key order included, is what it was before the ceiling existed.
+  it.each([
+    [
+      'a membership row',
+      found('stationManager'),
+      '{"id":"u1","email":"dj@wxyc.org","role":"stationManager","capabilities":["editor","reviews_beta"]}',
+    ],
+    [
+      'no membership',
+      found(undefined),
+      '{"id":"u1","email":"dj@wxyc.org","role":"admin","capabilities":["editor","reviews_beta"]}',
+    ],
+    [
+      'a failed lookup',
+      lookupFails,
+      '{"id":"u1","email":"dj@wxyc.org","role":"admin","capabilities":["editor","reviews_beta"]}',
+    ],
+  ])('leaves an uncapped payload with %s byte-identical', async (_case, fetch, expected) => {
+    for (const ceiling of [null, undefined]) {
+      expect(JSON.stringify(await buildJwtPayload(user, fetch, onError, ceiling))).toBe(expected);
+    }
+  });
+});
+
 describe('buildOidcUserInfoClaim', () => {
   it('resolves role from the membership row', async () => {
     const claim = await buildOidcUserInfoClaim(

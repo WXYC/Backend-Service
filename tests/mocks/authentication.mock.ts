@@ -51,6 +51,9 @@ export { isBanInForce } from '../../shared/authentication/src/ban-in-force';
 // let the flowsheet row-write gate's `canManageFlowsheet` pass tests against a matrix production does not have.
 export { roleGrants } from '../../shared/authentication/src/auth.roles';
 
+// Real implementation, same convention: `clampRoleToCeiling` is pure role ranking with no auth/database dependency.
+export { clampRoleToCeiling } from '../../shared/authentication/src/auth.roles';
+
 // Real implementation: the turn context is a bare AsyncLocalStorage that `holdTurnAcross` runs the handler inside.
 export {
   capabilityTurn,

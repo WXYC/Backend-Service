@@ -387,6 +387,48 @@ describe('QR device-authorization (ADR 0008)', () => {
     });
   });
 
+  // BS#3858: the ceiling reaches the token. CI runs the API under AUTH_BYPASS, so this asserts the minted claims;
+  // the refusal they cause is covered by the middleware unit tests.
+  describe('JWT of a QR session (BS#3858)', () => {
+    const claimsOf = (jwt) => JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+
+    // Both mint points: `GET /token` and the `set-auth-jwt` header on `GET /get-session`.
+    async function mintedFor(headers) {
+      const tokenRes = await fetch(`${authBaseUrl}/token`, { headers });
+      expect(tokenRes.status).toBe(200);
+      const sessionRes = await fetch(`${authBaseUrl}/get-session`, { headers });
+      expect(sessionRes.status).toBe(200);
+      return [claimsOf((await tokenRes.json()).token), claimsOf(sessionRes.headers.get('set-auth-jwt'))];
+    }
+
+    test.each([
+      ['test_station_manager', 'stationManager'],
+      ['test_music_director', 'musicDirector'],
+      ['test_dj1', 'dj'],
+    ])('a QR session approved by %s is minted as dj with no capabilities', async (username, role) => {
+      const [{ capabilities }] = await sql.unsafe(`SELECT capabilities FROM auth_user WHERE username = $1`, [username]);
+      await sql.unsafe(`UPDATE auth_user SET capabilities = ARRAY['editor'] WHERE username = $1`, [username]);
+      const sessions = [];
+      try {
+        const { token, cookie, approverCookie } = await qrSignIn(authBaseUrl, username);
+        sessions.push(token, tokenFromCookie(approverCookie));
+
+        for (const headers of [{ Cookie: cookie }, { Authorization: `Bearer ${token}` }]) {
+          for (const claims of await mintedFor(headers)) {
+            expect(claims).toMatchObject({ role: 'dj', roleCeiling: 'dj', capabilities: [] });
+          }
+        }
+        for (const claims of await mintedFor({ Cookie: approverCookie })) {
+          expect(claims).toMatchObject({ role, capabilities: ['editor'] });
+          expect(claims).not.toHaveProperty('roleCeiling');
+        }
+      } finally {
+        await sql.unsafe(`UPDATE auth_user SET capabilities = $1 WHERE username = $2`, [capabilities, username]);
+        await sql.unsafe(`DELETE FROM auth_session WHERE token = ANY($1)`, [sessions]);
+      }
+    });
+  });
+
   test('rolling refresh: /get-session cannot walk a 12h device-flow session past its cap (B3)', async () => {
     // The bug the reviewer flagged: better-auth's getSession fires
     // `internalAdapter.updateSession(token, {expiresAt: now + expiresIn})`
