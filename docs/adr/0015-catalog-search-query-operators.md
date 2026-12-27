@@ -81,7 +81,7 @@ With `CATALOG_TRACK_INDEX_MATCH_ENABLED` on as well (WXYC/Backend-Service#3759),
 
 <!-- @rule id=catalog-shared-matcher-track-phrases enforced-by=tests/integration/library-shared-matcher-track-phrases.spec.js added=2026-12-27 -->
 
-- **A quoted term holds in one title or credit that has its words together and in order.** A title or credit typed as it is stored is found. Both are subject to the limits below. Under `relevance`, a record found by the term in a name stays where the name puts it; one found only in a track is on level 4, in the track family.
+- **A quoted term holds in one title or credit that has its words together and in order.** A title or credit typed as it is stored is found. Both are subject to the limits below. Under `relevance`, a record found by the term in a name stays where the name puts it; one found only in a track is on level 4, among the song matches ([below](#order-of-song-matches)).
 
 The phrase is read from `library_track_index.search_doc`, so punctuation is read as the text search reads it, not as the name test splits it. The value is searched both as typed and with each run of anything but letters and digits as a space, which leaves these differences from names:
 
@@ -91,6 +91,23 @@ The phrase is read from `library_track_index.search_doc`, so punctuation is read
 - The text search reads letters and ASCII digits. A title holding neither outside an HTML entity (`!!!`, `½`, `&amp;`, digits of another script) is not found, and a quoted value holding neither (`"!!!"`) is answered by names alone; `track:"!!!"` finds nothing. `<` is blanked in a quoted value as it is in the indexed text, so `"<Interlude>"` finds the title stored that way. An unquoted word is read as typed, so there a tag (`<b>`) is not read. An unquoted `track:` word the search reads nothing of is ignored as a bare one is, so that `track:Rock track:& track:Roll` is `track:Rock track:Roll`; an `OR` branch of nothing else matches nothing, as does a word of combining accents alone, which the accent fold empties.
 - The text search keeps at most 255 positions for a word in one record. Where more than 255 titles or credits of a record share a word, a phrase with that word in a later one is missed.
 - It numbers positions up to 16,383 and stores every later word at 16,383. In a record with more words than that, a later phrase can be missed, and words of two different titles can be matched as a phrase.
+
+## Order of song matches
+
+Decided by the maintainer for WXYC/Backend-Service#3948. A record that only its track data brings in (levels 4 and 5) is a song match. All song matches used to form one family after the alias records, so a record with a song holding every typed word could rank behind records of an artist whose other name merely resembled the text, and behind a much played compilation that had the words on different songs.
+
+<!-- @rule id=catalog-shared-matcher-one-song enforced-by=tests/integration/library-query-shared-matcher-one-song.spec.js added=2026-12-27 -->
+
+- **A one-song match ranks ahead of alias records and of the other song matches.** With the track flag on, the families are names, one-song matches, alias records, other song matches, in that order. A song is one track's title together with its artist credits.
+
+What one song must hold is what the names do not: each bare word, quoted phrase and `track:` term that the record's own artist name and album title do not hold. A word found only in the label or the alternate artist name has to be on the song too, and a `track:` term is never held by a name. A bare word of three or more letters and digits may match the start of a word of the song, a shorter one only a whole word, as for any song match; one-song matches with whole words come first.
+
+- **`OR`.** Each branch is tested by itself, with its own terms, and only for a branch the record matches, so that a branch's `NOT` and field terms keep their meaning. The record takes its best branch.
+- **One term to a branch.** Where no branch has two words, quoted phrases or `track:` terms, the song that brought a record in holds them, so every song match is a one-song match. A one-word search therefore ranks its song matches ahead of its alias records.
+- **Alias records.** A record that a variant brings in and that is also a one-song match is a one-song match. Under `relevance`, a record with a variant equal to the whole query is placed with the names whatever else it is.
+- **Order and places.** A column sort reorders within a family's level and never across families. One-song matches take the places kept for song matches on the first page before the other song matches do, and no new places are kept.
+
+Which records a query holds, and so `total`, does not change: this is order only. With the track flag off nothing changes, and the closest-spelling guess and the other fallbacks run when they did.
 
 ## Accents on the shared matcher
 

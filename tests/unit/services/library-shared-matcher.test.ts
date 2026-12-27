@@ -133,7 +133,7 @@ describe('shared catalog matcher', () => {
     });
 
     it.each([
-      ['with several families', 'Juana', 'name_count + alias_count + track_count AS page_total'],
+      ['with several families', 'Juana', 'name_count + alias_count + song_count AS page_total'],
       ['with one', 'artist:Juana', 'COUNT(*) OVER ()::int AS page_total'],
     ])('%s, the page statement counts the records', async (_label, q, fragment) => {
       process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
@@ -1316,8 +1316,11 @@ describe('shared catalog matcher', () => {
     const wholeOrStart = (word: string) =>
       `CASE WHEN library_track_index.search_doc @@ to_tsquery('simple', '${word}') THEN 4 ELSE 5 END`;
 
+    /** A statement up to the page it chooses: what decides the records. */
+    const membership = (sql: string) => sql.split('page AS (')[0];
+
     it('reads the track table once per word, on it alone, leaving out what the names hold', async () => {
-      for (const sql of await flat('Orb Towers')) {
+      for (const sql of (await flat('Orb Towers')).map(membership)) {
         for (const word of ['Orb', 'Towers']) {
           expect(sql).toContain(wholeOrStart(word));
           expect(sql).toContain(
@@ -1461,13 +1464,71 @@ describe('shared catalog matcher', () => {
       expect(data).not.toContain('page_turn');
     });
 
-    it('gives track records their own family and first-page share, with or without aliases', async () => {
+    it('gives song matches their own family and first-page share, with or without aliases', async () => {
       const [data] = await flat('Stereolab');
 
-      expect(data).toContain('CASE WHEN matched.level > 3 THEN 2 ELSE 0 END AS page_family');
-      expect(data).toContain('COUNT(*) FILTER (WHERE page_family = 2)::int AS track_count');
-      expect(data).toContain('WHERE page_family = 2');
+      expect(data).toContain('CASE WHEN matched.level > 3 THEN 1 ELSE 0 END AS page_family');
+      expect(data).toContain('COUNT(*) FILTER (WHERE page_family = 1)::int AS song_count');
+      expect(data).toContain('WHERE page_family = 1');
       expect(data).not.toContain('asa.');
+    });
+
+    // One song term to a branch: the song that brought a record in holds it, so no track list is read to order.
+    it.each(['Stereolab', 'Orb OR Towers', 'track:orb', '"Jungle Lion"', 'Orb NOT towers', 'artist:Stereolab orb'])(
+      '%j takes every song match to be on one song, reading no track list',
+      async (q) => {
+        const [data] = await flat(q);
+
+        expect(data).not.toContain('library_track_data');
+        expect(data).not.toContain('one_songs');
+        expect(data).toContain('AS song_count');
+      }
+    );
+
+    it.each(['Orb Towers', 'Orb track:towers', 'Orb "Jungle Lion"', 'Orb OR Towers Dub'])(
+      '%j reads track lists to find the one-song matches, in the page statement alone',
+      async (q) => {
+        const [data, count] = await flat(q);
+
+        expect(data).toContain('jsonb_array_elements(library_track_data.tracks)');
+        expect(data).toContain('one_songs AS MATERIALIZED');
+        expect(data).toContain('page_side');
+        expect(count).not.toContain('library_track_data');
+      }
+    );
+
+    it('asks of a song only the words the artist name and album title do not hold', async () => {
+      const [data] = await flat('Orb Towers');
+
+      for (const word of ['Orb', 'Towers']) {
+        expect(data).toContain(`library.search_doc @@ to_tsquery('simple', '${word}':*AB)`);
+        expect(data).toContain(`(library.artist_name ILIKE %${word}% ESCAPE`);
+      }
+    });
+
+    it('tests each OR branch a record matches, and takes the best', async () => {
+      const [data] = await flat('Orb Towers OR Dub Step');
+
+      expect(data).toContain('bit_or(branch) AS branches');
+      expect(data).toContain('LEAST(CASE WHEN c.page_branches & 1 <> 0 THEN');
+      expect(data).toContain('CASE WHEN c.page_branches & 2 <> 0 THEN');
+    });
+
+    it('carries no branch bits for one branch', async () => {
+      const [data] = await flat('Orb Towers');
+
+      expect(data).not.toContain('page_branches');
+      expect(data).not.toContain('bit_or');
+    });
+
+    it.each(['Orb Towers', 'Orb OR Towers Dub'])('orders %j by no song with the track flag off', async (q) => {
+      delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+      resetTrackIndexConfig();
+      const statements = (await flat(q)).join(' ');
+
+      expect(statements).not.toContain('library_track');
+      expect(statements).not.toContain('song_count');
+      expect(statements).not.toContain('page_record');
     });
 
     it('compares names with the query for name matches only', async () => {

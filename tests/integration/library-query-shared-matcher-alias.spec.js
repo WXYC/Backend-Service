@@ -326,14 +326,40 @@ describe('shared catalog matcher alias family', () => {
     ['more exact names than the page', 50, 100, 20, 30, [50, 0, 0], 60],
   ];
 
+  // [rule, page size, names, aliases, other song matches, one-song matches, the shares of names, aliases, the other
+  // songs and the one-song matches]
+  const ONE_SONG_SHARES = [
+    ['one-song matches take the places kept for songs', 50, 100, 20, 30, 10, [40, 5, 0, 5]],
+    ['other songs take what one-song matches leave of them', 50, 100, 20, 30, 2, [40, 5, 3, 2]],
+    ['places the names leave go to one-song matches first', 50, 10, 20, 30, 15, [10, 20, 5, 15]],
+    ['one-song matches leave the alias places', 50, 10, 20, 30, 100, [10, 5, 0, 35]],
+    ['with no song match, aliases keep their places', 50, 100, 20, 0, 0, [45, 5, 0, 0]],
+  ];
+
   describe('first-page shares', () => {
     let shares;
 
     beforeAll(() => {
-      shares = run({ shares: SHARES.map(([, ...row]) => [...row.slice(0, 4), row[5] ?? 0]) }).shares;
+      shares = run({
+        shares: [
+          ...SHARES.map(([, ...row]) => [...row.slice(0, 4), row[5] ?? 0]),
+          ...ONE_SONG_SHARES.map(([, pageSize, names, aliases, tracks, ones]) => [
+            pageSize,
+            names,
+            aliases,
+            tracks,
+            0,
+            ones,
+          ]),
+        ],
+      }).shares;
     }, 200000);
 
-    test.each(SHARES.map((row, index) => [row[0], row[5], index]))('%s: %j', (_rule, expected, index) => {
+    test.each(
+      [...SHARES.map((row) => [row[0], row[5]]), ...ONE_SONG_SHARES.map((row) => [row[0], row[6]])].map(
+        (row, index) => [...row, index]
+      )
+    )('%s: %j', (_rule, expected, index) => {
       expect(shares[index]).toEqual(expected);
     });
   });

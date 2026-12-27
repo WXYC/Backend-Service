@@ -5,7 +5,7 @@
  * Usage: `tsx run-shared-matcher-alias-search.ts <JSON { queries, shares }>`. Each query is `searchLibrary` params and
  * each shares entry is `[pageSize, names, aliases, tracks, exact?]`. Prints one `SEARCH_RESULT:{ answers, shares }` line: a
  * query answers `{ total, rows: [{ id, artist, alias, track, hints }] }`, where `artist` is the filed name, `alias` is the variant that brought the row in,
- * `track` the first hint's title and `hints` the row's `matched_via`; a shares entry answers the first page's `[names, aliases, tracks]`. A query with
+ * `track` the first hint's title and `hints` the row's `matched_via`; a shares entry answers the first page's `[names, aliases, tracks]`, with `oneSongs` as its sixth value the one-song share after them. A query with
  * `view: true` goes to `searchLibraryViewRows`, `GET /library/`'s search, with `q` and `limit`; its rows are also returned whole as `views`.
  */
 
@@ -44,10 +44,10 @@ const main = async (): Promise<void> => {
   }
   const shared = [];
   for (const [pageSize, ...counts] of shares) {
-    const [names, aliases, tracks, exact] = counts.map((count) => sql`${count}::int`);
-    const [n, a, t] = firstPageShares(pageSize, names, aliases, tracks, exact);
-    const [row] = await db.execute(sql`SELECT ${n} AS n, ${a} AS a, ${t} AS t`);
-    shared.push([row.n, row.a, row.t]);
+    const [names, aliases, tracks, exact, oneSongs] = counts.map((count) => sql`${count}::int`);
+    const [n, a, t, o] = firstPageShares(pageSize, names, aliases, tracks, exact, oneSongs);
+    const [row] = await db.execute(sql`SELECT ${n} AS n, ${a} AS a, ${t} AS t, ${o} AS o`);
+    shared.push(oneSongs ? [row.n, row.a, row.t, row.o] : [row.n, row.a, row.t]);
   }
   console.log(`SEARCH_RESULT:${JSON.stringify({ answers, shares: shared })}`);
   await closeDatabaseConnection();
