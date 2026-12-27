@@ -81,15 +81,16 @@ With `CATALOG_TRACK_INDEX_MATCH_ENABLED` on as well (WXYC/Backend-Service#3759),
 
 <!-- @rule id=catalog-shared-matcher-track-phrases enforced-by=tests/integration/library-shared-matcher-track-phrases.spec.js added=2026-12-27 -->
 
-- **A quoted term holds in one title or credit that has its words together and in order**, never across two. A title or credit typed as it is stored is found. Under `relevance`, a record found by the term in a name stays where the name puts it; one found only in a track is on level 4, in the track family.
+- **A quoted term holds in one title or credit that has its words together and in order.** A title or credit typed as it is stored is found. Both are subject to the limits below. Under `relevance`, a record found by the term in a name stays where the name puts it; one found only in a track is on level 4, in the track family.
 
 The phrase is read from `library_track_index.search_doc`, so punctuation is read as the text search reads it, not as the name test splits it. The value is searched both as typed and with each run of anything but letters and digits as a space, which leaves these differences from names:
 
 - A title filed `AC/DC`, `D.O.A.` or with another mark that the text search keeps inside one word is found by that spelling, but not by `ac dc` or `d o a`, nor by one half of it.
 - A title filed with a hyphen (`Rock-n-Roll`) is found by its words, spaced or hyphenated, but not by a phrase that runs from the word before it into its parts (`before rock n roll`); typing the hyphen finds it.
-- A number that is not a decimal digit, such as `½`, is not read: `"8½"` also finds a title with `8` alone.
-- A term with no letter or decimal digit (`"!!!"`, `"½"`) equals a whole title or credit, as it equals a whole name. The index holds nothing of it, so it reads every record's track list.
-- The text search stores at most 255 positions for a word in one record, none past 16,383, so a phrase in the later tracks of a very long track list can be missed.
+- A number that is not an ASCII digit, such as `½`, is not read: `"8½"` also finds a title with `8` alone.
+- The text search reads letters and ASCII digits. A title holding neither outside an HTML entity or tag (`!!!`, `½`, `&amp;`, digits of another script) is not found, and a quoted value holding neither (`"!!!"`) is answered by names alone; `track:"!!!"` finds nothing. An unquoted `track:` word holding neither is ignored as a bare one is, so that `track:Rock track:& track:Roll` is `track:Rock track:Roll`; an `OR` branch of nothing else matches nothing.
+- The text search keeps at most 255 positions for a word in one record. Where more than 255 titles or credits of a record share a word, a phrase with that word in a later one is missed.
+- It numbers positions up to 16,383 and stores every later word at 16,383. In a record with more words than that, a later phrase can be missed, and words of two different titles can be matched as a phrase.
 
 ## Accents on the shared matcher
 
