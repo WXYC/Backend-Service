@@ -123,6 +123,16 @@ const RECORDS = [
   ['orLeft', 'Stereolab Hint Probe', 'Zh Either', 'override', [t('Zhorleft', '1')]],
   ['orRight', 'Stereolab Hint Probe', 'Zh Or', 'override', [t('Zhorright', '1')]],
   ['unquoted', 'Stereolab Hint Probe', 'Zh Unquote', 'override', [t('Zhquoted Zhbare', '1')]],
+  // "he" ends a title or a credit and "s" starts the next credit: `he's` crosses the two only.
+  [
+    'seam',
+    'Various Artists Hint Probe',
+    'Zh Seam',
+    'compilation',
+    [t('Zhsaid he', '1', 'Sun Zhra'), t('Zhother', '2', 'Zhasked he', 'Stereolab')],
+  ],
+  // The text search would take the bracketed words for a tag, and drop them.
+  ['bracket', 'Stereolab Hint Probe', 'Zh Bracket', 'override', [t('Zhlead <Zhinside> Tail', '1')]],
   // Found by its variant and by a compilation credit, and by no name or track level.
   ['fallback', 'Cat Power Hint Probe', 'Zh Fallback', null, []],
 ];
@@ -201,6 +211,8 @@ const CASES = [
       ['Zhbarlabel Two', '2', null],
     ],
   ],
+  ['a word does not match across a title and a credit, or two credits', "he's", 'seam', null],
+  ['a bracket is read as a space', 'zhinside', 'bracket', [['Zhlead <Zhinside> Tail', '1', null]]],
   ['a word the search splits is still found', 'zhleft;zhright', 'split', [['Zhleft Zhright', '1', null]]],
   ['the first OR branch', 'zhorleft OR zhorright', 'orLeft', [['Zhorleft', '1', null]]],
   ['a later OR branch', 'zhorleft OR zhorright', 'orRight', [['Zhorright', '1', null]]],
@@ -280,10 +292,16 @@ describe('shared catalog matcher track hints', () => {
       if (!source) continue;
       await sql`INSERT INTO ${sql(SCHEMA)}.library_track_data (library_id, source, tracks, fingerprint)
         VALUES (${row.id}, ${source}, ${sql.json(tracks)}, 'probe')`;
-      // As jobs/library-track-index builds it: titles and credits, space joined.
+      // Titles and credits space joined, with no gap between them and `<` blanked: as a record indexed with no gap is.
       await sql.unsafe(
         `INSERT INTO "${SCHEMA}".library_track_index (library_id, search_doc) VALUES ($1, to_tsvector('simple', $2))`,
-        [row.id, tracks.flatMap((track) => [track.title, ...track.artist_credits]).join(' ')]
+        [
+          row.id,
+          tracks
+            .flatMap((track) => [track.title, ...track.artist_credits])
+            .join(' ')
+            .replaceAll('<', ' '),
+        ]
       );
     }
     await sql.unsafe(

@@ -14,6 +14,16 @@ import type { TrackMatchHint } from '@wxyc/shared/dtos';
 /** Enough for the DJ site to show its three chips and count the rest as "+N more", with the payload bounded. */
 const MAX_TRACK_HINTS = 10;
 
+/**
+ * Put between a track's title and each of its credits in what `to_tsvector` reads, then deleted from the vector, which
+ * leaves its position empty. A word the text search reads as two (`he's`) must find them side by side, so it cannot
+ * match across the two. `jobs/library-track-index` gaps `search_doc` the same way.
+ */
+const GAP_WORD = 'xqzj';
+
+/** A word of letters alone is read as one word, which no gap changes, so the read then skips the gap and its cost. */
+const ONLY_LETTERS = /^\p{L}+$/u;
+
 /** A position with its numbers padded to one width, so that they compare as numbers: A2 before A10. */
 const positionKey = (position: SQL): SQL =>
   sql`regexp_replace(regexp_replace(${position}, '([0-9]+)', '000000000\\1', 'g'), '0*([0-9]{10})', '\\1', 'g') COLLATE "C"`;
@@ -49,6 +59,11 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
   const hints = new Map<number, TrackMatchHint[]>();
   if (ids.length === 0 || terms.length === 0) return hints;
 
+  const gapped = terms.some(({ word }) => !ONLY_LETTERS.test(word));
+  const between = gapped ? ` ${GAP_WORD} ` : ' ';
+  // A `<` is blanked: the text search would read a tag, which may hold spaces, and drop it.
+  const parsed = sql`to_tsvector('simple', replace(text, '<', ' '))`;
+  const vector = gapped ? sql`ts_delete(${parsed}, ${GAP_WORD}::text)` : parsed;
   const holds = ({ query }: HintTerm) => sql`doc @@ to_tsquery('simple', ${query})`;
   const held = sql.join(
     terms.map((term) => sql`(${holds(term)})::int`),
@@ -86,11 +101,14 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
                  ${held} AS hits, ${lackedAndHeld} AS lacking
           FROM jsonb_array_elements(${library_track_data.tracks}) WITH ORDINALITY AS listed(track, ord)
           CROSS JOIN LATERAL (
-            SELECT string_agg(name, ', ' ORDER BY n) AS artist_credit, string_agg(name, ' ' ORDER BY n) AS indexed
+            SELECT string_agg(name, ', ' ORDER BY n) AS artist_credit,
+                   string_agg(name, ${between} ORDER BY n) AS credited
             FROM jsonb_array_elements_text(track->'artist_credits') WITH ORDINALITY AS credit(name, n)
           ) AS credits
-          CROSS JOIN LATERAL (SELECT concat_ws(' ', track->>'title', credits.indexed) AS text) AS joined
-          CROSS JOIN LATERAL (SELECT to_tsvector('simple', text) AS doc WHERE ${mayHold} OFFSET 0) AS vectorized
+          CROSS JOIN LATERAL (SELECT concat_ws(${between}, track->>'title', credits.credited) AS text) AS joined
+          CROSS JOIN LATERAL (
+            SELECT ${vector} AS doc WHERE ${mayHold} OFFSET 0
+          ) AS vectorized
         ) AS scored
         WHERE hits > 0
         ORDER BY title, artist_credit, ${best}
