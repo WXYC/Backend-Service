@@ -1,6 +1,8 @@
 /**
  * The track levels of the shared catalog matcher (CATALOG_TRACK_INDEX_MATCH_ENABLED), against Postgres: which records
- * a track title brings in, at which level, and where the track family sits across pages.
+ * a track title brings in, at which level, and where the song matches sit across pages. A query of one word puts it on
+ * one song of every song match, so each is a one-song match, ahead of the alias records
+ * (`library-query-shared-matcher-one-song.spec.js` covers queries of more words).
  *
  * Most query words here are made up, so that no other spec's records answer them. The acceptance queries use real
  * words, and are read through this spec's own records only.
@@ -127,25 +129,25 @@ const CASES = [
     ['exactName', 'exactTrack', 'exactOnly', 'exactStart', 'trackOnly'],
   ],
   [
-    'under a column sort it is an alias match, ahead of the track family',
+    'under a column sort its track match is a one-song match, ahead of the alias records',
     { q: 'plonkit', sort: 'album' },
-    ['exactName', 'exactStart', 'exactTrack', 'exactOnly', 'trackOnly'],
+    ['exactName', 'exactStart', 'exactTrack', 'trackOnly', 'exactOnly'],
   ],
   [
     'the worked case: page one',
     { q: 'wobblex', sort: 'album', limit: 50 },
-    [...keysOf('wName', 10), ...keysOf('wAlias', 20), ...keysOf('wTrack', 20)],
+    [...keysOf('wName', 10), ...keysOf('wTrack', 30), ...keysOf('wAlias', 10)],
   ],
-  ['the worked case: page two', { q: 'wobblex', sort: 'album', limit: 50, page: 1 }, keysOf('wTrack', 30).slice(20)],
+  ['the worked case: page two', { q: 'wobblex', sort: 'album', limit: 50, page: 1 }, keysOf('wAlias', 20).slice(10)],
   [
     'names fill the page but for one place in ten each',
     { q: 'fribblex', sort: 'album', limit: 10 },
-    [...keysOf('fName', 8), 'fAlias0', 'fTrack0'],
+    [...keysOf('fName', 8), 'fTrack0', 'fAlias0'],
   ],
   [
     'two places in ten of twenty-five',
     { q: 'fribblex', sort: 'album', limit: 25 },
-    [...keysOf('fName', 21), 'fAlias0', 'fAliasTrack', 'fTrack0', 'fTrack1'],
+    [...keysOf('fName', 21), 'fTrack0', 'fTrack1', 'fAlias0', 'fAlias2'],
   ],
   ['under ten, no place is kept', { q: 'fribblex', sort: 'album', limit: 9 }, keysOf('fName', 9)],
   [
@@ -315,7 +317,7 @@ describe('shared catalog matcher track levels', () => {
     const index = CASES.findIndex(([rule]) => rule === 'two places in ten of twenty-five');
     const variants = answers[index].rows.filter((row) => row.alias).map((row) => row.id);
 
-    expect(variants).toEqual([ids.fAlias0, ids.fAliasTrack]);
+    expect(variants).toEqual([ids.fAlias0, ids.fAlias2]);
   });
 
   test.each(WALKS.map(([sort, limit], index) => [sort, limit, index]))(
@@ -324,17 +326,17 @@ describe('shared catalog matcher track levels', () => {
       const start = WALKS.slice(0, index).reduce((sum, [, size]) => sum + Math.ceil(FRIBBLE.length / size), 0);
       const pages = walked.slice(start, start + Math.ceil(FRIBBLE.length / limit));
       const rows = pages.flatMap(keys);
-      const families = rows.map((key) => key.replace(/\d+$/, '').replace('AliasTrack', 'Alias'));
+      const families = rows.map((key) => key.replace(/\d+$/, '').replace('AliasTrack', 'Track'));
       const reserve = Math.floor(limit / 10);
       const first = families.slice(0, limit);
 
       expect([...rows].sort()).toEqual([...FRIBBLE].sort());
       expect(pages.map((page) => page.total)).toEqual(pages.map(() => FRIBBLE.length));
       if (limit < FRIBBLE.length) {
-        expect(first.filter((family) => family === 'fTrack')).toHaveLength(Math.min(reserve, 4));
+        expect(first.filter((family) => family === 'fTrack')).toHaveLength(Math.min(reserve, 5));
       }
       // Within a page the families are in order, and after the first page each is contiguous.
-      const order = ['fName', 'fAlias', 'fTrack'];
+      const order = ['fName', 'fTrack', 'fAlias'];
       for (const part of [first, families.slice(limit)]) {
         expect(part).toEqual([...part].sort((a, b) => order.indexOf(a) - order.indexOf(b)));
       }

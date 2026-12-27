@@ -1,7 +1,7 @@
 /**
  * Configuration for track titles in the shared catalog matcher: levels 4 and 5 of
  * `library-shared-matcher.service.ts`, on `library_track_index`, its `track:` field and quoted song phrases, the
- * track family they make, and the `matched_via` hints of the records on those levels.
+ * one-song and other song matches they make, and the `matched_via` hints of the records on those levels.
  *
  * It has an effect only with `CATALOG_SHARED_MATCHER_ENABLED` on. With it off the
  * matcher's results and SQL are those of the names and aliases alone, so unsetting

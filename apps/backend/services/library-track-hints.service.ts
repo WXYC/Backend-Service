@@ -8,7 +8,7 @@
  * punctuation therefore count here exactly as they do on one track's text: accents and case do not. The hint is the
  * track as stored.
  */
-import { sql, type SQL } from 'drizzle-orm';
+import { sql, type Column, type SQL } from 'drizzle-orm';
 import { db, foldedTerm, foldedText, library, library_track_data } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 
@@ -25,6 +25,10 @@ const GAP_WORD = 'xqzj';
 /** A word of letters alone is read as one word, which no gap changes, so the read then skips the gap and its cost. */
 const ONLY_LETTERS = /^\p{L}+$/u;
 
+/** Whether the words need the gap between a track's title and credits. */
+// Composed first: a decomposed accent is a combining mark, not a letter.
+const needsGap = (words: string[]): boolean => words.some((word) => !ONLY_LETTERS.test(word.normalize('NFC')));
+
 /** A position with its numbers padded to one width, so that they compare as numbers: A2 before A10. */
 const positionKey = (position: SQL): SQL =>
   sql`regexp_replace(regexp_replace(${position}, '([0-9]+)', '000000000\\1', 'g'), '0*([0-9]{10})', '\\1', 'g') COLLATE "C"`;
@@ -40,9 +44,49 @@ export type HintTerm = { word: string; query: SQL; inNames: SQL };
  * the start of a word of its text, so a track whose folded text lacks this one cannot match. Asking the database
  * keeps that true of any word, however the text search splits it.
  */
-const needle = (word: string): SQL =>
+export const needle = (word: string): SQL =>
   sql`(SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ${foldedTerm(word)}))) AS parsed(lexeme)
     ORDER BY length(lexeme) DESC LIMIT 1)`;
+
+/**
+ * A `FROM` list of the tracks in `tracks`, one row each, with the text of its title and credits as `jobs/library-track-index`
+ * reads it: `track` (the stored element), `ord`, `artist_credit`, `folded` (that text, lower-cased and accent folded) and
+ * `doc`, its `tsvector`. Only text beyond ASCII is folded, which costs more than lowercasing.
+ *
+ * @param words The words searched for, which decide whether the title and credits are gapped.
+ * @param mayHold A test of `folded` that a track must pass to be vectorized, which is most of the read's cost.
+ * @param first A test of the element itself that drops a track before anything else is read from it.
+ */
+export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, withPlain = false): SQL {
+  const gapped = needsGap(words);
+  const between = gapped ? ` ${GAP_WORD} ` : ' ';
+  // A `<` is blanked: the text search would read a tag, which may hold spaces, and drop it.
+  const parsed = sql`to_tsvector('simple', replace(folded, '<', ' '))`;
+  const vector = gapped ? sql`ts_delete(${parsed}, ${GAP_WORD}::text)` : parsed;
+  const elements = sql`jsonb_array_elements(${tracks}) WITH ORDINALITY AS listed(track, ord)`;
+  // `plain` is the element's title and credits as stored, lowered and folded. Each `OFFSET 0` computes its columns once,
+  // however often they are read. ASCII text needs no fold, and lowering it under `C` is much the cheaper.
+  const listed = withPlain
+    ? sql`(SELECT track, ord,
+            CASE WHEN octet_length(raw) = length(raw) THEN lower(raw COLLATE "C") ELSE ${foldedText(sql`raw`)} END AS plain
+          FROM (SELECT track, ord, concat(track->>'title', ' ', track->>'artist_credits') AS raw FROM ${elements} OFFSET 0)
+            AS element OFFSET 0) AS listed`
+    : elements;
+  return sql`${listed}
+          CROSS JOIN LATERAL (
+            SELECT string_agg(name, ', ' ORDER BY n) AS artist_credit,
+                   string_agg(name, ${between} ORDER BY n) AS credited
+            FROM jsonb_array_elements_text(track->'artist_credits') WITH ORDINALITY AS credit(name, n)
+          ) AS credits
+          CROSS JOIN LATERAL (SELECT concat_ws(${between}, track->>'title', credits.credited) AS text) AS joined
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN octet_length(text) = length(text) THEN lower(text) ELSE ${foldedText(sql`text`)} END AS folded
+            OFFSET 0
+          ) AS folding
+          CROSS JOIN LATERAL (
+            SELECT ${vector} AS doc WHERE ${mayHold} OFFSET 0
+          ) AS vectorized`;
+}
 
 /**
  * Each record's tracks holding any of the words, at most {@link MAX_TRACK_HINTS}: first those holding the most words
@@ -51,7 +95,6 @@ const needle = (word: string): SQL =>
  * order, the release's. Tracks with one title and credit give one hint.
  *
  * A track's text is vectorized only if it holds some word's {@link needle}: vectorizing is most of the read's cost.
- * Only text beyond ASCII is folded, which costs more than lowercasing.
  *
  * @param ids Records that matched on a track level. Nothing is read for none.
  * @param terms The words to look for.
@@ -61,12 +104,6 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
   const hints = new Map<number, TrackMatchHint[]>();
   if (ids.length === 0 || terms.length === 0) return hints;
 
-  // Composed first: a decomposed accent is a combining mark, not a letter.
-  const gapped = terms.some(({ word }) => !ONLY_LETTERS.test(word.normalize('NFC')));
-  const between = gapped ? ` ${GAP_WORD} ` : ' ';
-  // A `<` is blanked: the text search would read a tag, which may hold spaces, and drop it.
-  const parsed = sql`to_tsvector('simple', replace(folded, '<', ' '))`;
-  const vector = gapped ? sql`ts_delete(${parsed}, ${GAP_WORD}::text)` : parsed;
   const holds = ({ query }: HintTerm) => sql`doc @@ ${query}`;
   const held = sql.join(
     terms.map((term) => sql`(${holds(term)})::int`),
@@ -102,20 +139,11 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
                  CASE WHEN ${library_track_data.source} = 'compilation'
                    THEN ${positionKey(sql`track->>'position'`)} END AS position_key,
                  ${held} AS hits, ${lackedAndHeld} AS lacking
-          FROM jsonb_array_elements(${library_track_data.tracks}) WITH ORDINALITY AS listed(track, ord)
-          CROSS JOIN LATERAL (
-            SELECT string_agg(name, ', ' ORDER BY n) AS artist_credit,
-                   string_agg(name, ${between} ORDER BY n) AS credited
-            FROM jsonb_array_elements_text(track->'artist_credits') WITH ORDINALITY AS credit(name, n)
-          ) AS credits
-          CROSS JOIN LATERAL (SELECT concat_ws(${between}, track->>'title', credits.credited) AS text) AS joined
-          CROSS JOIN LATERAL (
-            SELECT CASE WHEN octet_length(text) = length(text) THEN lower(text) ELSE ${foldedText(sql`text`)} END AS folded
-            OFFSET 0
-          ) AS folding
-          CROSS JOIN LATERAL (
-            SELECT ${vector} AS doc WHERE ${mayHold} OFFSET 0
-          ) AS vectorized
+          FROM ${trackTexts(
+            library_track_data.tracks,
+            terms.map(({ word }) => word),
+            mayHold
+          )}
         ) AS scored
         WHERE hits > 0
         ORDER BY title, artist_credit, ${best}

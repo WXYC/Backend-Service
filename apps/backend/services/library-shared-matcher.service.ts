@@ -21,9 +21,10 @@
  * bare words, and behind names equal to all that is typed, quote marks included.
  *
  * With aliases on, the records of an artist with a matching `artist_search_alias` variant join as a second family
- * after the name matches, with room for them reserved on the first page (see {@link firstPageShares}). Under
- * `relevance`, records named as the whole query take their places before that room is reserved, and a variant that
- * is exactly the typed query instead places its artist's records among the names, after level 1.
+ * after the name matches (after the one-song matches, with track levels on), with room for them reserved on the first
+ * page (see {@link firstPageShares}). Under `relevance`, records named as the whole query take their places before
+ * that room is reserved, and a variant that is exactly the typed query instead places its artist's records among the
+ * names, after level 1.
  *
  * A query is limited to `MAX_OPERANDS` terms (see {@link planBranches}), because each one costs a match or a scan.
  *
@@ -40,9 +41,15 @@
  * its branch by id (see {@link trackRows}), so a branch ranks by the weakest of these and its words. `NOT` excludes
  * the records in that CTE, so a record with no track data is kept.
  *
- * A record on level 4 or 5 is in the third family, tracks, unless an alias variant brings it in too: then it is an
- * alias match, or under `relevance` with an exact variant, one of the names. Either way the page's copy of it gets
- * track hints (see `library-track-hints.service.ts`); a record whose names hold every word gets none.
+ * A record on level 4 or 5 is a song match. It is a one-song match when one song, its title with its credits, holds
+ * every word that the record's artist name and album title do not: the words of an `OR` branch it matches, those of
+ * quoted terms and `track:` terms among them (see `library-one-song.service.ts`). With track levels on, the families are
+ * names, one-song matches, alias matches, other song matches. A record that is both an alias match and a one-song match
+ * is a one-song match; any other song match that a variant brings in too is an alias match; under `relevance` a record
+ * with an exact variant is one of the names whatever else it is. One-song matches order by the level of the song, whole
+ * words ahead of word starts, then as every family does, and take the places kept for songs before the other song
+ * matches. The page's copy of a record on level 4 or 5 gets track hints (see `library-track-hints.service.ts`); a
+ * record whose names hold every word gets none.
  */
 import { sql, type Column, type SQL } from 'drizzle-orm';
 import {
@@ -63,6 +70,7 @@ import {
 } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 import { readTrackHints, type HintTerm } from './library-track-hints.service.js';
+import { oneSongLevel, type SongTerm } from './library-one-song.service.js';
 import { readAccentedRecords, type AccentedRecords } from './library-accented-records.service.js';
 import type { ColumnSort, LibraryQueryParams } from './library-search.service.js';
 import type { CatalogColumnField, CatalogField, SearchCondition } from './search-parser.service.js';
@@ -246,9 +254,12 @@ const isNameTerm = (term: CatalogTerm): term is NameTerm => term.field !== 'trac
 const readsTracks = (t: CatalogTerm): boolean =>
   t.field === 'track' || (t.field === 'all' && t.exact && !t.whole && readsAsText(asPhraseText(t.value)));
 
-function termPredicate({ field, value, exact, negated, whole }: NameTerm, records: AccentedRecords): SQL {
+function termPredicate(
+  { field, value, exact, negated, whole }: NameTerm,
+  records: AccentedRecords,
+  everywhere: Column[] = exact ? QUOTED_COLUMNS : Object.values(FLAT_COLUMNS)
+): SQL {
   const accented = records(value);
-  const everywhere = exact ? QUOTED_COLUMNS : Object.values(FLAT_COLUMNS);
   const columns = field === 'all' ? everywhere : [FLAT_COLUMNS[field]];
   // A quoted term is also compared as a whole value: that alone finds a name of punctuation, such as "!!!".
   const tests = inEitherSpelling(likePattern(value, exact ? 'exact' : 'contains'), accented, (like, folded) =>
@@ -428,14 +439,19 @@ export function fallbackFilter(params: LibraryQueryParams): SQL | undefined {
 /** A quoted tsquery lexeme, so that `'`, `\`, `&` and the like are text rather than query syntax. */
 const toLexeme = (word: string): string => `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 
+/** The names a bare word is looked for in. */
+const WORD_COLUMNS = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
+
+/** The names of a record that a word of a one-song match need not be on the song for. */
+const TITLE_COLUMNS = [library.artist_name, library.album_title];
+
 /**
- * `word` as a substring of an artist name, album title, label or alternate artist name. A short punctuated word
+ * `word` as a substring of one of `columns`, by default every name of {@link WORD_COLUMNS}. A short punctuated word
  * scans every record, so each column is first tested for the word's longest punctuation run: a case-sensitive
  * `LIKE`, which rejects most records far sooner than `ILIKE` and rejects none that `ILIKE` would keep.
  */
-function nameSubstring(word: string, records: AccentedRecords): SQL {
+function nameSubstring(word: string, records: AccentedRecords, columns: Column[] = WORD_COLUMNS): SQL {
   const accented = records(word);
-  const columns = [library.artist_name, library.album_title, library.label, library.alternate_artist_name];
   const runs = isShortPunctuated(word) ? (word.match(ASCII_PUNCTUATION_RUNS) ?? []) : [];
   const [run] = runs.sort((a, b) => b.length - a.length);
   const holds = (column: Column, like: string | SQL) =>
@@ -565,14 +581,17 @@ const searchDocTests = (query: string, accented: Accented): SQL[] =>
     sql`${folded ? foldedSearchDoc() : library.search_doc} @@ to_tsquery('simple', ${text})`,
   ]);
 
-/** The predicates on `library` under any of which a record's names hold a word, at level 1, 2 or 3. */
-function nameTerms(word: string, records: AccentedRecords): SQL[] {
+/**
+ * The predicates on `library` under any of which a record's names hold a word, at level 1, 2 or 3. With
+ * `titleOnly`, its artist name and album title alone: the `A` and `B` weights of `search_doc`, and those columns.
+ */
+function nameTerms(word: string, records: AccentedRecords, titleOnly = false): SQL[] {
   const accented = records(word);
-  const terms = searchDocTests(`${toLexeme(word)}:*`, accented);
+  const terms = searchDocTests(`${toLexeme(word)}:*${titleOnly ? 'AB' : ''}`, accented);
   // Composed, so that a decomposed accent is not counted as a character of its own.
   const length = HAS_PUNCTUATION_OR_SYMBOL.test(word) ? [...word.normalize('NFC')].length : lettersAndDigits(word);
   if (length >= MIN_SUBSTRING_LENGTH) {
-    terms.push(sql`(${nameSubstring(word, records)})`);
+    terms.push(sql`(${nameSubstring(word, records, titleOnly ? TITLE_COLUMNS : WORD_COLUMNS)})`);
   }
   return terms;
 }
@@ -737,6 +756,7 @@ type MatchOptions = {
   alias?: AliasTexts;
   tracks?: boolean;
   trackFamily?: boolean;
+  branchBits?: boolean;
   records: AccentedRecords;
 };
 
@@ -751,11 +771,12 @@ type MatchOptions = {
  * {@link variantIs}).
  *
  * With `tracks`, words match track data too. `trackFamily` is set when a record can then be on a track level, and
- * makes `aliased(id)`, every record a variant brings in, a CTE of its own for the page to read.
+ * makes `aliased(id)`, every record a variant brings in, a CTE of its own for the page to read. `branchBits` adds
+ * `branches`, bit `i` set for each branch `i` the record matches, 0 for a record only a variant brings in.
  */
 function matchedCte(
   branches: FlatBranch[],
-  { scored = false, alias, tracks = false, trackFamily = false, records }: MatchOptions
+  { scored = false, alias, tracks = false, trackFamily = false, branchBits = false, records }: MatchOptions
 ): SQL {
   // One CTE per chain of words, shared by every branch and polarity that starts with the same chain.
   const links = new Map<string, SQL>();
@@ -795,7 +816,7 @@ function matchedCte(
 
   const similar: SQL[] = [];
   const grouped = scored && branches.some((b) => quotedNames(b.terms).length > 0);
-  const selects = branches.map(({ words, excluded, terms, substrings }) => {
+  const selects = branches.map(({ words, excluded, terms, substrings }, i) => {
     const onTracks = tracks ? terms.filter(readsTracks) : [];
     // A positive track term is its CTE alone; a negated quoted one still excludes by its names.
     const predicates = terms
@@ -820,7 +841,8 @@ function matchedCte(
       similar.push(recordsByVariant(test, [...predicates, ...inSets, ...exclusions, ...songExclusions]));
     }
     const where = conditions.length > 0 ? sql` WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
-    const group = grouped ? sql`, ${quotedGroup(terms, records)} AS name_group` : sql``;
+    const bit = branchBits ? sql`, ${sql.raw(String(1 << i))} AS branch` : sql``;
+    const group = sql`${grouped ? sql`, ${quotedGroup(terms, records)} AS name_group` : sql``}${bit}`;
     // The branch's CTEs, joined by id: a record holds all of them, and ranks by the weakest.
     const sources = held ? [held.name, ...termSets] : termSets;
     if (sources.length === 0) {
@@ -857,17 +879,18 @@ function matchedCte(
 
   const bestScores = scored ? sql`, MAX(exact_score) AS exact_score, MAX(album_score) AS album_score` : sql``;
   const bestGroup = grouped ? sql`, MIN(name_group) AS name_group` : sql``;
+  const allBranches = branchBits ? sql`, bit_or(branch) AS branches` : sql``;
   const matched =
     selects.length === 1
       ? selects[0]
-      : sql`SELECT id, MIN(level) AS level${bestScores}${bestGroup} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
+      : sql`SELECT id, MIN(level) AS level${bestScores}${bestGroup}${allBranches} FROM (${sql.join(selects, sql` UNION ALL `)}) AS branches GROUP BY id`;
   const words = ctes.map((cte) => sql`${cte}, `);
   const withMatched = sql`WITH ${sql.join(words, sql``)}matched AS MATERIALIZED (${matched})`;
   if (!alias) return withMatched;
 
   const exact = alias.whole === undefined ? undefined : recordsByVariant(variantIs(alias.whole), []);
   const sources = [...similar, ...(exact ? [sql`SELECT id FROM variant_exact`] : [])];
-  const noScores = sql`${scored ? sql`, 0, 0` : sql``}${grouped ? sql`, 3` : sql``}`;
+  const noScores = sql`${scored ? sql`, 0, 0` : sql``}${grouped ? sql`, 3` : sql``}${branchBits ? sql`, 0` : sql``}`;
   const union = sql.join(sources, sql` UNION `);
   return sql`${withMatched}${exact ? sql`, variant_exact AS MATERIALIZED (${exact})` : sql``}${
     trackFamily ? sql`, aliased AS MATERIALIZED (${union})` : sql``
@@ -880,28 +903,38 @@ function matchedCte(
 }
 
 /**
- * The first page's share of each family, `[names, aliases, tracks]`, from their counts. `exact`, the names that equal
- * the whole query (see {@link nameGroup}), take their places first. One place in ten is then kept for aliases and one
- * for tracks, so none under ten; when the exact names leave fewer than both, tracks get up to half, rounded down, and
- * aliases the rest. Places the names leave empty go to aliases, then tracks. The pages after the first hold the
- * remaining names, then the remaining aliases, then the remaining tracks.
+ * The first page's share of each family, `[names, aliases, tracks, oneSongs]`, from their counts. `exact`, the names
+ * that equal the whole query (see {@link nameGroup}), take their places first. One place in ten is then kept for aliases
+ * and one for songs, so none under ten; when the exact names leave fewer than both, songs get up to half, rounded down,
+ * and aliases the rest. The songs are `tracks`, the song matches, and `oneSongs`, those on one song (given with track
+ * levels on), which take the songs' places first. Places the names leave empty go to the one-song matches, then
+ * aliases, then tracks. The pages after the first hold the rest of each family in page order: names, one-song matches,
+ * aliases, tracks.
  */
 export function firstPageShares(
   pageSize: number,
   names: SQL,
   aliases: SQL,
   tracks: SQL,
-  exact: SQL = sql`0`
-): [SQL, SQL, SQL] {
+  exact: SQL = sql`0`,
+  oneSongs?: SQL
+): [SQL, SQL, SQL, SQL] {
   const size = sql`${pageSize}::int`;
   const reserve = sql`${Math.floor(pageSize / 10)}::int`;
   const left = sql`GREATEST(${size} - ${exact}, 0)`;
-  const aliasReserve = sql`LEAST(${reserve}, ${aliases}, ${left} - LEAST(${reserve}, ${tracks}, ${left} / 2))`;
-  const trackReserve = sql`LEAST(${reserve}, ${tracks}, ${left} - ${aliasReserve})`;
-  const nameShare = sql`LEAST(${names}, ${size} - ${aliasReserve} - ${trackReserve})`;
-  const aliasShare = sql`LEAST(${aliases}, ${size} - ${nameShare} - ${trackReserve})`;
-  const trackShare = sql`LEAST(${tracks}, ${size} - ${nameShare} - ${aliasShare})`;
-  return [nameShare, aliasShare, trackShare];
+  const songs = oneSongs ? sql`(${oneSongs} + ${tracks})` : tracks;
+  const aliasReserve = sql`LEAST(${reserve}, ${aliases}, ${left} - LEAST(${reserve}, ${songs}, ${left} / 2))`;
+  const songReserve = sql`LEAST(${reserve}, ${songs}, ${left} - ${aliasReserve})`;
+  const nameShare = sql`LEAST(${names}, ${size} - ${aliasReserve} - ${songReserve})`;
+  if (!oneSongs) {
+    const aliasShare = sql`LEAST(${aliases}, ${size} - ${nameShare} - ${songReserve})`;
+    const trackShare = sql`LEAST(${tracks}, ${size} - ${nameShare} - ${aliasShare})`;
+    return [nameShare, aliasShare, trackShare, sql`0`];
+  }
+  const oneShare = sql`LEAST(${oneSongs}, ${size} - ${nameShare} - ${aliasReserve})`;
+  const aliasShare = sql`LEAST(${aliases}, ${size} - ${nameShare} - GREATEST(${oneShare}, ${songReserve}))`;
+  const trackShare = sql`LEAST(${tracks}, ${size} - ${nameShare} - ${oneShare} - ${aliasShare})`;
+  return [nameShare, aliasShare, trackShare, oneShare];
 }
 
 /**
@@ -944,6 +977,30 @@ function variantHint({ minSimilarity, similar, whole }: AliasTexts): SQL {
 /** A page row's match: its level, NULL for an alias record, and whether a name or track matched at all. */
 type MatchedPageRow = { id: number; page_level: number | null; page_named?: boolean };
 
+/** The positive terms of a branch that songs answer: its words, then its `track:` and quoted terms. */
+function songTermsOf({ words, terms, substrings }: FlatBranch): (string | CatalogTerm)[] {
+  if (substrings) return [];
+  return [...words, ...terms.filter((t) => !t.negated && readsTracks(t))];
+}
+
+/** A song term as the one-song test compares it. A `track:` term is never held by a name. */
+function songTerm(term: string | CatalogTerm, records: AccentedRecords): SongTerm {
+  const tsquery = (query: string) => sql`to_tsquery('simple', ${foldedTerm(query)})`;
+  if (typeof term === 'string') {
+    return {
+      word: term,
+      query: tsquery(trackQuery(term)),
+      whole: tsquery(toTrackLexeme(term)),
+      inTitle: sql.join(nameTerms(term, records, true), sql` OR `),
+    };
+  }
+  const { value, exact } = term;
+  const inTitle = isNameTerm(term) ? termPredicate(term, records, TITLE_COLUMNS) : sql`FALSE`;
+  if (!exact) return { word: value, query: tsquery(trackQuery(value)), whole: tsquery(toTrackLexeme(value)), inTitle };
+  const phrase = phraseQuery(value);
+  return { word: apartAtPunctuation(value) || value, query: phrase, whole: phrase, inTitle };
+}
+
 /** A positive term that reads tracks, as the hints compare it. A `track:` term is never held by a name. */
 function termHint(term: CatalogTerm, records: AccentedRecords): HintTerm {
   const { value, exact } = term;
@@ -978,6 +1035,70 @@ function pageTrackHints(
   );
 }
 
+/** The families of a page with track levels on, in page order. */
+const [NAMES, ONE_SONG, ALIASES, OTHER_SONGS] = [0, 1, 2, 3];
+
+/** What the split of the song matches is made from. `ranked` holds each candidate's `page_side`, its family so far. */
+type SongSplit = {
+  branches: FlatBranch[];
+  records: AccentedRecords;
+  /** The order of a family that is not ordered by the level of a song. */
+  order: SQL;
+  /** How many one-song matches, at most, the page can use. It may read the `sizes` CTE. */
+  wanted: SQL;
+  /** How many rows of a family can reach the page. */
+  reach: number;
+};
+
+/**
+ * The CTEs that split the song matches of `ranked`, whose `page_side` is {@link OTHER_SONGS}, into the one-song matches
+ * and the rest, for a query some branch of which has two or more song terms. Each is a `candidates` row with
+ * `page_song`, its {@link oneSongLevel}.
+ *
+ * A materialized CTE is computed only as far as it is read, so each stream tests its records in the order their family
+ * takes them and stops when the page can use no more: `record4` and `record5` hold the matches on level 4 and 5, and a
+ * song can hold every word as a whole word only on level 4. Every match is read only when there are fewer one-song
+ * matches than the page can use, which is also the only time the other song matches are on the page. `aliased`, the
+ * matches a variant brings in too, are all tested, since each one that fails counts with the alias records instead.
+ */
+function songSplit({ branches, records, order, wanted, reach }: SongSplit) {
+  const terms = branches.map((b) => songTermsOf(b).map((term) => songTerm(term, records)));
+  const level = oneSongLevel(sql`c.page_id`, terms, sql`c.page_branches`);
+  const tested = (rows: SQL) => sql`SELECT c.*, song.level AS page_song FROM (${rows}) AS c
+      CROSS JOIN LATERAL (SELECT ${level} AS level OFFSET 0) AS song`;
+  const side = sql`page_side = ${sql.raw(String(OTHER_SONGS))}`;
+  const stream = (record: number) =>
+    tested(sql`SELECT * FROM ranked WHERE ${side} AND NOT page_aliased AND page_record = ${sql.raw(String(record))}
+      ORDER BY ${order}, page_id ASC OFFSET 0`);
+  const stillWanted = sql`${wanted} - (SELECT COUNT(*) FROM whole_songs)`;
+  // How many of the other matches the page can use: none once the one-song matches are all it can take.
+  const rest = sql`(SELECT CASE WHEN one_count >= ${wanted} THEN 0 ELSE ${reach}::int END FROM taken)`;
+  return {
+    /** Read by the counts, so it precedes `sizes`. */
+    aliased: sql`alias_songs AS MATERIALIZED (${tested(sql`SELECT * FROM ranked WHERE ${side} AND page_aliased`)})`,
+    /** The count of aliased matches that are on no one song. */
+    aliasRest: sql`(SELECT COUNT(*) FROM alias_songs WHERE page_song IS NULL)::int`,
+    /** Follows `sizes`. */
+    streams: sql`record4 AS MATERIALIZED (${stream(4)}),
+      record5 AS MATERIALIZED (${stream(5)}),
+      whole_songs AS MATERIALIZED (SELECT * FROM record4 WHERE page_song = 4 LIMIT ${wanted}),
+      one_songs AS MATERIALIZED (SELECT * FROM whole_songs
+        UNION ALL (SELECT * FROM record4 WHERE page_song = 5 LIMIT ${stillWanted})
+        UNION ALL (SELECT * FROM record5 WHERE page_song = 5 LIMIT ${stillWanted})
+        UNION ALL SELECT * FROM alias_songs WHERE page_song IS NOT NULL
+      ), taken AS (SELECT COUNT(*)::int AS one_count FROM one_songs)`,
+    /** The rows of each family, in family order. */
+    families: [
+      sql`SELECT *, NULL::int AS page_song FROM ranked WHERE page_side = ${sql.raw(String(NAMES))}`,
+      sql`SELECT * FROM one_songs`,
+      sql`SELECT *, NULL::int AS page_song FROM ranked WHERE page_side = ${sql.raw(String(ALIASES))}
+        UNION ALL SELECT * FROM alias_songs WHERE page_song IS NULL`,
+      sql`(SELECT * FROM record4 WHERE page_song IS NULL LIMIT ${rest})
+        UNION ALL (SELECT * FROM record5 WHERE page_song IS NULL LIMIT ${rest})`,
+    ].map((rows, of) => sql`(SELECT *, ${sql.raw(String(of))} AS page_family FROM (${rows}) AS members) AS family`),
+  };
+}
+
 /**
  * Answer a catalog query from `library`: filtered, then ordered by level and the requested sort within a level. A
  * `found` of 0, no name or track match, leaves it to the caller whether the fallbacks have anything to add.
@@ -988,9 +1109,9 @@ function pageTrackHints(
  *   `params.q` when the term limit cut the query.
  * @param alias Set when the alias family applies.
  * @returns The page's rows, each with its `page_level` (NULL for an alias match, on a track level or not) and, with
- *   more than one family, its `page_family` (0 for a name or an exact variant, 1 for an alias, 2 for a track); the
- *   count of every record; the count of name and track matches; and, with track levels on, the page's track hints by
- *   record id.
+ *   more than one family, its `page_family` (0 for a name or an exact variant; with track levels on, 1 for a one-song
+ *   match, 2 for an alias and 3 for another song match, and otherwise 1 for an alias); the count of every record; the
+ *   count of name and track matches; and, with track levels on, the page's track hints by record id.
  */
 export async function searchFlatFirst(
   branches: FlatBranch[],
@@ -1013,6 +1134,8 @@ export async function searchFlatFirst(
   const trackFamily =
     tracks &&
     branches.some((b) => (!b.substrings && b.words.length > 0) || b.terms.some((t) => !t.negated && readsTracks(t)));
+  // With one song term a branch, every song match is on one song, so no track list need be read to order them.
+  const songRead = trackFamily && branches.some((b) => songTermsOf(b).length > 1);
   // Without track levels every match is a name match, so `found` counts them.
   const namesApart = countNames && trackFamily;
   const families = variants !== undefined || trackFamily;
@@ -1053,13 +1176,16 @@ export async function searchFlatFirst(
     ? sql`(matched.level IS NULL OR matched.level > ${LAST_NAME_LEVEL_SQL})`
     : sql`matched.level IS NULL`;
   const aliasMember = sql`${library.id} IN (SELECT id FROM aliased)`;
-  // The family of a candidate, when there are several: 1 for an alias record, 2 for a track one.
+  // The family of a candidate, when there are several. A song match is a one-song match, unless its songs have to be
+  // read to tell, which {@link songSplit} does.
+  const aliasFamily = sql.raw(String(trackFamily ? ALIASES : 1));
+  const songFamily = sql.raw(String(songRead ? OTHER_SONGS : ONE_SONG));
   let family = !trackFamily
     ? sql`CASE WHEN matched.level IS NULL THEN 1 ELSE 0 END`
     : variants
-      ? sql`CASE WHEN matched.level IS NULL THEN 1 WHEN matched.level > ${LAST_NAME_LEVEL_SQL}
-          THEN CASE WHEN ${aliasMember} THEN 1 ELSE 2 END ELSE 0 END`
-      : sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 2 ELSE 0 END`;
+      ? sql`CASE WHEN matched.level IS NULL THEN ${aliasFamily} WHEN matched.level > ${LAST_NAME_LEVEL_SQL}
+          THEN ${songFamily} ELSE 0 END`
+      : sql`CASE WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN ${songFamily} ELSE 0 END`;
   // An alias match on a track level sorts with the other alias matches, which have no level.
   let pageLevel = sql`matched.level`;
   if (trackFamily && variants) {
@@ -1087,12 +1213,12 @@ export async function searchFlatFirst(
         // `IN`, which Postgres hashes: a join to a CTE it takes to be small is run once for every record.
         const isExact = sql`${library.id} IN (SELECT id FROM variant_exact)`;
         family = trackFamily
-          ? sql`CASE WHEN ${noName} AND ${isExact} THEN 0 WHEN ${noName} AND ${aliasMember} THEN 1
-              WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN 2 ELSE 0 END`
+          ? sql`CASE WHEN ${noName} AND ${isExact} THEN 0 WHEN matched.level IS NULL THEN ${aliasFamily}
+              WHEN matched.level > ${LAST_NAME_LEVEL_SQL} THEN ${songFamily} ELSE 0 END`
           : sql`CASE WHEN matched.level IS NULL AND NOT (${isExact}) THEN 1 ELSE 0 END`;
         // Exact records are among `aliased`, so they lose a track level as other alias matches do.
         const nameRank = trackFamily
-          ? sql`CASE WHEN ${family} = 1 THEN 3 ELSE ${group} END`
+          ? sql`CASE WHEN ${family} = ${aliasFamily} THEN 3 ELSE ${group} END`
           : sql`CASE WHEN ${family} = 0 THEN ${group} ELSE 3 END`;
         columns = sql`${nameRank} AS page_name_group,
           ${isExact} AS page_variant, ${columns}`;
@@ -1119,28 +1245,82 @@ export async function searchFlatFirst(
   const position = families ? sql`page_turn ASC, page_family ASC, page_rank ASC` : order;
   let page: SQL;
   if (families) {
-    const trackCount = trackFamily ? sql`track_count` : sql`0`;
-    const [nameShare, aliasShare, trackShare] = firstPageShares(
+    // A row on this page is among its family's first `reach`, so only those are sorted and ranked.
+    const reach = (params.page + 1) * params.limit;
+    const head = (
+      source: SQL,
+      by: SQL = order
+    ) => sql`(SELECT *, ROW_NUMBER() OVER (ORDER BY ${by}, page_id ASC) AS page_rank
+        FROM (SELECT * FROM ${source}
+          ORDER BY ${by}, page_id ASC LIMIT ${reach}) AS head)`;
+    const inFamily = (of: number) => sql`ranked WHERE page_family = ${sql.raw(String(of))}`;
+    const songOrder = (level: SQL) => sql`${lead}${level} ASC, ${keys}`;
+    // Below 3, the name equals the query; every such record is in the names family.
+    const exact = byName ? sql`exact_count` : undefined;
+    // The first page has room for no more one-song matches than it would hold if every song match were one.
+    const [, , , room] = firstPageShares(
       params.limit,
       sql`name_count`,
       sql`alias_count`,
-      trackCount,
-      // Below 3, the name equals the query; every such record is in the names family.
-      byName ? sql`exact_count` : undefined
+      sql`0`,
+      exact,
+      sql`song_count`
     );
-    // A row on this page is among its family's first `reach`, so only those are sorted and ranked.
-    const reach = (params.page + 1) * params.limit;
-    const head = (of: number) => sql`(SELECT *, ROW_NUMBER() OVER (ORDER BY ${order}, page_id ASC) AS page_rank
-        FROM (SELECT * FROM ranked WHERE page_family = ${sql.raw(String(of))}
-          ORDER BY ${order}, page_id ASC LIMIT ${reach}) AS head)`;
+    const split = songRead
+      ? songSplit({
+          branches,
+          records: accented,
+          order,
+          wanted: params.page === 0 ? sql`(SELECT ${room} FROM sizes)` : sql`${reach}::int`,
+          reach,
+        })
+      : undefined;
+    // `ranked` names a candidate's family `page_side` when the split has yet to settle it.
+    const side = split ? sql`page_side` : sql`page_family`;
+    const counted = (of: number) => sql`COUNT(*) FILTER (WHERE ${side} = ${sql.raw(String(of))})::int`;
+    const aliasCount = split ? sql`${counted(ALIASES)} + ${split.aliasRest}` : counted(trackFamily ? ALIASES : 1);
+    let songCount = sql``;
+    if (split) songCount = sql`${counted(OTHER_SONGS)} - ${split.aliasRest}`;
+    else if (trackFamily) songCount = counted(ONE_SONG);
+    const songColumns = split
+      ? sql`, ${variants ? aliasMember : sql`FALSE`} AS page_aliased${
+          branches.length > 1 ? sql`, matched.branches AS page_branches` : sql``
+        }`
+      : sql``;
+
+    const oneCount = split ? sql`one_count` : sql`song_count`;
+    const otherCount = split ? sql`song_count - one_count` : sql`0`;
+    const [nameShare, aliasShare, trackShare, oneShare] = firstPageShares(
+      params.limit,
+      sql`name_count`,
+      sql`alias_count`,
+      trackFamily ? otherCount : sql`0`,
+      exact,
+      trackFamily ? oneCount : undefined
+    );
+    const shares = trackFamily
+      ? sql` WHEN 1 THEN ${oneShare} WHEN 2 THEN ${aliasShare} ELSE ${trackShare}`
+      : sql` ELSE ${aliasShare}`;
+    let heads: SQL[];
+    if (split) {
+      const [names, ones, aliases, others] = split.families;
+      heads = [head(names), head(ones, songOrder(sql`page_song`)), head(aliases), head(others)];
+    } else if (trackFamily) {
+      // An aliased record has no `page_level`, so the song matches order by their own.
+      heads = [head(inFamily(NAMES)), head(inFamily(ONE_SONG), songOrder(sql`page_record`)), head(inFamily(ALIASES))];
+    } else {
+      heads = [head(inFamily(0)), head(inFamily(1))];
+    }
     page = sql`WITH ranked AS MATERIALIZED (
-        SELECT ${library.id} AS page_id, ${pageLevel} AS page_level, ${family} AS page_family,
-               matched.level IS NOT NULL AS page_named, ${namesApart ? sql`${isNamed} AS page_is_named, ` : sql``}${columns}
+        SELECT ${library.id} AS page_id, ${pageLevel} AS page_level, ${family} AS ${side},
+               matched.level IS NOT NULL AS page_named, ${namesApart ? sql`${isNamed} AS page_is_named, ` : sql``}${
+                 trackFamily ? sql`matched.level AS page_record, ` : sql``
+               }${columns}${songColumns}
         ${from(playsJoin)}
-      ), sizes AS (
+      )${split ? sql`, ${split.aliased}` : sql``}, sizes AS (
         SELECT COUNT(*) FILTER (WHERE page_named)::int AS found_count,
-               COUNT(*) FILTER (WHERE page_family = 0)::int AS name_count,
-               COUNT(*) FILTER (WHERE page_family = 1)::int AS alias_count${
+               ${counted(NAMES)} AS name_count,
+               ${aliasCount} AS alias_count${
                  byName
                    ? sql`,
                COUNT(*) FILTER (WHERE page_name_group < 3)::int AS exact_count`
@@ -1148,7 +1328,7 @@ export async function searchFlatFirst(
                }${
                  trackFamily
                    ? sql`,
-               COUNT(*) FILTER (WHERE page_family = 2)::int AS track_count`
+               ${songCount} AS song_count`
                    : sql``
                }${
                  namesApart
@@ -1157,15 +1337,13 @@ export async function searchFlatFirst(
                    : sql``
                }
         FROM ranked
-      )
-      SELECT heads.*, CASE WHEN page_rank <= CASE page_family WHEN 0 THEN ${nameShare}${
-        trackFamily ? sql` WHEN 1 THEN ${aliasShare} ELSE ${trackShare}` : sql` ELSE ${aliasShare}`
-      } END
+      )${split ? sql`, ${split.streams}` : sql``}
+      SELECT heads.*, CASE WHEN page_rank <= CASE page_family WHEN 0 THEN ${nameShare}${shares} END
         THEN 0 ELSE 1 END AS page_turn,
-        name_count + alias_count${trackFamily ? sql` + track_count` : sql``} AS page_total, found_count AS page_found${
+        name_count + alias_count${trackFamily ? sql` + song_count` : sql``} AS page_total, found_count AS page_found${
           namesApart ? sql`, named_count AS page_names` : sql``
         }
-      FROM (${head(0)} UNION ALL ${head(1)}${trackFamily ? sql` UNION ALL ${head(2)}` : sql``}) AS heads CROSS JOIN sizes`;
+      FROM (${sql.join(heads, sql` UNION ALL `)}) AS heads CROSS JOIN sizes${split ? sql` CROSS JOIN taken` : sql``}`;
   } else {
     // With one family every record is a name or track match.
     page = sql`SELECT ${library.id} AS page_id, matched.level AS page_level,
@@ -1174,7 +1352,14 @@ export async function searchFlatFirst(
   }
 
   const dataQuery = sql`
-    ${matchedCte(branches, { scored: sort === 'relevance', alias: variants, tracks, trackFamily, records: accented })}, page AS (
+    ${matchedCte(branches, {
+      scored: sort === 'relevance',
+      alias: variants,
+      tracks,
+      trackFamily,
+      branchBits: songRead && branches.length > 1,
+      records: accented,
+    })}, page AS (
       ${page}
       ORDER BY ${position}, page_id ASC
       LIMIT ${params.limit} OFFSET ${params.page * params.limit}

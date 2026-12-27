@@ -121,9 +121,9 @@ const TRACK_PARITY = [
   ['a track title alone', 'qzvim reprise', ['nameAndTrack'], []],
   ['a match by name ahead of a match by track', 'qzvim', ['nameAndTrack', 'trackOnly'], ['nameAndTrack']],
   [
-    'the first page keeps places for a variant and a track',
+    'the first page keeps places for a variant and a track, the one-song match ahead of the variant',
     'brindle',
-    [...brindleNames(8), 'brindleAlias', 'brindleTrack0'],
+    [...brindleNames(8), 'brindleTrack0', 'brindleAlias'],
     [...brindleNames(9), 'brindleAlias'],
     { n: 10 },
   ],
