@@ -5,8 +5,8 @@ import { WXYCRoles, type WXYCRole } from './auth.roles';
 // via /device/token live for 12h, long enough to cover a longest-possible
 // double DJ shift but bounded so a forgotten control-room login doesn't
 // linger indefinitely. The plugin's createSession call uses the global
-// session.expiresIn default; the auth.definition.ts after-hook clamps
-// device-auth sessions to this constant without affecting password sign-in.
+// session.expiresIn default; stampDeviceSessionOnCreate replaces it on
+// device-auth sessions without affecting password sign-in.
 export const DEVICE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
 /** The better-auth route that mints a QR sign-in session. Both session hooks key on it. */
@@ -49,42 +49,21 @@ export async function applyDeviceApproveRoleGate(
 }
 
 /**
- * Clamp the just-created device-auth session to DEVICE_SESSION_TTL_MS.
- * Exported so the unit test can exercise the math without standing up the
- * better-auth middleware. The plugin's /device/token route calls
- * `internalAdapter.createSession(user.id)` with the global session.expiresIn
- * default (7 days for cookie sessions) and returns `{ access_token,
- * token_type, expires_in, scope }`. We update the persisted row's
- * `expiresAt` and mutate the response body's `expires_in` so the browser
- * and the DB agree.
+ * Make the session /device/token is creating a QR session: it expires in DEVICE_SESSION_TTL_MS (ADR 0008), that same
+ * instant is its hard cap against rolling refresh, and it is capped at DJ whatever the approver's role (BS#3857). Fed by
+ * `databaseHooks.session.create.before`, so all three are part of the row's insert and no QR session can exist without
+ * them. A new session field here must also be declared in `session.additionalFields`, or better-auth drops it.
  */
-export async function applyDeviceTokenSessionTtl(
-  sessionToken: string,
-  responseBody: { expires_in?: number; [k: string]: unknown },
-  now: Date,
-  updateSessionExpiry: (token: string, expiresAt: Date, deviceFlowExpiresAt: Date) => Promise<void>
-): Promise<void> {
-  const expiresAt = new Date(now.getTime() + DEVICE_SESSION_TTL_MS);
-  // deviceFlowExpiresAt is the hard cap the update-hook enforces. We write
-  // both fields on the same UPDATE so the row is consistent from the
-  // moment /device/token returns.
-  await updateSessionExpiry(sessionToken, expiresAt, expiresAt);
-  responseBody.expires_in = DEVICE_SESSION_TTL_MS / 1000;
-}
-
-/**
- * Cap a session that /device/token is creating at DJ (BS#3857), whatever the
- * approver's role. Fed by `databaseHooks.session.create.before`, so the ceiling
- * is part of the row's insert and no QR session can exist without it.
- */
-export function stampRoleCeilingOnDeviceSession(
+export function stampDeviceSessionOnCreate(
   data: Record<string, unknown>,
-  ctx: { path?: string } | null | undefined
+  ctx: { path?: string } | null | undefined,
+  now: Date = new Date()
 ): { data: Record<string, unknown> } | undefined {
   if (ctx?.path !== DEVICE_TOKEN_PATH) {
     return undefined;
   }
-  return { data: { ...data, roleCeiling: DEVICE_SESSION_ROLE_CEILING } };
+  const expiresAt = new Date(now.getTime() + DEVICE_SESSION_TTL_MS);
+  return { data: { ...data, expiresAt, deviceFlowExpiresAt: expiresAt, roleCeiling: DEVICE_SESSION_ROLE_CEILING } };
 }
 
 /**

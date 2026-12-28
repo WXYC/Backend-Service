@@ -273,23 +273,32 @@ describe('QR device-authorization (ADR 0008)', () => {
     expect(sessionCookie).toMatch(/^(?:__Secure-)?better-auth\.session_token=.+/);
     expect(sessionCookie).toMatch(/Max-Age=43200\b/i);
 
-    // Persisted session's expiresAt AND device_flow_expires_at should both
-    // match — the row is written in a single UPDATE by the after-hook.
-    const rows = await sql.unsafe(`SELECT expires_at, device_flow_expires_at FROM auth_session WHERE token = $1`, [
-      tokenBody.access_token,
-    ]);
+    // The row carries all three from its INSERT (session.create.before), so
+    // they are there as soon as /device/token returns.
+    const rows = await sql.unsafe(
+      `SELECT expires_at, device_flow_expires_at, role_ceiling FROM auth_session WHERE token = $1`,
+      [tokenBody.access_token]
+    );
     expect(rows).toHaveLength(1);
+    expect(rows[0].role_ceiling).toBe('dj');
     const expiresAtMs = new Date(rows[0].expires_at).getTime();
     const deviceFlowMs = new Date(rows[0].device_flow_expires_at).getTime();
     const targetMs = t0 + 12 * 60 * 60 * 1000;
-    // Allow ±15s slack to absorb the post-handler clock drift between
-    // route-level createSession and our after-hook's `new Date()`.
+    // Allow ±15s slack for the request round-trip between t0 and the insert.
     expect(expiresAtMs).toBeGreaterThan(targetMs - 15_000);
     expect(expiresAtMs).toBeLessThan(targetMs + 15_000);
     // device_flow_expires_at IS the cap — if it drifts from expires_at at
     // mint time, we'd let the very first refresh legitimately extend past
     // the ADR's ceiling.
     expect(deviceFlowMs).toBe(expiresAtMs);
+
+    // The hard cap is a server-side field: /get-session does not return it.
+    const sessionRes = await fetch(`${authBaseUrl}/get-session`, {
+      headers: { Authorization: `Bearer ${tokenBody.access_token}` },
+    });
+    const { session } = await sessionRes.json();
+    expect(session.roleCeiling).toBe('dj');
+    expect(session).not.toHaveProperty('deviceFlowExpiresAt');
 
     // Clean up the session row so we don't leak across specs.
     await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [tokenBody.access_token]);
@@ -820,6 +829,22 @@ describe('QR device-authorization (ADR 0008)', () => {
       const [row] = await sql.unsafe(`SELECT expires_at FROM auth_session WHERE token = $1`, [earlier]);
       expect(new Date(row.expires_at).getTime()).toBe(expiresAt.getTime());
     });
+  });
+
+  test('POST /update-session cannot write the device-flow cap', async () => {
+    const cookie = await signIn(authBaseUrl, 'test_dj1');
+    const token = tokenFromCookie(cookie);
+
+    const res = await fetch(`${authBaseUrl}/update-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: new URL(authBaseUrl).origin, Cookie: cookie },
+      body: JSON.stringify({ deviceFlowExpiresAt: new Date(Date.now() + 60_000).toISOString() }),
+    });
+
+    expect(res.status).toBe(400);
+    const [row] = await sql.unsafe(`SELECT device_flow_expires_at FROM auth_session WHERE token = $1`, [token]);
+    expect(row.device_flow_expires_at).toBeNull();
+    await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [token]);
   });
 
   test('rolling refresh: /get-session cannot walk a 12h device-flow session past its cap (B3)', async () => {
