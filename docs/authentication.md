@@ -143,6 +143,8 @@ Endpoint and bootstrap list moved verbatim out of `CLAUDE.md`.
 
 `auth_session.role_ceiling` (`varchar(32)`, nullable) is the most a session may do. It is `'dj'` on every session `POST /auth/device/token` creates, DJs' and station managers' alike, and `NULL` (no ceiling) on every other session, including password and emailed-code sign-ins. It is enforced by the JWT cap (BS#3858) and the route guard (BS#3859), and the step-up revocation below (BS#3862) also reads it.
 
+Whether a session is capped is decided in one place, `isRoleCeilingSet` and its session form `isRoleCappedSession` (`auth.roles.ts`, exported from `@wxyc/authentication`): any ceiling but `null` or `undefined` counts, the empty string included. Use them rather than comparing `roleCeiling` yourself. The value written is `DEVICE_SESSION_ROLE_CEILING` (`device-authorization.ts`).
+
 **What it does to the JWT (BS#3858).** `definePayload` passes the session's ceiling to `buildJwtPayload`, so both mint points (`GET /auth/token` and the `set-auth-jwt` header on `/auth/get-session`) are covered. Under any ceiling:
 
 - `role` is the final role clamped by `clampRoleToCeiling` (`auth.roles.ts`): the lower of the two on `member < dj < musicDirector < stationManager`, and `member` when either is missing or unrecognised. A station manager's or music director's QR session is therefore minted as `dj`.

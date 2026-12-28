@@ -590,7 +590,9 @@ describe('requirePermissions middleware', () => {
     // The second layer: a mint path that forgot to empty `capabilities` still admits nobody by capability.
     it.each([
       ['refuses', { roleCeiling: 'dj' }, 403],
+      ['refuses, with an empty-string ceiling,', { roleCeiling: '' }, 403],
       ['admits, without roleCeiling,', {}, undefined],
+      ['admits, with a null ceiling,', { roleCeiling: null }, undefined],
     ])('%s the same token on a capability route', async (_verb, claim, status) => {
       mockJwtPayload({ role: 'dj', capabilities: ['archive_admin'], ...claim });
       const { req, res, next } = createMocks('Bearer valid-token');

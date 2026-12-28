@@ -16,7 +16,6 @@ const reporter = useSpyReporter();
 import { auth } from '../../mocks/authentication.mock';
 import {
   dropLoginPromptCookie,
-  isRoleCappedSession,
   refuseRoleCappedRoutes,
   refuseRoleCappedSession,
   RESOLVED_SESSION_LOCAL,
@@ -96,20 +95,6 @@ const OPEN: [string, string][] = [
   ['POST', '/auth/device/approve'],
   ['POST', '/auth/oauth2/token'],
 ];
-
-describe('isRoleCappedSession', () => {
-  it.each([
-    ['a dj ceiling', { roleCeiling: 'dj' }, true],
-    ['any other ceiling', { roleCeiling: 'member' }, true],
-    ['an empty-string ceiling', { roleCeiling: '' }, true],
-    ['a null ceiling', { roleCeiling: null }, false],
-    ['no ceiling field', {}, false],
-    ['no session', null, false],
-    ['an undefined session', undefined, false],
-  ])('%s → %s', (_label, session, expected) => {
-    expect(isRoleCappedSession(session)).toBe(expected);
-  });
-});
 
 describe('role-capped session guard', () => {
   let server: http.Server;

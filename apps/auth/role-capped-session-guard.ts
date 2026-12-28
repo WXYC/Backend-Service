@@ -8,7 +8,7 @@
  */
 import type { NextFunction, Request, Response } from 'express';
 import { fromNodeHeaders } from 'better-auth/node';
-import { auth } from '@wxyc/authentication';
+import { auth, isRoleCappedSession } from '@wxyc/authentication';
 import { getErrorReporter } from '@wxyc/observability';
 
 const REFUSAL = {
@@ -55,11 +55,6 @@ const REFUSED_ROUTES: ReadonlySet<string> = new Set([
   '/unlink-account',
   '/update-session',
 ]);
-
-/** True whenever the session has a ceiling, whatever it is. */
-export function isRoleCappedSession(session: { roleCeiling?: string | null } | null | undefined): boolean {
-  return session?.roleCeiling != null;
-}
 
 /**
  * 403 for a capped session, by cookie or bearer alike; uncapped sessions and anonymous callers pass through to the
