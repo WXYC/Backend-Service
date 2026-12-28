@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { deviceSessionAuthOptions } from '../../../shared/authentication/src/device-session-options';
 
 // Without an explicit session config, better-auth defaults to
 // expiresIn = 7 days, updateAge = 1 day. Sessions only stay alive while the
@@ -31,18 +32,13 @@ describe('auth.definition.ts session configuration', () => {
     source = fs.readFileSync(authDefPath, 'utf-8');
   });
 
-  it('defines a top-level session block (distinct from the schema mapping)', () => {
-    expect(source).toMatch(/session:\s*\{[\s\S]*?expiresIn/);
+  it('takes its session settings from deviceSessionAuthOptions', () => {
+    expect(source).toMatch(/session:\s*\{\s*\.\.\.deviceSession\.session,/);
   });
 
   it('sets expiresIn to at least 30 days', () => {
-    const match = source.match(/session:\s*\{[\s\S]*?expiresIn:\s*([0-9*\s_]+?)[,\n}]/);
-    if (match === null) {
-      throw new Error('session.expiresIn not found in auth.definition.ts');
-    }
-    const seconds = evalMultiplication(match[1]);
-    const minimumSeconds = 30 * 24 * 60 * 60;
-    expect(seconds).toBeGreaterThanOrEqual(minimumSeconds);
+    const { session } = deviceSessionAuthOptions({ readDeviceFlowCap: () => Promise.resolve(null), onError: () => {} });
+    expect(session.expiresIn).toBeGreaterThanOrEqual(30 * 24 * 60 * 60);
   });
 
   it('sets updateAge to no more than 1 day so renewal happens daily on use', () => {
