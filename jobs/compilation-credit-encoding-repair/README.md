@@ -30,19 +30,32 @@ The table allows one row per `(library_id, artist_name, track_title)`, with a NU
 
 - `delete`: the record already has a **twin**. A twin is another row on the same `library_id`, itself needing no certain repair, that stores exactly the repaired `artist_name` and `track_title` at the same `track_position` (NULL equals NULL for both).
 - `update_would_collide`: also deleted. The repaired text is already taken on that record, either by a row at another position or by another damaged row that will be rewritten to it (the lowest id is the one rewritten).
-- `update`: nothing on the record holds the repaired text, so the row is rewritten in place.
-- `needs_review`: never written. The manifest shows what the reversal would be.
-- `unrepairable`: never written.
+- `update`: nothing on the record holds the repaired text and every damaged field of the row is repaired, so the row is rewritten in place.
+- `needs_review`: never written and never deleted. The manifest shows what the reversal would be.
+- `unrepairable`: nothing in the row can be reversed, or a field was damaged twice. Never written.
 
-`--expect-deletes` is the total of `delete` and `update_would_collide`. When one field of a row reverses and the other is unrepairable (not damaged twice), the row is repaired or deleted on the first, the other stays as stored, and the manifest names it in `unrepairable_fields`. When one field is certain and the other is not, the row is deleted if a clean twin holds either the full reversal or the certain field beside the other as stored, and otherwise needs a person as a whole.
+`--expect-deletes` is the total of `delete` and `update_would_collide`.
+
+A row is never rewritten in part. It is `needs_review` as a whole when no row holds its exact repaired text and any of these applies:
+
+- one field reverses and the other does not (`unrepairable_fields` names the other);
+- a field reverses but not certainly (`uncertain_fields` names it);
+- a repaired row would be written with leading or trailing whitespace, a no-break space included, in either field;
+- a clean row on the same record holds the same text apart from such whitespace (`twin_id` names that row).
+
+A twin must hold the repaired text exactly, so a field that does not reverse has to be identical in both rows for the damaged one to be deleted. When one field is certain and the other is not, a clean twin holding either the full reversal or the certain field beside the other as stored is enough.
 
 ## The manifest
 
-One JSON object per line for every row in the plan, those never written included: the action, the stored row with all its columns, the repaired text, and the twin's id and position. It is the backup of the before-state. It goes to `--manifest <path>`, or to stdout in a dry run without that flag. The job never overwrites an existing file, and `--execute` saves the manifest before it writes anything.
+One JSON object per line for every row in the plan, those never written included: the action, the stored row with all its columns, the repaired text, the twin's id and position, and the names of the unrepairable and uncertain fields. It is the backup of the before-state. It goes to `--manifest <path>`, or to stdout in a dry run without that flag. The job never overwrites an existing file, and `--execute` saves the manifest before it writes anything.
 
 ## Reviewing the manifest
 
 Do this on the dry run's manifest, before `--execute`.
+
+Compare each `update` row and each `needs_review` row with the other rows of its record (`library_id`). A clean copy of the same credit can be there and still not be a twin, for instance when the damaged copy also lost a byte.
+
+The counts will not match those in BS#1996. The issue's count looked only for `Ã` and `Â`, while the job also finds damaged Greek, Cyrillic, Japanese and typographic punctuation.
 
 - `needs_review` rows: compare `repaired_artist_name` and `repaired_track_title` with the stored values. Fix real damage by hand. Leave correct text alone.
 - Some strings read the same as correct text and as damage, so no rule can tell them apart: an accented capital (`Ã`, `Ä`, `Å`) directly before curly punctuation. `AMANHÃ…` is also how `AMANHÅ` looks once damaged, and `BLÅ’S` how `BLŒS` does. The job writes these only where a clean twin exists.
@@ -70,9 +83,11 @@ docker run --rm --env-file .env -v "$PWD/repair:/out" <image> --manifest /out/pl
 # 2. Execute, with the two counts the dry run printed.
 docker run --rm --env-file .env -v "$PWD/repair:/out" <image> --execute --expect-deletes <deletes> --expect-updates <updates> --manifest /out/before.jsonl 2>&1 | tee repair/execute.log
 
-# 3. Dry run again. Expect 0 to delete, 0 to update, and only the needs-a-person and unrepairable rows.
+# 3. Dry run again. Expect 0 to update. A few rows can show as deletes: see below.
 docker run --rm --env-file .env -v "$PWD/repair:/out" <image> --manifest /out/after.jsonl 2>&1 | tee repair/after.log
 ```
+
+The dry run in step 3 can plan a few deletes. A row rewritten in step 2 is clean from then on, so it can be the exact twin of a row that step 2 only reported. Review those like the first run's before executing again, with a new manifest path so `before.jsonl` is kept.
 
 Copy `repair/` off the host and keep it: `before.jsonl` is the only copy of the deleted rows.
 

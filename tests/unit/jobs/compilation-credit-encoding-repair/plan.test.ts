@@ -25,6 +25,12 @@ const row = (id: number, overrides: Partial<CreditRow> = {}): CreditRow => ({
 const clean = { artist_name: 'Nilüfer Yanya', track_title: 'Eternità' };
 const damaged = { artist_name: 'NilÃ¼fer Yanya', track_title: 'EternitÃ\u00a0' };
 
+/** Its title lost a byte, so the artist reverses and the title does not. */
+const halfLost = { artist_name: 'NilÃ¼fer Yanya', track_title: 'EternitÃ' };
+
+/** Repairs to a title with a leading no-break space. */
+const padded = { artist_name: 'Nilüfer Yanya', track_title: 'Â\u00a0EternitÃ\u00a0' };
+
 const actions = (rows: CreditRow[]) => planRepair(rows).map((p) => [p.row.id, p.action, p.twin_id]);
 
 describe('planRepair', () => {
@@ -127,19 +133,87 @@ describe('planRepair', () => {
       [row(1, { artist_name: 'NilÃ¼fer Yanya', track_title: 'WaÃ…â€šÃ„â„¢sa' })],
       [[1, 'unrepairable', null]],
     ],
+    [
+      'a repairable artist beside a lost title, whose clean twin differs in that title',
+      [row(1, clean), row(2, halfLost)],
+      [[2, 'needs_review', null]],
+    ],
+    ['a repairable artist beside a lost title, with no other row', [row(2, halfLost)], [[2, 'needs_review', null]]],
+    [
+      'a repairable artist beside a title that a clean twin holds exactly',
+      [
+        row(1, { ...clean, track_title: 'Insomnia (Âme Remix)' }),
+        row(2, { ...damaged, track_title: 'Insomnia (Âme Remix)' }),
+      ],
+      [
+        [1, 'unrepairable', null],
+        [2, 'delete', 1],
+      ],
+    ],
+    [
+      'a half-repairable row whose text another damaged row is being rewritten to',
+      [
+        row(2, { ...damaged, track_title: 'Insomnia (Ã‚me Remix)' }),
+        row(3, { ...damaged, track_title: 'Insomnia (Âme Remix)' }),
+      ],
+      [
+        [2, 'update', null],
+        [3, 'needs_review', null],
+      ],
+    ],
+    [
+      'a repair with a leading no-break space beside its clean twin',
+      [row(1, clean), row(2, padded)],
+      [[2, 'needs_review', 1]],
+    ],
+    [
+      'a repair beside a clean twin that has a trailing space',
+      [row(1, { ...clean, track_title: 'Eternità ' }), row(2, damaged)],
+      [[2, 'needs_review', 1]],
+    ],
+    [
+      'a repair beside a near twin at another position',
+      [row(1, { ...clean, artist_name: '\u00a0Nilüfer Yanya', track_position: '7' }), row(2, damaged)],
+      [[2, 'needs_review', 1]],
+    ],
+    ['a repair with a leading no-break space and no twin', [row(2, padded)], [[2, 'needs_review', null]]],
+    [
+      'a repair that would keep a trailing space in the other field',
+      [row(2, { artist_name: 'NilÃ¼fer Yanya', track_title: 'Eternità ' })],
+      [[2, 'needs_review', null]],
+    ],
+    [
+      'two damaged rows that both repair to padded text',
+      [row(2, padded), row(3, { ...padded, artist_name: 'NilÃ¼fer Yanya' })],
+      [
+        [2, 'needs_review', null],
+        [3, 'needs_review', null],
+      ],
+    ],
+    [
+      'a padded repair that a clean row holds exactly',
+      [row(1, { ...clean, track_title: '\u00a0Eternità' }), row(2, padded)],
+      [[2, 'delete', 1]],
+    ],
   ])('classifies %s', (_label, rows, expected) => {
     expect(actions(rows)).toEqual(expected);
   });
 
-  it('repairs one field and keeps a field it cannot repair as stored', () => {
-    const [planned] = planRepair([row(2, { artist_name: 'NilÃ¼fer Yanya', track_title: 'Insomnia (Âme Remix)' })]);
+  it.each<[string, CreditRow, object]>([
+    [
+      'cannot be repaired',
+      row(2, { artist_name: 'NilÃ¼fer Yanya', track_title: 'Insomnia (Âme Remix)' }),
+      { unrepairable_fields: ['track_title'], uncertain_fields: [] },
+    ],
+    [
+      'is uncertain',
+      row(2, { artist_name: 'NilÃ¼fer Yanya', track_title: 'CHEZ JOSÉ’S' }),
+      { unrepairable_fields: [], uncertain_fields: ['track_title'] },
+    ],
+  ])('reports the whole row when one field %s, naming the field', (_label, stored, fields) => {
+    const [planned] = planRepair([stored]);
 
-    expect(planned).toMatchObject({
-      action: 'update',
-      repaired_artist_name: 'Nilüfer Yanya',
-      repaired_track_title: 'Insomnia (Âme Remix)',
-      unrepairable_fields: ['track_title'],
-    });
+    expect(planned).toMatchObject({ action: 'needs_review', repaired_artist_name: 'Nilüfer Yanya', ...fields });
   });
 
   it('counts collisions as deletes', () => {
@@ -181,6 +255,7 @@ describe('planRepair', () => {
       repaired_artist_name: 'Nilüfer Yanya',
       repaired_track_title: 'Eternità',
       unrepairable_fields: [],
+      uncertain_fields: [],
     });
   });
 });
