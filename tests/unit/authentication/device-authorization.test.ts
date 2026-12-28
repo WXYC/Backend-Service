@@ -12,6 +12,7 @@ import {
   capSessionUpdateAgainstDeviceFlow,
   revokeSteppedUpDeviceSession,
   stampDeviceSessionOnCreate,
+  type SessionCreateContext,
 } from '../../../shared/authentication/src/device-authorization';
 
 describe('applyDeviceApproveRoleGate', () => {
@@ -117,8 +118,8 @@ describe('stampDeviceSessionOnCreate', () => {
     path,
     context: { session: { session: { token: 'caller-token', roleCeiling } } },
   });
-  const stamp = (input: Parameters<typeof stampDeviceSessionOnCreate>[0], ctx: unknown) =>
-    stampDeviceSessionOnCreate(input, ctx as Parameters<typeof stampDeviceSessionOnCreate>[1], readCap, onError, now);
+  const stamp = (input: Record<string, unknown>, ctx: SessionCreateContext | null | undefined) =>
+    stampDeviceSessionOnCreate(input, ctx, readCap, onError, now);
 
   beforeEach(() => {
     readCap = jest.fn(() => Promise.resolve(expiresAt));
