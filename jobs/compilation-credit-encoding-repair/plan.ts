@@ -9,7 +9,11 @@
  * - `update_would_collide`: deleted too. The repaired key is taken, but not by a twin: the row holding it is at another
  *   position, or it is another damaged row that will be rewritten to the same key (the lowest id is the one rewritten).
  * - `update`: nothing on the record holds the repaired key, so the row is rewritten in place.
- * - `unrepairable`: it carries a damage signature that cannot be reversed with confidence. Reported only.
+ * - `needs_review`: it reverses, but the stored text may be correct and no row holds the reversal. A person decides.
+ * - `unrepairable`: it carries a damage signature that cannot be reversed, or a field damaged twice. Reported only.
+ *
+ * A row already holding the repaired key is evidence of its own, so it also settles a reversal the text alone leaves
+ * open (`repair.ts`).
  */
 
 import { repairText } from './repair.js';
@@ -26,7 +30,7 @@ export interface CreditRow {
   track_artist_link_method: string | null;
 }
 
-export type Action = 'delete' | 'update' | 'update_would_collide' | 'unrepairable';
+export type Action = 'delete' | 'update' | 'update_would_collide' | 'needs_review' | 'unrepairable';
 
 export type TextField = 'artist_name' | 'track_title';
 
@@ -36,10 +40,10 @@ export interface PlannedRow {
   row: CreditRow;
   repaired_artist_name: string;
   repaired_track_title: string | null;
-  /** The row that holds, or will hold, the repaired key; null for `update` and `unrepairable`. */
+  /** The row that holds, or will hold, the repaired key; null for `update`, `needs_review` and `unrepairable`. */
   twin_id: number | null;
   twin_track_position: string | null;
-  /** Fields carrying a signature that could not be reversed. They are left as stored. */
+  /** Fields that could not be reversed, or were damaged twice. They are left as stored. */
   unrepairable_fields: TextField[];
 }
 
@@ -52,25 +56,41 @@ export type PlanCounts = Record<Action, number> & {
 
 const keyOf = (libraryId: number, artist: string, title: string | null) => JSON.stringify([libraryId, artist, title]);
 
-/** Repair both text fields of one row, keeping as stored whatever is clean or unrepairable. */
+/** The two text columns, as stored or as repaired. */
+type CreditText = Pick<CreditRow, 'artist_name' | 'track_title'>;
+
+/**
+ * Reverse both text fields of one row. `full` takes every reversal and `sure` only the certain ones; a field that cannot
+ * be reversed is kept as stored in both. A row holding a field damaged twice is kept as stored whole.
+ */
 function repairRow(row: CreditRow) {
   const unrepairable: TextField[] = [];
-  let changed = false;
-  const repaired = (field: TextField, stored: string): string => {
+  let twiceDamaged = false;
+  const reverse = (field: TextField, stored: string) => {
     const result = repairText(stored);
-    if (result.status === 'unrepairable') unrepairable.push(field);
-    if (result.status !== 'repaired') return stored;
-    changed = true;
-    return result.value;
+    if (result.status === 'unrepairable' || result.status === 'twice_damaged') {
+      unrepairable.push(field);
+      twiceDamaged ||= result.status === 'twice_damaged';
+    }
+    return result.status === 'repaired'
+      ? { full: result.value, sure: result.certain ? result.value : stored }
+      : { full: stored, sure: stored };
   };
+  const stored: CreditText = { artist_name: row.artist_name, track_title: row.track_title };
+  const artist = reverse('artist_name', row.artist_name);
+  const title = row.track_title === null ? { full: null, sure: null } : reverse('track_title', row.track_title);
   return {
     row,
-    repaired_artist_name: repaired('artist_name', row.artist_name),
-    repaired_track_title: row.track_title === null ? null : repaired('track_title', row.track_title),
+    full: twiceDamaged ? stored : { artist_name: artist.full, track_title: title.full },
+    sure: twiceDamaged ? stored : { artist_name: artist.sure, track_title: title.sure },
     unrepairable_fields: unrepairable,
-    changed,
   };
 }
+
+/** The unique key `row` would hold with `text` in it. */
+const keyWith = (row: CreditRow, text: CreditText) => keyOf(row.library_id, text.artist_name, text.track_title);
+
+const changes = (row: CreditRow, text: CreditText) => keyWith(row, text) !== keyWith(row, row);
 
 /**
  * Plan the repair of `rows`, which must hold every row of each `library_id` it names, since a twin is looked for among
@@ -79,45 +99,59 @@ function repairRow(row: CreditRow) {
 export function planRepair(rows: CreditRow[]): PlannedRow[] {
   const repairs = [...rows].sort((a, b) => a.id - b.id).map(repairRow);
 
+  // A twin is looked for among the rows with no certain reversal of their own.
   const holders = new Map<string, CreditRow>();
-  for (const { row, changed } of repairs) {
-    if (!changed) holders.set(keyOf(row.library_id, row.artist_name, row.track_title), row);
+  for (const { row, sure } of repairs) {
+    if (!changes(row, sure)) {
+      holders.set(keyWith(row, row), row);
+    }
   }
 
   const rewritten = new Map<string, CreditRow>();
   const plan: PlannedRow[] = [];
-  for (const { changed, ...repair } of repairs) {
-    const { row, repaired_artist_name, repaired_track_title, unrepairable_fields } = repair;
-    const planned = (action: Action, twin?: CreditRow) =>
+  for (const { row, full, sure, unrepairable_fields } of repairs) {
+    const planned = (action: Action, text: CreditText, twin?: CreditRow) =>
       plan.push({
-        ...repair,
+        row,
         action,
+        repaired_artist_name: text.artist_name,
+        repaired_track_title: text.track_title,
+        unrepairable_fields,
         twin_id: twin?.id ?? null,
         twin_track_position: twin?.track_position ?? null,
       });
 
-    if (!changed) {
-      if (unrepairable_fields.length > 0) planned('unrepairable');
+    if (!changes(row, full)) {
+      if (unrepairable_fields.length > 0) {
+        planned('unrepairable', full);
+      }
       continue;
     }
-    const key = keyOf(row.library_id, repaired_artist_name, repaired_track_title);
-    const holder = holders.get(key);
-    const earlier = rewritten.get(key);
-    if (holder) {
-      planned(holder.track_position === row.track_position ? 'delete' : 'update_would_collide', holder);
-    } else if (earlier) {
-      planned('update_would_collide', earlier);
+    // `full` comes first: a row holding only the certain repair may then itself be one that is being deleted.
+    const twinned = [full, sure].find((text) => changes(row, text) && holders.has(keyWith(row, text)));
+    if (twinned) {
+      const holder = holders.get(keyWith(row, twinned))!;
+      planned(holder.track_position === row.track_position ? 'delete' : 'update_would_collide', twinned, holder);
+    } else if (keyWith(row, full) !== keyWith(row, sure)) {
+      planned('needs_review', full);
     } else {
-      rewritten.set(key, row);
-      planned('update');
+      const earlier = rewritten.get(keyWith(row, full));
+      if (earlier) {
+        planned('update_would_collide', full, earlier);
+      } else {
+        rewritten.set(keyWith(row, full), row);
+        planned('update', full);
+      }
     }
   }
   return plan;
 }
 
 export function countPlan(plan: PlannedRow[]): PlanCounts {
-  const counts = { delete: 0, update: 0, update_would_collide: 0, unrepairable: 0 };
-  for (const { action } of plan) counts[action] += 1;
+  const counts = { delete: 0, update: 0, update_would_collide: 0, needs_review: 0, unrepairable: 0 };
+  for (const { action } of plan) {
+    counts[action] += 1;
+  }
   return { ...counts, deletes: counts.delete + counts.update_would_collide, updates: counts.update };
 }
 

@@ -3,11 +3,15 @@
  * `Nação` reads `NaÃ§Ã£o`. Pure; no imports.
  *
  * Reversing it means turning each character back into its CP1252 byte and decoding those bytes as UTF-8. Correct text
- * almost never survives that: `ó` alone is not valid UTF-8. The exceptions are why the result is also checked against
- * the scripts a music catalog is written in, since `JOSÉ’S` is byte-for-byte valid UTF-8 for `JOSɒS`.
+ * almost never survives that: `ó` alone is not valid UTF-8. The exceptions are accented capitals before punctuation
+ * (`ZOË’S` is byte-for-byte valid UTF-8 for `ZO˒S`), so a reversal also says whether the text alone settles it.
  */
 
-export type TextRepair = { status: 'clean' } | { status: 'repaired'; value: string } | { status: 'unrepairable' };
+export type TextRepair =
+  | { status: 'clean' }
+  | { status: 'repaired'; value: string; certain: boolean }
+  | { status: 'twice_damaged' }
+  | { status: 'unrepairable' };
 
 /**
  * CP1252's printable characters in 0x80-0x9F, by byte. Its five undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) are
@@ -58,46 +62,41 @@ const CONTINUATION = `\\u0080-\\u00bf${[...BYTE_BY_CHAR]
 /** What a string has to contain to be looked at: `Ã` or `Â`, or a UTF-8 lead byte followed by a continuation byte. */
 const SUSPECT = new RegExp(`[ÃÂ]|[\\u00c2-\\u00f4][${CONTINUATION}]`);
 
-/** Damage still present after one pass: the text was mangled more than once, or the pass produced nonsense. */
+/** A mangled `Ã` or `Â`, the commonest sign that damage is still present after one pass. */
 const STILL_DAMAGED = new RegExp(`[ÃÂ][${CONTINUATION}]`);
 
-/**
- * Code point ranges a repaired name or title may use beyond ASCII. Narrow on purpose inside the low blocks: the gaps
- * are where an accented capital followed by punctuation would land (`É’` is U+0252, `ß“` is U+07D3). A repair outside
- * these ranges is reported for a person to look at, never written.
- */
-const PLAUSIBLE_RANGES: ReadonlyArray<readonly [number, number]> = [
-  [0x00a0, 0x017f], // Latin-1 supplement, Latin Extended-A
-  [0x0192, 0x0192], // ƒ
-  [0x01a0, 0x01b0], // Vietnamese ơ, ư
-  [0x01cd, 0x01dc], // pinyin
-  [0x0218, 0x021b], // Romanian ș, ț
-  [0x02b0, 0x02ff], // spacing modifiers, ʻokina
-  [0x0300, 0x030c], // combining accents
-  [0x0323, 0x0323],
-  [0x0327, 0x0328],
-  [0x0384, 0x03ce], // Greek
-  [0x0400, 0x045f], // Cyrillic
-  [0x0490, 0x0491],
-  [0x05d0, 0x05ea], // Hebrew
-  [0x0621, 0x064a], // Arabic
-  [0x0e01, 0x0e5b], // Thai
-  [0x1e00, 0x1fff], // Latin Extended Additional, Greek Extended
-  [0x2000, 0x2bff], // punctuation, currency, letterlike, arrows, symbols
-  [0x3000, 0x9fff], // kana, CJK
-  [0xac00, 0xd7af], // Hangul
-  [0xfb00, 0xfb4f], // ligatures
-  [0xfe00, 0xfe0f], // variation selectors
-  [0xff00, 0xffef], // half- and full-width forms
-  [0x1f000, 0x1faff], // emoji
-  [0x20000, 0x2fa1f], // CJK extensions
-];
+/** A whole mangled multi-byte sequence anywhere in a string, so a part damaged twice does not hide behind the rest. */
+const SEQUENCE = new RegExp(
+  `[\\u00c2-\\u00df][${CONTINUATION}]|[\\u00e0-\\u00ef][${CONTINUATION}]{2}|[\\u00f0-\\u00f4][${CONTINUATION}]{3}`
+);
 
-const isPlausible = (text: string): boolean =>
-  [...text].every((char) => {
-    const codePoint = char.codePointAt(0)!;
-    return codePoint < 0x80 || PLAUSIBLE_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high);
-  });
+/**
+ * A stored pair that correct text can also hold: a capital from `Ã` to `È` (the leads that reverse to Latin letters)
+ * and then a mark that ordinarily follows a word, as in `AMANHÃ…` or `BLÅ’S`. After a lower-case letter it is damage
+ * (`WaÅ‚`), and so it is before one unless a capital comes first (`Å“uvre`).
+ */
+const PAIR = '[Ã-È][\\u00a0«»‘’‚“”„…–—‹›•†‡™]';
+const AMBIGUOUS_PAIR = new RegExp(`(?<=\\p{Lu})${PAIR}|(?<!\\p{Ll})${PAIR}(?!\\p{Ll})`, 'u');
+
+/** The Latin letters names are written in. The rest of the Latin blocks is where correct text lands when reversed. */
+const LATIN = 'A-Za-zªµºÀ-ÖØ-öø-ſƒƠơƯưȘ-țḀ-ỿ';
+
+/** A word of one script. A script other than Latin needs two letters: a lone one is what correct text reverses to. */
+const WORD = new RegExp(
+  `^(?:[${LATIN}]+|\\p{Script=Greek}{2,}|\\p{Script=Cyrillic}{2,}|\\p{Script=Hebrew}{2,}|\\p{Script=Arabic}{2,}|` +
+    `\\p{Script=Thai}{2,}|\\p{Script=Hangul}{2,}|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}ー々]{2,})$`,
+  'u'
+);
+
+/** Punctuation, spaces, symbols and numerals a name may carry. Modifier symbols and combining marks are left out. */
+const SYMBOL =
+  /^(?!\p{Sk})(?=[\p{P}\p{S}\p{Zs}\p{No}])[\u00a0-\u00ff\u2000-\u2bff\u3000-\u303f\uff00-\uffef\u{1f000}-\u{1faff}]$/u;
+
+const WORDS = /\p{L}+/gu;
+
+const isExpected = (text: string): boolean =>
+  (text.match(WORDS) ?? []).every((word) => WORD.test(word)) &&
+  [...text.replace(WORDS, '')].every((char) => char < '\u0080' || SYMBOL.test(char));
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -106,7 +105,9 @@ function reverseMisdecoding(text: string): string | null {
   const bytes: number[] = [];
   for (const char of text) {
     const byte = toByte(char.codePointAt(0)!);
-    if (byte === undefined) return null;
+    if (byte === undefined) {
+      return null;
+    }
     bytes.push(byte);
   }
   try {
@@ -116,14 +117,32 @@ function reverseMisdecoding(text: string): string | null {
   }
 }
 
+/** True when the result of one pass is still damaged: it holds a mangled `Ã` or `Â`, or it can be reversed again. */
+const isStillDamaged = (value: string): boolean => {
+  if (STILL_DAMAGED.test(value)) {
+    return true;
+  }
+  const again = reverseMisdecoding(value);
+  return again !== null && again !== value;
+};
+
 /**
- * Classify one stored string. `clean` carries no damage signature, `repaired` gives the text it should have been, and
- * `unrepairable` carries the signature but cannot be reversed with confidence, which includes correct text such as
- * `Âme`. Only `repaired` may ever be written. The whole string is reversed or none of it is.
+ * Classify one stored string. `clean` carries no damage signature. `repaired` gives the text it reverses to, and
+ * `certain` is false where the stored string may as well be correct: such a reversal may only be written when a clean
+ * row already holds it. `twice_damaged` and `unrepairable` are never written. The whole string is reversed or none of
+ * it is.
  */
 export function repairText(stored: string): TextRepair {
-  if (!SUSPECT.test(stored)) return { status: 'clean' };
+  if (!SUSPECT.test(stored)) {
+    return { status: 'clean' };
+  }
   const value = reverseMisdecoding(stored);
-  if (value === null || !isPlausible(value) || STILL_DAMAGED.test(value)) return { status: 'unrepairable' };
-  return { status: 'repaired', value };
+  if (value === null) {
+    return { status: 'unrepairable' };
+  }
+  if (isStillDamaged(value)) {
+    return { status: 'twice_damaged' };
+  }
+  const certain = !AMBIGUOUS_PAIR.test(stored) && !SEQUENCE.test(value) && isExpected(value);
+  return { status: 'repaired', value, certain };
 }

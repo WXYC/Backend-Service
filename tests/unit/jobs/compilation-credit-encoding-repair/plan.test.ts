@@ -67,6 +67,66 @@ describe('planRepair', () => {
     ['only the artist damaged, without a twin', [row(2, { artist_name: 'RÃ¶big' })], [[2, 'update', null]]],
     ['correct text that carries the signature', [row(1, { artist_name: 'Âme' })], [[1, 'unrepairable', null]]],
     ['correct text', [row(1, clean), row(2, { artist_name: 'Cláudia Franco' })], []],
+    ['an uncertain reversal without a twin', [row(1, { artist_name: 'ZOË’S KITCHEN' })], [[1, 'needs_review', null]]],
+    [
+      'an uncertain reversal with a clean twin',
+      [row(1, { artist_name: 'AMANHÅ' }), row(2, { artist_name: 'AMANHÃ…' })],
+      [[2, 'delete', 1]],
+    ],
+    [
+      'an uncertain reversal whose clean twin is at another position',
+      [row(1, { artist_name: 'AMANHÅ', track_position: '7' }), row(2, { artist_name: 'AMANHÃ…' })],
+      [[2, 'update_would_collide', 1]],
+    ],
+    [
+      'an uncertain reversal that only another damaged row agrees with',
+      [row(2, { artist_name: 'AMANHÃ\u0085' }), row(3, { artist_name: 'AMANHÃ…' })],
+      [
+        [2, 'update', null],
+        [3, 'needs_review', null],
+      ],
+    ],
+    [
+      'a certain artist beside an uncertain title, without a twin',
+      [row(1, { artist_name: 'NilÃ¼fer Yanya', track_title: 'CHEZ JOSÉ’S' })],
+      [[1, 'needs_review', null]],
+    ],
+    [
+      'a certain artist beside a correct title that looks uncertain, with a twin',
+      [
+        row(1, { artist_name: 'Nilüfer Yanya', track_title: 'CHEZ JOSÉ’S' }),
+        row(2, { artist_name: 'NilÃ¼fer Yanya', track_title: 'CHEZ JOSÉ’S' }),
+      ],
+      [
+        [1, 'needs_review', null],
+        [2, 'delete', 1],
+      ],
+    ],
+    [
+      'the full repair ahead of a row that is itself deleted',
+      [
+        row(1, { artist_name: 'Nilüfer Yanya', track_title: 'MÜ– Live' }),
+        row(2, { artist_name: 'Nilüfer Yanya', track_title: 'M\u0716 Live' }),
+        row(3, { artist_name: 'NilÃ¼fer Yanya', track_title: 'MÜ– Live' }),
+      ],
+      [
+        [1, 'delete', 2],
+        [3, 'delete', 2],
+      ],
+    ],
+    [
+      'text damaged twice beside the same text damaged once',
+      [row(1, { artist_name: 'WaÅ‚Ä™sa' }), row(2, { artist_name: 'WaÃ…â€šÃ„â„¢sa' })],
+      [
+        [1, 'update', null],
+        [2, 'unrepairable', null],
+      ],
+    ],
+    [
+      'a certain artist beside a title damaged twice',
+      [row(1, { artist_name: 'NilÃ¼fer Yanya', track_title: 'WaÃ…â€šÃ„â„¢sa' })],
+      [[1, 'unrepairable', null]],
+    ],
   ])('classifies %s', (_label, rows, expected) => {
     expect(actions(rows)).toEqual(expected);
   });
@@ -90,6 +150,7 @@ describe('planRepair', () => {
       row(4, { ...clean, track_position: '1', library_id: 4 }),
       row(5, { artist_name: 'RÃ¶big' }),
       row(6, { artist_name: 'Âme' }),
+      row(7, { artist_name: 'BLÅ’S' }),
     ]);
 
     expect(countPlan(plan)).toEqual({
@@ -97,6 +158,7 @@ describe('planRepair', () => {
       update: 1,
       update_would_collide: 1,
       unrepairable: 1,
+      needs_review: 1,
       deletes: 2,
       updates: 1,
     });

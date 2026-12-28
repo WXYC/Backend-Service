@@ -123,7 +123,8 @@ async function evaluate(db: Db, options: RunOptions, log: (line: string) => void
   const counts = countPlan(plan);
   log(
     `${execute ? 'EXECUTE' : 'DRY RUN'}: ${counts.deletes} to delete (${counts.delete} twins, ` +
-      `${counts.update_would_collide} would collide), ${counts.updates} to update, ${counts.unrepairable} unrepairable`
+      `${counts.update_would_collide} would collide), ${counts.updates} to update, ` +
+      `${counts.needs_review} need a person, ${counts.unrepairable} unrepairable`
   );
   const save = () => writeManifest(plan.map((p) => `${manifestLine(p)}\n`).join(''));
 
@@ -158,7 +159,8 @@ export async function runRepair(sql: Sql, options: RunOptions): Promise<RunResul
     const { deleted, updated, skippedDeletes, skippedUpdates } = result.applied;
     log(
       `COMMITTED: ${deleted} deleted, ${updated} updated, ${skippedDeletes} deletes and ${skippedUpdates} updates ` +
-        `skipped, ${result.counts.unrepairable} unrepairable rows left as stored; running ANALYZE`
+        `skipped, ${result.counts.needs_review} rows needing a person and ${result.counts.unrepairable} unrepairable ` +
+        `rows left as stored; running ANALYZE`
     );
     await sql`ANALYZE ${sql(options.schema)}.compilation_track_artist`;
     log('ANALYZE done');

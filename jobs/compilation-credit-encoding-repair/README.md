@@ -6,28 +6,48 @@ It covers `compilation_track_artist` only. The same damage in other tables is [B
 
 ## What counts as damaged
 
-Each of `artist_name` and `track_title` is judged on its own (`repair.ts`). A field is repaired when its characters map back to CP1252 bytes that are valid UTF-8, and the result uses only characters a music catalog is written in. CP1252's five undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) are read back from the C1 controls they were stored as.
+Each of `artist_name` and `track_title` is judged on its own (`repair.ts`). A field reverses when its characters map back to CP1252 bytes that are valid UTF-8. CP1252's five undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) are read back from the C1 controls they were stored as.
 
-A field that looks damaged but fails either test is **unrepairable**: it is listed and never written. That list includes correct text such as `Âme`, so a non-empty list after a successful run is expected. Three kinds of value end up there:
+Correct text can pass that test: `ZOË’S` reverses to `ZO˒S`. So a reversal is written on one of two grounds.
 
-- correct text that happens to carry the signature (`Âme`, `SÃO PAULO`, `JOSÉ’S`);
-- damage that cannot be reversed as a whole, because it lost a byte or sits beside correct accented text in one field;
-- damage applied more than once, or a repair that lands in a script the job does not accept.
+- **A clean twin.** A row on the same record already holds exactly the reversed text, and needs no certain repair of its own. That is evidence independent of the damaged string.
+- **The text alone, when it is certain.** All of the following must hold.
+  - Every letter is a Latin letter that names are written in, or belongs to a word of one other script with at least two letters (Han, hiragana and katakana count as one script).
+  - Every other non-ASCII character is punctuation, a space, a symbol or a numeral. A spacing modifier letter, a modifier symbol or a combining mark is never certain.
+  - The result holds no further mangled multi-byte sequence.
+  - The stored text holds no pair that correct text could also hold: a capital from `Ã` to `È` and then a mark that usually follows a word (a quotation mark, apostrophe, ellipsis, dash, guillemet, bullet, dagger, `™` or no-break space). The pair counts when a capital comes before it, or when no lower-case letter touches it on either side.
+
+Anything else is left as stored:
+
+- **needs a person** (`needs_review`): the field reverses, but not certainly, and there is no clean twin;
+- **unrepairable**: the field does not reverse (`Âme`, `SÃO PAULO`, a value that lost a byte or sits beside correct accented text), or it was damaged twice, which shows as a result that still holds a mangled `Ã` or `Â` or that can be reversed again. A row with a field damaged twice is left whole.
+
+Both lists include correct text, so they are expected to be non-empty after a successful run.
 
 ## What happens to each row
 
 The table allows one row per `(library_id, artist_name, track_title)`, with a NULL title counting as a value. `plan.ts` gives every damaged row one action.
 
-- `delete`: the record already has a **twin**. A twin is another row on the same `library_id`, itself needing no repair, that stores exactly the repaired `artist_name` and `track_title` at the same `track_position` (NULL equals NULL for both).
+- `delete`: the record already has a **twin**. A twin is another row on the same `library_id`, itself needing no certain repair, that stores exactly the repaired `artist_name` and `track_title` at the same `track_position` (NULL equals NULL for both).
 - `update_would_collide`: also deleted. The repaired text is already taken on that record, either by a row at another position or by another damaged row that will be rewritten to it (the lowest id is the one rewritten).
 - `update`: nothing on the record holds the repaired text, so the row is rewritten in place.
-- `unrepairable`: reported only.
+- `needs_review`: never written. The manifest shows what the reversal would be.
+- `unrepairable`: never written.
 
-`--expect-deletes` is the total of `delete` and `update_would_collide`. When one field of a row is repairable and the other is not, the row is repaired or deleted on the repairable field, the other stays as stored, and the manifest names it in `unrepairable_fields`.
+`--expect-deletes` is the total of `delete` and `update_would_collide`. When one field of a row reverses and the other is unrepairable (not damaged twice), the row is repaired or deleted on the first, the other stays as stored, and the manifest names it in `unrepairable_fields`. When one field is certain and the other is not, the row is deleted if a clean twin holds either the full reversal or the certain field beside the other as stored, and otherwise needs a person as a whole.
 
 ## The manifest
 
-One JSON object per line for every row in the plan, unrepairable ones included: the action, the stored row with all its columns, the repaired text, and the twin's id and position. It is the backup of the before-state. It goes to `--manifest <path>`, or to stdout in a dry run without that flag. The job never overwrites an existing file, and `--execute` saves the manifest before it writes anything.
+One JSON object per line for every row in the plan, those never written included: the action, the stored row with all its columns, the repaired text, and the twin's id and position. It is the backup of the before-state. It goes to `--manifest <path>`, or to stdout in a dry run without that flag. The job never overwrites an existing file, and `--execute` saves the manifest before it writes anything.
+
+## Reviewing the manifest
+
+Do this on the dry run's manifest, before `--execute`.
+
+- `needs_review` rows: compare `repaired_artist_name` and `repaired_track_title` with the stored values. Fix real damage by hand. Leave correct text alone.
+- Some strings read the same as correct text and as damage, so no rule can tell them apart: an accented capital (`Ã`, `Ä`, `Å`) directly before curly punctuation. `AMANHÃ…` is also how `AMANHÅ` looks once damaged, and `BLÅ’S` how `BLŒS` does. The job writes these only where a clean twin exists.
+- `update` rows: the job still reads an accented capital before any other symbol as damage (`Ã©` as `é`, and so also a correct `Ã®` as `î`). Scan the list for an all-capitals value that was right as stored.
+- `update_would_collide` rows are deleted, and the kept row may lack something the deleted one has. Compare `track_position` with `twin_track_position`, and look for a non-null `track_artist_id`. The kept row is the one with id `twin_id`, which the manifest does not repeat in full.
 
 ## Writing safely
 
@@ -50,7 +70,7 @@ docker run --rm --env-file .env -v "$PWD/repair:/out" <image> --manifest /out/pl
 # 2. Execute, with the two counts the dry run printed.
 docker run --rm --env-file .env -v "$PWD/repair:/out" <image> --execute --expect-deletes <deletes> --expect-updates <updates> --manifest /out/before.jsonl 2>&1 | tee repair/execute.log
 
-# 3. Dry run again. Expect 0 to delete, 0 to update, and only the unrepairable rows.
+# 3. Dry run again. Expect 0 to delete, 0 to update, and only the needs-a-person and unrepairable rows.
 docker run --rm --env-file .env -v "$PWD/repair:/out" <image> --manifest /out/after.jsonl 2>&1 | tee repair/after.log
 ```
 
@@ -81,5 +101,5 @@ ANALYZE wxyc_schema.compilation_track_artist;
 
 ## Tests
 
-- `tests/unit/jobs/compilation-credit-encoding-repair/` — the text repair, the classification and the argument parsing.
+- `tests/unit/jobs/compilation-credit-encoding-repair/` — the text repair and its acceptance rule, the classification and the argument parsing.
 - `tests/integration/compilation-credit-encoding-repair.spec.js` — the dry run and execute against a real Postgres, using the built `dist/run.cjs` (`npm run build --workspace=@wxyc/compilation-credit-encoding-repair` first).

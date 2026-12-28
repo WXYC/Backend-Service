@@ -53,6 +53,8 @@ describe('compilation credit encoding repair (real PG)', () => {
     damagedTitleless: await seed(2, 'NilÃ¼fer Yanya', null),
     ame: await seed(3, 'Âme', 'Insomnia (Âme Remix)'),
     claudia: await seed(3, 'Cláudia Franco', 'Back, Baby'),
+    // Correct, and byte-for-byte a reversal as well: left for a person.
+    zoe: await seed(3, 'ZOË’S KITCHEN', 'la paradoja'),
   });
 
   const dryRun = () => runRepair(sql, { schema: PROBE, log, writeManifest: (text) => (manifest = text) });
@@ -93,6 +95,7 @@ describe('compilation credit encoding repair (real PG)', () => {
       delete: 2,
       update: 1,
       update_would_collide: 1,
+      needs_review: 1,
       unrepairable: 1,
       deletes: 3,
       updates: 1,
@@ -104,6 +107,7 @@ describe('compilation credit encoding repair (real PG)', () => {
       [ids.onlyCopy, 'update'],
       [ids.damagedTitleless, 'delete'],
       [ids.ame, 'unrepairable'],
+      [ids.zoe, 'needs_review'],
     ]);
     expect(await rows()).toEqual(before);
   });
@@ -127,6 +131,42 @@ describe('compilation credit encoding repair (real PG)', () => {
 
     expect(rerun.status).toBe('applied');
     expect(rerun.counts).toMatchObject({ deletes: 0, updates: 0, unrepairable: 1 });
+  });
+
+  test('text damaged twice is left alone, and execute still does exactly what the dry run showed', async () => {
+    const once = await seed(1, 'WaÅ‚Ä™sa', null);
+    const twice = await seed(1, 'WaÃ…â€šÃ„â„¢sa', null);
+    const before = await rows();
+    const { counts } = await dryRun();
+
+    expect(counts).toMatchObject({ deletes: 0, updates: 1, unrepairable: 1 });
+
+    const result = await execute(counts.deletes, counts.updates);
+
+    expect(result.applied).toEqual({ deleted: 0, updated: 1, skippedDeletes: 0, skippedUpdates: 0 });
+    expect(await rows()).toEqual(before.map((r) => (r.id === once ? { ...r, artist_name: 'Wałęsa' } : r)));
+    expect(result.plan.map((p) => [p.row.id, p.action])).toEqual([
+      [once, 'update'],
+      [twice, 'unrepairable'],
+    ]);
+  });
+
+  test('a failure after the updates leaves every row as it was, with the manifest already saved', async () => {
+    await seedShelf();
+    const before = await rows();
+    await sql`
+      CREATE FUNCTION ${sql(PROBE)}.refuse_delete() RETURNS trigger LANGUAGE plpgsql
+      AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$
+    `;
+    await sql`
+      CREATE TRIGGER refuse_delete BEFORE DELETE ON ${sql(PROBE)}.compilation_track_artist
+      FOR EACH ROW EXECUTE FUNCTION ${sql(PROBE)}.refuse_delete()
+    `;
+
+    await expect(execute(3, 1)).rejects.toThrow('delete refused');
+
+    expect(manifest).toBeDefined();
+    expect(await rows()).toEqual(before);
   });
 
   test.each([
