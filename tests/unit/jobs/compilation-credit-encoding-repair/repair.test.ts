@@ -22,8 +22,14 @@ describe('repairText', () => {
     ['Jessica Pratt â€“ Back, Baby', 'Jessica Pratt – Back, Baby'],
     ['DONâ€™T', 'DON’T'],
     ['å\u009d‚æœ¬', '坂本'],
+    ['WaÅ‚Ä™sa', 'Wałęsa'],
+    ['DvoÅ™Ã¡k', 'Dvořák'],
+    ['NoÃ«l', 'Noël'],
+    ['Ã–sterreich', 'Österreich'],
+    ['Å“uvre', 'œuvre'],
+    ['Âµ-Ziq', 'µ-Ziq'],
   ])('repairs %j', (stored, expected) => {
-    expect(repairText(stored)).toEqual({ status: 'repaired', value: expected });
+    expect(repairText(stored)).toEqual({ status: 'repaired', value: expected, certain: true });
   });
 
   // CP1252 leaves five bytes undefined; a decoder passes them through as C1 controls.
@@ -35,7 +41,7 @@ describe('repairText', () => {
     ['0x9D', 'Ã\u009d', 'Ý'],
     ['a C1 control beside a CP1252-only character', 'Ãœber Ã\u0081', 'Über Á'],
   ])('repairs the undefined byte %s', (_label, stored, expected) => {
-    expect(repairText(stored)).toEqual({ status: 'repaired', value: expected });
+    expect(repairText(stored)).toEqual({ status: 'repaired', value: expected, certain: true });
   });
 
   it.each([
@@ -55,22 +61,58 @@ describe('repairText', () => {
     expect(repairText(stored)).toEqual({ status: 'clean' });
   });
 
-  // Strings that carry a damage signature and must be reported, never rewritten. The first ones are correct text.
+  // Strings that carry a damage signature and cannot be reversed at all. All but the last two are correct text.
   it.each<[string, string]>([
     ['a legitimate circumflex', 'Âme'],
     ['a legitimate circumflex inside a title', 'Insomnia (Âme Remix)'],
     ['a legitimate tilde in capitals', 'SÃO PAULO'],
-    ['an accented capital before a curly apostrophe', 'CHEZ JOSÉ’S'],
-    ['an accented capital before an ellipsis', 'CAFÉ…'],
-    ['an accented capital before a closing quote', 'DIJO “SÍ”'],
-    ['an accented capital before a closing guillemet', '«CAFÉ»'],
+    ['an accented capital inside quotation marks', 'DIJO “SÍ”'],
+    ['an accented capital inside guillemets', '«CAFÉ»'],
     ['German quotation marks after a sharp s', '„Fuß“'],
-    ['an accented capital before a dash', 'MÜ– Live'],
     ['damage that lost its second byte', 'EternitÃ'],
     ['one damaged word beside a correct one', 'Björk & NaÃ§Ã£o Zumbi'],
-    ['text damaged twice over', 'NaÃƒÂ§o'],
   ])('reports %s as unrepairable: %j', (_label, stored) => {
     expect(repairText(stored)).toEqual({ status: 'unrepairable' });
+  });
+
+  // These reverse to something, but the stored text may well be correct: only a clean twin can confirm the reversal.
+  it.each<[string, string]>([
+    ['an accented capital before a curly apostrophe', 'CHEZ JOSÉ’S'],
+    ['an accented capital before an ellipsis', 'CAFÉ…'],
+    ['an accented capital before a dash', 'MÜ– Live'],
+    ['a diaeresis and an apostrophe', 'ZOË’S KITCHEN'],
+    ['a diaeresis before a last word', 'NOË’S ARK'],
+    ['a possessive in capitals', 'CHLOË’S'],
+    ['a diaeresis before an ellipsis', 'ZOË…'],
+    ['an Italian capital before an ellipsis', 'COSÌ…'],
+    ['another Italian capital before an ellipsis', 'LUNEDÌ…'],
+    ['a third Italian capital before an ellipsis', 'PIÙ…'],
+    ['a tilde before an ellipsis, which also reads as damage', 'AMANHÃ…'],
+    ['a ring before an apostrophe, which also reads as damage', 'BLÅ’S'],
+    ['a capital word before a closing quote', 'GÅ”'],
+    ['a capital word before a closing guillemet', 'IRMÃ»'],
+    ['a capital before a no-break space', 'PÅ\u00a0NYTT'],
+    ['a one-letter elision', 'Ç’a'],
+    ['a sharp s before a closing quote', 'Fuß“'],
+    ['a capital before an apostrophe in mixed case', 'JOSÉ’s'],
+    ['damage applied once to one word and twice to another', 'NaÃ§Ã£o WaÃ…â€šÃ„â„¢sa'],
+  ])('is not certain about %s: %j', (_label, stored) => {
+    expect(repairText(stored)).toMatchObject({ status: 'repaired', certain: false });
+  });
+
+  // The result of one pass is itself damaged text, whatever byte leads it.
+  it.each<[string, string]>([
+    ['Nação', 'NaÃƒÂ§ÃƒÂ£o'],
+    ['Wałęsa', 'WaÃ…â€šÃ„â„¢sa'],
+    ['DON’T', 'DONÃ¢â‚¬â„¢T'],
+    ['…', 'Ã¢â‚¬Â¦'],
+    ['œuvre', 'Ã…â€œuvre'],
+    ['Żal', 'Ã…Â»al'],
+    ['Привет', 'Ã\u0090Å¸Ã‘â‚¬Ã\u0090Â¸Ã\u0090Â²Ã\u0090ÂµÃ‘â€š'],
+    ['한국', 'Ã\u00adâ€¢Å“ÃªÂµÂ\u00ad'],
+    ['ə', 'Ã‰â„¢'],
+  ])('reports %j damaged twice over as such: %j', (_original, stored) => {
+    expect(repairText(stored)).toEqual({ status: 'twice_damaged' });
   });
 
   it('leaves Cláudia Franco alone', () => {

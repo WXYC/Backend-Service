@@ -302,7 +302,7 @@ One-shot, dry-run by default (`--execute`), run by hand (BS#3827): given an emai
 
 Path: `jobs/compilation-credit-encoding-repair/`
 
-One-shot, dry-run by default (BS#1996), run by hand: undoes text in `compilation_track_artist` that was UTF-8 decoded as CP1252 and stored again. A damaged row whose repaired text is already on the same record is deleted, the rest are rewritten, and a value that carries the signature but cannot be reversed with confidence (correct text such as `Âme` included) is reported only. Writes a JSONL manifest of every planned row, which is the before-state. `--execute` needs `--manifest` and the reviewed `--expect-deletes` / `--expect-updates`, refuses on a mismatch, and runs in one transaction that skips rows changed since they were read. See its README.
+One-shot, dry-run by default (BS#1996), run by hand: undoes text in `compilation_track_artist` that was UTF-8 decoded as CP1252 and stored again. A damaged row whose repaired text is already on the same record is deleted, the rest are rewritten, and a value that carries the signature but cannot be reversed with confidence (correct text such as `Âme` or `ZOË’S` included, and text damaged twice) is reported only. Writes a JSONL manifest of every planned row, which is the before-state. `--execute` needs `--manifest` and the reviewed `--expect-deletes` / `--expect-updates`, refuses on a mismatch, and runs in one transaction that skips rows changed since they were read. See its README.
 
 ## Optional `cron-memory` cap
 
