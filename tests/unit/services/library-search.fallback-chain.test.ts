@@ -29,15 +29,16 @@ import { __resetTrackSearchCacheForTests } from '../../../apps/backend/services/
 import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/config/catalogSharedMatcher';
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
 import { resetConfig as resetTrackSearchConfig } from '../../../apps/backend/config/catalogTrackSearch';
+import { resetConfig as resetTrackIndexConfig } from '../../../apps/backend/config/catalogTrackIndexMatch';
 
 const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<unknown[]>>;
 
 type Step = 'match' | 'view-only' | 'fuzzy' | 'compilation' | 'view' | 'count';
 const stepOf = (statement: string): Step => {
   if (statement.includes('cta_track_title')) return 'compilation';
-  if (statement.includes('AS album_score') && statement.includes('album_rank')) return 'fuzzy';
-  if (statement.includes('AS "bandcamp_id"') && !statement.includes('MATERIALIZED')) return 'view-only';
   if (statement.includes('MATERIALIZED')) return 'match';
+  if (statement.includes('AS album_score') && statement.includes('album_rank')) return 'fuzzy';
+  if (statement.includes('AS "bandcamp_id"')) return 'view-only';
   return statement.includes('AS total') ? 'count' : 'view';
 };
 
@@ -73,12 +74,14 @@ const FLAGS = [
   'CATALOG_SEARCH_ALIAS_ENABLED',
   'CATALOG_TRACK_SEARCH_CTA_ENABLED',
   'CATALOG_TRACK_SEARCH_DISCOGS_ENABLED',
+  'CATALOG_TRACK_INDEX_MATCH_ENABLED',
 ] as const;
 const original = FLAGS.map((flag) => process.env[flag]);
 const resetAll = () => {
   resetSharedMatcherConfig();
   resetAliasConfig();
   resetTrackSearchConfig();
+  resetTrackIndexConfig();
 };
 
 beforeEach(() => {
@@ -86,6 +89,7 @@ beforeEach(() => {
   process.env.CATALOG_TRACK_SEARCH_CTA_ENABLED = 'true';
   process.env.CATALOG_TRACK_SEARCH_DISCOGS_ENABLED = 'true';
   delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
+  delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
   resetAll();
   __resetTrackSearchCacheForTests();
   found = {};
@@ -160,6 +164,58 @@ describe.each(ENDPOINTS)('the fallback chain on %s', (endpoint, search) => {
     found = { match: [row(1, { page_total: 1, page_found: 0, page_family: 1 })], fuzzy: [row(2)] };
 
     expect((await search('zorbolan')).map((result) => result.id)).toEqual([2, 1]);
+  });
+});
+
+describe.each(ENDPOINTS)('the closest-spelling guess with the track index read, on %s', (endpoint, search) => {
+  const readsViewOnly = endpoint === 'GET /library/' ? ['view-only'] : [];
+  // The guess the matcher's own statement holds, placed there when only songs match.
+  const holdsGuess = () => /\bguess AS MATERIALIZED\b/.test(statementOf('match'));
+
+  beforeEach(() => {
+    process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
+    resetAll();
+  });
+
+  it('runs no later step for a search that has song matches, the outside lookup above all', async () => {
+    found = { match: [row(1, { page_total: 1, page_found: 1, page_level: 4, legacy_release_id: undefined })] };
+
+    await search('zorbolan quuxly');
+
+    expect(holdsGuess()).toBe(true);
+    expect(steps()).toEqual(['match', ...readsViewOnly]);
+    expect(mockLookupBySong).not.toHaveBeenCalled();
+  });
+
+  it('runs the whole chain when nothing matches', async () => {
+    await search('zorbolan');
+
+    expect(steps()).toEqual(['match', 'fuzzy', 'compilation', 'lml']);
+  });
+
+  it.each([
+    '"Juana Molina"',
+    'zorbolan "Juana Molina"',
+    'artist:zorbolan',
+    'zorbolan NOT quuxly',
+    'zorbolan OR quuxly',
+    'z',
+    '~^',
+  ])('puts no guess in the statement for %j', async (q) => {
+    await search(q);
+
+    expect(statementOf('match')).not.toBe('');
+    expect(holdsGuess()).toBe(false);
+  });
+
+  it('puts no guess in the statement with the track index off', async () => {
+    delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+    resetAll();
+
+    await search('zorbolan');
+
+    expect(statementOf('match')).not.toBe('');
+    expect(holdsGuess()).toBe(false);
   });
 });
 

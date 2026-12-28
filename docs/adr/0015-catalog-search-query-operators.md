@@ -98,7 +98,7 @@ Decided by the maintainer for WXYC/Backend-Service#3948. A record that only its 
 
 <!-- @rule id=catalog-shared-matcher-one-song enforced-by=tests/integration/library-query-shared-matcher-one-song.spec.js added=2026-12-27 -->
 
-- **A one-song match ranks ahead of alias records and of the other song matches.** With the track flag on, the families are names, one-song matches, alias records, other song matches, in that order. A song is one track's title together with its artist credits.
+- **A one-song match ranks ahead of alias records and of the other song matches.** With the track flag on, the families are names, one-song matches, alias records, other song matches, in that order; closest-spelling guesses, where the query gets them, come after the one-song matches ([below](#the-closest-spelling-guess-beside-song-matches)). A song is one track's title together with its artist credits.
 
 What one song must hold is what the names do not: each bare word, quoted phrase and `track:` term that the record's own artist name and album title do not hold. A word found only in the label or the alternate artist name has to be on the song too, and a `track:` term is never held by a name. A bare word of three or more letters and digits may match the start of a word of the song, a shorter one only a whole word, as for any song match; one-song matches with whole words come first.
 
@@ -109,7 +109,23 @@ What one song must hold is what the names do not: each bare word, quoted phrase 
 - **Order and places.** A column sort reorders within a family's level and never across families. One-song matches take the places kept for song matches on the first page before the other song matches do, and no new places are kept.
 - **A track list that cannot be read.** Where the list has to be read and is not a JSON array, or a track's `artist_credits` is there and is not one, the record is not a one-song match. It does not fail the search.
 
-Which records a query holds, and so `total`, does not change: this is order only. With the track flag off nothing changes, and the closest-spelling guess and the other fallbacks run when they did.
+Which records a query holds, and so `total`, does not change: this is order only. With the track flag off nothing changes.
+
+## The closest-spelling guess beside song matches
+
+Decided by the maintainer for WXYC/Backend-Service#3949. The guess ran only when no name or track matched, so with track data searched, one loose song match on any record removed the artist or album that a small slip in the typed text was aimed at: an extra "The", a note in brackets, a missing apostrophe.
+
+<!-- @rule id=catalog-shared-matcher-guess-beside-songs enforced-by=tests/integration/library-query-shared-matcher-guess.spec.js added=2026-12-27 -->
+
+- **Only a name match stops the closest-spelling guess.** With the track flag on, a query that gets a guess gets it beside its song matches, of either kind, unless a name matches. A name match is a record whose artist name, album title, label or alternate artist name hold every word (levels 1 to 3), or one brought in by another name that is exactly the typed text. The filters apply first, so a name they leave out stops nothing.
+
+With no name match the page holds one-song matches, then guesses, then other names, then other song matches. A record that is both a one-song match and a guess is a one-song match; one that is a guess and also found by another name or by words spread over several songs is a guess. Each record appears once, and `total` counts it once.
+
+- **The guess itself does not change.** It is for the same queries (bare words, 2 characters or more, not `missing=true`), compares the same text to the same names with the same floor, and returns at most one page of records, so `total` depends on the page size where guesses are cut off. Under `relevance` the guesses come closest first, then by plays and `id`; a column sort orders them as it does the other families.
+- **Places.** On the first page guesses take the places the one-song matches leave, less those kept for alias and song matches. Later pages hold the remaining names, one-song matches, guesses, aliases and other song matches, in that order.
+- **The later steps do not run more often.** Compilation track credits and LML run, as before, only when no name or track matches. A query with neither runs the whole chain, the guess first.
+
+The guess is part of the matcher's page statement, and is read there only when a track matches and nothing is named. A search that a name matches does not run it, and the merge holds no more than one page of guesses however many songs match.
 
 ## Accents on the shared matcher
 
@@ -125,7 +141,7 @@ Alias variants are compared as filed, and only one direction is covered (WXYC/Ba
 
 - **An accented query is exactly a variant filed plain.** A variant matches as a whole value when it equals the text as typed or its fold, so `Hüsker Dü` finds the variant `Husker Du`, ranks its artist as it does for that spelling, and reports it in `matched_via_alias`. When the variant equal to the text as typed is filed too and matches, it is the one reported (a decomposed query counts its composed form as typed). A variant filed with an accent is not found by the plain spelling: that needs the stored side folded. Similarity still compares the text as typed.
 
-The closest-spelling and other fallbacks are unchanged too. They run only when no name or track matches, so a search that accents alone had kept from a name now answers with the name and does not reach them.
+What the closest-spelling and other fallbacks compare is unchanged too. A search that accents alone had kept from a name now answers with the name and does not reach them.
 
 Names are stored as filed. The typed word is folded in the query, which reaches every name filed in ASCII. A record filed with any other character is also compared folded on its own side; no index or column marks these, so the matcher reads their ids and folded names once and keeps them until the catalog watermark is written again (`library-accented-records.service.ts`).
 

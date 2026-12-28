@@ -22,6 +22,7 @@ import {
 import {
   runCatalogTrackSearchCascade,
   searchLibraryByTrigramBoth,
+  trigramGuessRanks,
   type CatalogFallback,
   type LmlFallbackRun,
   type TaggedLibraryViewEntry,
@@ -402,7 +403,9 @@ export async function searchLibraryViewRows(
  * are ordered by how closely a stored name equals the whole query (bare words)
  * or a quoted term (a query holding one), level, exact-word rank, word-start
  * rank, plays, then `id`. When no record matches, fallback rows are ordered as
- * {@link runFallbacks} says. A query
+ * {@link runFallbacks} says. With the track index read, the closest-spelling
+ * guess also runs beside song matches when nothing is named, between the
+ * one-song matches and the alias records (see `searchFlatFirst`). A query
  * with no letter or digit matches its terms as substrings. A query with no
  * text, or only operators and ignored words, has no ranks and is ordered by
  * plays (highest first), then `id`, with no recency special case. With the
@@ -474,6 +477,10 @@ async function searchCatalog<T extends SortableRow>(
   // records alone still take them. The view query below never runs for text the matcher planned.
   if (sharedMatcher && conditions.length > 0) {
     if (branches.length === 0) return searchCatalog({ ...params, q: '' }, format);
+    // With the track index read, only a name stops the closest-spelling guess. Where only songs match, the matcher's
+    // own statement places it; with no match at all it runs first in the chain below, with the later steps behind it.
+    const guessed = tracksSearchable ? guessText(params, conditions) : undefined;
+    const guess = guessed === undefined ? undefined : trigramGuessRanks(guessed, params.limit, fallbackFilter(params));
     const search = (page: number, limit: number, planned = branches) =>
       searchFlatFirst(
         planned,
@@ -482,7 +489,8 @@ async function searchCatalog<T extends SortableRow>(
         typedQuery,
         aliasActive ? aliasConfig : undefined,
         // The second search below is decided, and judged, by name matches.
-        mixesQuotedAndBare(conditions)
+        mixesQuotedAndBare(conditions),
+        guess
       );
     const flat = await search(params.page, params.limit);
     const answerFrom = ({ rows, total, trackHints }: typeof flat) => ({
@@ -798,6 +806,16 @@ function captureLmlFallback(properties: Record<string, string | number | boolean
 }
 
 /**
+ * The text the closest-spelling guess compares, or undefined for a request that gets no guess: one for bare words,
+ * that does not ask for missing records, with enough of a spelling to compare.
+ */
+function guessText(params: LibraryQueryParams, conditions: SearchCondition<CatalogField>[]): string | undefined {
+  if (params.missing === true || !isBareWordQuery(conditions)) return undefined;
+  const q = params.q.trim();
+  return q.length >= MIN_FUZZY_QUERY_LENGTH && hasAlphanumeric(q) ? q : undefined;
+}
+
+/**
  * The shared matcher's fallbacks, each run only when the one before it has no row: fuzzy (closest spelling), then
  * compilation track credits, then LML. They serve bare words only, and never a request for missing records. At most
  * `params.limit` rows, ordered by the requested sort. Under `relevance`: fuzzy rows come closest first, then by plays
@@ -812,8 +830,9 @@ async function runFallbacks<T extends SortableRow>(
   if (params.missing === true || !isBareWordQuery(conditions)) return [];
   const q = params.q.trim();
   const catalog = { filter: fallbackFilter(params) };
-  if (q.length >= MIN_FUZZY_QUERY_LENGTH && hasAlphanumeric(q)) {
-    const fuzzy = await searchLibraryByTrigramBoth(q, params.limit, undefined, catalog);
+  const guessed = guessText(params, conditions);
+  if (guessed !== undefined) {
+    const fuzzy = await searchLibraryByTrigramBoth(guessed, params.limit, undefined, catalog);
     if (fuzzy.length > 0) {
       const rows = fuzzy.map(format.fromCascade);
       // They arrive closest first, which no in-memory sort can reproduce.
