@@ -15,8 +15,8 @@
  * Same shape as `device-authorization.ts`.
  */
 
-import { capAccountAtCeiling, isRoleCeilingSet } from './auth.roles';
-import { DEVICE_SESSION_ROLE_CEILING } from './device-authorization';
+import { capAccountAtCeiling } from './auth.roles';
+import type { SessionRoleCeiling } from './device-authorization';
 
 /** A single `auth_member` row's role, or `undefined` when the user has no membership. */
 export type MemberRoleRow = { role: string } | undefined;
@@ -44,8 +44,8 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
   user: TUser,
   fetchMemberRole: FetchMemberRole,
   onError: (error: unknown) => void,
-  roleCeiling?: string | null
-): Promise<TUser & { role?: string; capabilities: string[]; roleCeiling?: typeof DEVICE_SESSION_ROLE_CEILING }> {
+  roleCeiling?: SessionRoleCeiling | null
+): Promise<TUser & { role?: string; capabilities: string[]; roleCeiling?: SessionRoleCeiling }> {
   let memberRow: MemberRoleRow;
 
   if (user?.id) {
@@ -58,10 +58,10 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
 
   const capabilities = user?.capabilities ?? [];
 
-  if (isRoleCeilingSet(roleCeiling)) {
+  if (roleCeiling !== null && roleCeiling !== undefined) {
     // `user.role` is the admin flag, which the `admin` alias would clamp to 'dj', so only the membership row is read.
     const account = capAccountAtCeiling({ role: memberRow?.role, capabilities }, roleCeiling);
-    return { ...user, ...account, roleCeiling: DEVICE_SESSION_ROLE_CEILING };
+    return { ...user, ...account, roleCeiling };
   }
 
   // With no organization membership, or a failed query, the user's own fields stand.
@@ -74,8 +74,14 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
  */
 export const definePayloadFor =
   (fetchMemberRole: FetchMemberRole, onError: (error: unknown) => void) =>
-  ({ user, session }: { user: { id: string } & Record<string, unknown>; session: Record<string, unknown> }) =>
-    buildJwtPayload(user, fetchMemberRole, onError, session.roleCeiling as string | null | undefined);
+  ({
+    user,
+    session,
+  }: {
+    user: { id: string } & Record<string, unknown>;
+    session: { roleCeiling?: SessionRoleCeiling | null } & Record<string, unknown>;
+  }) =>
+    buildJwtPayload(user, fetchMemberRole, onError, session.roleCeiling);
 
 /**
  * Build the `id_token` additional-info claim for the OIDC provider.

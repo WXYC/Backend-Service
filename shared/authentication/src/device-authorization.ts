@@ -16,6 +16,9 @@ export const DEVICE_TOKEN_PATH = '/device/token';
 /** The role a QR sign-in session is capped at (BS#3857). */
 export const DEVICE_SESSION_ROLE_CEILING = 'dj' satisfies WXYCRole;
 
+/** What a session's `role_ceiling` may hold. A session with no ceiling is `null` or has no value. */
+export type SessionRoleCeiling = typeof DEVICE_SESSION_ROLE_CEILING;
+
 /**
  * Reject non-DJ users at /device/approve. Exported so the unit test can
  * exercise the policy without standing up the better-auth middleware.
@@ -52,7 +55,7 @@ export async function applyDeviceApproveRoleGate(
 /** The parts of the endpoint context `stampDeviceSessionOnCreate` reads. */
 export type SessionCreateContext = {
   path?: string;
-  context?: { session?: { session?: { token: string; roleCeiling?: string | null } } | null };
+  context?: { session?: { session?: { token: string; roleCeiling?: SessionRoleCeiling | null } } | null };
 };
 
 /**
@@ -64,9 +67,10 @@ export type SessionCreateContext = {
  * hard cap against rolling refresh, and it is capped at DJ whatever the approver's role (BS#3857).
  *
  * On any other route, a session created while the request's caller session is role-capped inherits that cap (BS#3953):
- * the ceiling as it is, the hard cap, and an expiry no later than it. `ctx.context.session` is the filtered session,
- * without the hard cap, so `readDeviceFlowCap` reads it from the caller's row; if it cannot, the create is refused
- * (`false`). The step-up sign-in routes load no caller session before creating one, so theirs stay uncapped.
+ * the ceiling, the hard cap, and an expiry no later than it. `ctx.context.session` is the filtered session,
+ * without the hard cap, so `readDeviceFlowCap` reads it from the caller's row; if it cannot, or the caller's ceiling
+ * is not DEVICE_SESSION_ROLE_CEILING, the create is refused (`false`). The step-up sign-in routes load no caller
+ * session before creating one, so theirs stay uncapped.
  * `/email-otp/verify-email` creates its session without reading the caller's, so this backstop does not cover it.
  */
 export async function stampDeviceSessionOnCreate(
@@ -86,12 +90,16 @@ export async function stampDeviceSessionOnCreate(
     return undefined;
   }
   try {
+    // The type rules this out, but the column is a varchar.
+    if (caller.roleCeiling !== DEVICE_SESSION_ROLE_CEILING) {
+      throw new Error(`The caller session has a role ceiling other than ${DEVICE_SESSION_ROLE_CEILING}`);
+    }
     const cap = await readDeviceFlowCap(caller.token);
     if (!cap) {
       throw new Error('The role-capped caller session has no hard cap to pass on');
     }
     const expiresAt = new Date(Math.min((data.expiresAt as Date).getTime(), cap.getTime()));
-    return { data: { ...data, expiresAt, deviceFlowExpiresAt: cap, roleCeiling: caller.roleCeiling } };
+    return { data: { ...data, expiresAt, deviceFlowExpiresAt: cap, roleCeiling: DEVICE_SESSION_ROLE_CEILING } };
   } catch (error) {
     onError(error);
     return false;
@@ -169,7 +177,7 @@ export const STEP_UP_SIGN_IN_PATHS: readonly string[] = ['/sign-in/username', '/
 
 /** The parts of an `auth.api.getSession` result the step-up revocation reads. */
 export type CarriedSession = {
-  session: { token: string; roleCeiling?: string | null };
+  session: { token: string; roleCeiling?: SessionRoleCeiling | null };
   user: { id: string };
 };
 

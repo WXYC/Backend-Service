@@ -1,7 +1,7 @@
 import { NextFunction, Request, Response } from 'express';
 import { createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from 'jose';
-import { AccessControlStatement, WXYCRole, WXYCRoles, isRoleCeilingSet, normalizeRole } from './auth.roles';
-import type { DEVICE_SESSION_ROLE_CEILING } from './device-authorization';
+import { AccessControlStatement, WXYCRole, WXYCRoles, isRoleCappedSession, normalizeRole } from './auth.roles';
+import type { SessionRoleCeiling } from './device-authorization';
 
 // JWT payload structure expected from better-auth JWT plugin
 // When used with organization plugin, tokens include user info and organization role
@@ -15,7 +15,7 @@ export type WXYCAuthJwtPayload = JWTPayload & {
   banned?: boolean;
   banReason?: string | null;
   capabilities?: string[]; // Per-user grants independent of role (auth_user.capabilities)
-  roleCeiling?: typeof DEVICE_SESSION_ROLE_CEILING; // On a capped (QR) session's token: `role` is already clamped and `capabilities` admit nobody
+  roleCeiling?: SessionRoleCeiling; // On a capped (QR) session's token: `role` is already clamped and `capabilities` admit nobody
   admittedByCapability?: string; // Set by requirePermissions only when a capability admitted a role that fell short
 };
 
@@ -239,11 +239,7 @@ export function requirePermissions(required: RequiredPermissions, options: Requi
 
       if (!ok) {
         // A capped token is never admitted by capability (BS#3858), whatever its claim holds.
-        if (
-          options.capability &&
-          !isRoleCeilingSet(payload.roleCeiling) &&
-          holdsCapability(payload, options.capability)
-        ) {
+        if (options.capability && !isRoleCappedSession(payload) && holdsCapability(payload, options.capability)) {
           req.auth = { ...req.auth, admittedByCapability: options.capability };
           return next();
         }

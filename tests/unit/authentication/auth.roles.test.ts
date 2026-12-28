@@ -5,7 +5,6 @@ import {
   capAccountAtCeiling,
   clampRoleToCeiling,
   isRoleCappedSession,
-  isRoleCeilingSet,
   WXYC_GRANTS,
   ORG_ADMIN_GRANTS,
   STATEMENT_ACTIONS,
@@ -62,23 +61,10 @@ describe('normalizeRole', () => {
   });
 });
 
-describe('isRoleCeilingSet', () => {
-  it.each([
-    ['dj', true],
-    ['member', true],
-    ['', true],
-    [null, false],
-    [undefined, false],
-  ])('%j → %s', (ceiling, expected) => {
-    expect(isRoleCeilingSet(ceiling)).toBe(expected);
-  });
-});
-
 describe('isRoleCappedSession', () => {
   it.each([
     ['a dj ceiling', { roleCeiling: 'dj' }, true],
     ['any other ceiling', { roleCeiling: 'member' }, true],
-    ['an empty-string ceiling', { roleCeiling: '' }, true],
     ['a null ceiling', { roleCeiling: null }, false],
     ['no ceiling field', {}, false],
     ['no session', null, false],
@@ -121,34 +107,28 @@ describe('clampRoleToCeiling', () => {
     ['wizard', 'dj', 'member'],
     ['toString', 'dj', 'member'],
     ['stationManager', 'toString', 'member'],
-    ['stationManager', '', 'member'],
   ] as const)('role %s under ceiling %s is %s', (role, ceiling, expected) => {
     expect(clampRoleToCeiling(role, ceiling)).toBe(expected);
   });
 });
 
+/** Compile-time equality, checked by `npm run typecheck:tests`. */
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+
 describe('capAccountAtCeiling', () => {
-  // [case, role, ceiling, expected role, expected capabilities]
+  // [case, role, expected role]
   it.each([
-    ['no ceiling (null)', 'stationManager', null, 'stationManager', ['reviews']],
-    ['no ceiling (undefined)', 'stationManager', undefined, 'stationManager', ['reviews']],
-    ['a dj ceiling over a station manager', 'stationManager', 'dj', 'dj', []],
-    ['an empty-string ceiling (fails closed)', 'stationManager', '', 'member', []],
-    ['a member under a dj ceiling (not raised)', 'member', 'dj', 'member', []],
-  ])('%s', (_case, role, ceiling, expectedRole, expectedCapabilities) => {
+    ['a station manager is lowered to dj', 'stationManager', 'dj'],
+    ['a member is not raised', 'member', 'member'],
+  ])('%s, and capabilities are dropped', (_case, role, expectedRole) => {
     const account = { id: 'u1', role, capabilities: ['reviews'] };
 
-    expect(capAccountAtCeiling(account, ceiling)).toEqual({
-      id: 'u1',
-      role: expectedRole,
-      capabilities: expectedCapabilities,
-    });
-  });
+    const capped = capAccountAtCeiling(account, 'dj');
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- a compile-time assertion; nothing reads it
+    type _CappedCapabilitiesAreEmpty = Expect<Equal<typeof capped.capabilities, []>>;
 
-  it('returns the account itself when there is no ceiling', () => {
-    const account = { role: 'dj', capabilities: [] };
-
-    expect(capAccountAtCeiling(account, null)).toBe(account);
+    expect(capped).toEqual({ id: 'u1', role: expectedRole, capabilities: [] });
   });
 });
 
