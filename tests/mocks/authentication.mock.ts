@@ -54,6 +54,9 @@ export { roleGrants } from '../../shared/authentication/src/auth.roles';
 // Real implementation, same convention: `clampRoleToCeiling` is pure role ranking with no auth/database dependency.
 export { clampRoleToCeiling } from '../../shared/authentication/src/auth.roles';
 
+// Real implementation, same convention: `capAccountAtCeiling` is the pure shape built on `clampRoleToCeiling`.
+export { capAccountAtCeiling } from '../../shared/authentication/src/auth.roles';
+
 // Real implementation, same convention: the two "is this session capped?" predicates are pure null checks.
 export { isRoleCeilingSet, isRoleCappedSession } from '../../shared/authentication/src/auth.roles';
 

@@ -497,6 +497,24 @@ export function clampRoleToCeiling<TRole extends string | null | undefined>(
 }
 
 /**
+ * The account a session capped at `ceiling` acts as (BS#3858): its role clamped by `clampRoleToCeiling`, and no
+ * capabilities. No ceiling returns `account` itself.
+ */
+export function capAccountAtCeiling<
+  TAccount extends { role: string | null | undefined; capabilities: readonly string[] },
+>(
+  account: TAccount,
+  ceiling: string | null | undefined
+):
+  | TAccount
+  | (Omit<TAccount, 'role' | 'capabilities'> & { role: TAccount['role'] | ImplementedRole; capabilities: [] }) {
+  if (!isRoleCeilingSet(ceiling)) {
+    return account;
+  }
+  return { ...account, role: clampRoleToCeiling(account.role, ceiling), capabilities: [] };
+}
+
+/**
  * Whether `role` (a stored role string, possibly absent) holds every action in
  * `statement`. The one expression behind "may this caller…" checks and "could
  * this other account…" checks alike; an unknown or missing role grants nothing.

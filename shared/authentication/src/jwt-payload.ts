@@ -15,7 +15,7 @@
  * Same shape as `device-authorization.ts`.
  */
 
-import { clampRoleToCeiling, isRoleCeilingSet } from './auth.roles';
+import { capAccountAtCeiling, isRoleCeilingSet } from './auth.roles';
 import { DEVICE_SESSION_ROLE_CEILING } from './device-authorization';
 
 /** A single `auth_member` row's role, or `undefined` when the user has no membership. */
@@ -56,13 +56,14 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
     }
   }
 
+  const capabilities = user?.capabilities ?? [];
+
   if (isRoleCeilingSet(roleCeiling)) {
     // `user.role` is the admin flag, which the `admin` alias would clamp to 'dj', so only the membership row is read.
-    const role = clampRoleToCeiling(memberRow?.role, roleCeiling);
-    return { ...user, role, capabilities: [], roleCeiling: DEVICE_SESSION_ROLE_CEILING };
+    const account = capAccountAtCeiling({ role: memberRow?.role, capabilities }, roleCeiling);
+    return { ...user, ...account, roleCeiling: DEVICE_SESSION_ROLE_CEILING };
   }
 
-  const capabilities = user?.capabilities ?? [];
   // With no organization membership, or a failed query, the user's own fields stand.
   return memberRow ? { ...user, role: memberRow.role, capabilities } : { ...user, capabilities };
 }
