@@ -44,9 +44,15 @@ app.use(express.json());
 app.use('/feature-access', feature_access_route);
 
 /** The token as minted: `claimed` is the capabilities claim, which the route must not read. */
-const signIn = (role: string | undefined, claimed: string[] = []) =>
+const signIn = (role: string | undefined, claimed: string[] = [], roleCeiling?: string) =>
   mockedJwtVerify.mockResolvedValue({
-    payload: { sub: 'test-user-id', email: 'test@wxyc.org', capabilities: claimed, ...(role ? { role } : {}) },
+    payload: {
+      sub: 'test-user-id',
+      email: 'test@wxyc.org',
+      capabilities: claimed,
+      ...(role ? { role } : {}),
+      ...(roleCeiling === undefined ? {} : { roleCeiling }),
+    },
     protectedHeader: { alg: 'RS256' },
     key: {} as never,
   });
@@ -105,6 +111,29 @@ describe('GET /feature-access', () => {
     mockMemberAccount.mockResolvedValue(account(['dj']));
     expect((await get()).body.reviews.can_see).toBe(false);
   });
+
+  // A QR session's token carries `roleCeiling`; the account read from the database is judged under it (BS#3861).
+  it.each`
+    session               | roles                      | capabilities        | ceiling      | audience      | canSee
+    ${'station manager'}  | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
+    ${'music director'}   | ${['dj', 'musicDirector']} | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
+    ${'station manager'}  | ${['stationManager']}      | ${[]}               | ${undefined} | ${'staff'}    | ${true}
+    ${'station manager'}  | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'everyone'} | ${true}
+    ${'DJ'}               | ${['dj']}                  | ${['reviews_beta']} | ${'dj'}      | ${'staff'}    | ${false}
+    ${'DJ'}               | ${['dj']}                  | ${['reviews_beta']} | ${undefined} | ${'staff'}    | ${true}
+    ${'member'}           | ${['member']}              | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
+    ${'no membership'}    | ${[]}                      | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
+    ${'empty ceiling DJ'} | ${['dj']}                  | ${[]}               | ${''}        | ${'everyone'} | ${false}
+  `(
+    '$session with ceiling $ceiling, capabilities $capabilities, at $audience answers can_see $canSee',
+    async ({ roles, capabilities, ceiling, audience, canSee }) => {
+      givenAudience(audience);
+      signIn('dj', [], ceiling);
+      mockMemberAccount.mockResolvedValue(account(roles, capabilities));
+
+      expect((await get()).body).toEqual({ reviews: { audience, can_see: canSee } });
+    }
+  );
 
   it('answers can_see false for an account with no membership, which has no role', async () => {
     givenAudience('everyone');

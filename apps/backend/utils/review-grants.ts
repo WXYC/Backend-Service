@@ -36,7 +36,7 @@ export const highestRole = (roles: Iterable<string | null | undefined>): string 
     undefined
   );
 
-/** The account a feature-access check judges, from `memberAccount`'s read: its strongest membership role and its `auth_user.capabilities`. The one place that builds it, so `GET /feature-access` and `/intake`'s ask cannot disagree on an account. */
+/** The account a feature-access check judges, from `memberAccount`'s read: its strongest membership role and its `auth_user.capabilities`. The one place that builds it, so `GET /feature-access` and `/intake`'s ask cannot disagree on an account. The one difference: `GET /feature-access` then clamps a caller whose token carries `roleCeiling` (BS#3861). */
 export const featureAccountOf = ({
   roles,
   capabilities,
