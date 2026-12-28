@@ -45,7 +45,8 @@ const REFUSED_ROUTES: ReadonlySet<string> = new Set([
   '/link-social',
   '/list-accounts',
   '/list-sessions',
-  // The ID token and userinfo claims carry the uncapped role, and only this step knows the session.
+  // The ID token and userinfo claims carry the uncapped role, and they are built without the session. The other way
+  // into this step, better-auth's resume of a pending authorization, is closed by `dropLoginPromptCookie`.
   '/oauth2/authorize',
   '/refresh-token',
   '/revoke-other-sessions',
@@ -66,7 +67,11 @@ export function isRoleCappedSession(session: { roleCeiling?: string | null } | n
 export async function refuseRoleCappedSession(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     if (res.locals[RESOLVED_SESSION_LOCAL] === undefined) {
-      res.locals[RESOLVED_SESSION_LOCAL] = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+      res.locals[RESOLVED_SESSION_LOCAL] = await auth.api.getSession({
+        headers: fromNodeHeaders(req.headers),
+        // No refresh write for a request that may be refused, and no session cookie to trigger the OIDC resume.
+        query: { disableRefresh: true },
+      });
     }
   } catch (error) {
     console.error('[ROLE CAP] Failed to resolve the session:', error);
@@ -95,9 +100,36 @@ const isRefusedToCappedSessions = (path: string): boolean =>
   (path.startsWith('/organization/') && !ORGANIZATION_READS.has(path)) ||
   REFUSED_ROUTES.has(path);
 
-/** `refuseRoleCappedSession` for the refused routes; every other path, the step-up sign-ins included, is untouched. */
+/** The signed cookie naming a pending OIDC authorization. better-auth sets and reads it under this name, unprefixed. */
+const LOGIN_PROMPT_COOKIE = 'oidc_login_prompt';
+
+/**
+ * better-auth's oidc-provider after-hook resumes `/oauth2/authorize` on any endpoint whose response sets the session
+ * cookie while the request carries this cookie, which an anonymous caller can obtain and replay. `/get-session`
+ * refreshes a QR session's cookie on every call, so the cookie is removed everywhere except the sign-ins, whose new
+ * session has no ceiling. Removes every pair of that name, splitting on `;` as better-auth's cookie parsers do.
+ */
+function dropLoginPromptCookie(req: Request): void {
+  if (req.headers.cookie === undefined) {
+    return;
+  }
+  req.headers.cookie = req.headers.cookie
+    .split(';')
+    .filter((pair) => pair.split('=')[0].trim() !== LOGIN_PROMPT_COOKIE)
+    .join(';')
+    .trim();
+}
+
+/**
+ * `refuseRoleCappedSession` for the refused routes. Also drops the login-prompt cookie from every request outside
+ * `/sign-in/`; nothing else about other paths changes.
+ */
 export function refuseRoleCappedRoutes(req: Request, res: Response, next: NextFunction): void {
-  if (!isRefusedToCappedSessions(routedPath(req))) {
+  const path = routedPath(req);
+  if (!path.startsWith('/sign-in/')) {
+    dropLoginPromptCookie(req);
+  }
+  if (!isRefusedToCappedSessions(path)) {
     next();
     return;
   }

@@ -546,9 +546,66 @@ describe('QR device-authorization (ADR 0008)', () => {
              WHERE action = $1 AND actor_user_id = $2 AND occurred_at >= $3::timestamptz`,
             [action, managerId, now]
           );
-          if (rows.length === 0) await new Promise((resolve) => setTimeout(resolve, 250));
+          if (rows.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
         }
         expect([action, [...rows]]).toEqual([action, [{ outcome: 403, error_code: 'ROLE_CAPPED_SESSION' }]]);
+      }
+    });
+
+    // better-auth's OIDC after-hook resumes a pending authorization, named by a signed cookie that an anonymous
+    // caller can get, on any response that sets the session cookie. /get-session does for every QR session.
+    test('a pending OIDC authorization is resumed by a sign-in, never by a QR session', async () => {
+      const clientId = 'bs3859-resume';
+      const redirectUri = 'https://bs3859.wxyc.invalid/callback';
+      const [{ id: userId }] = await sql.unsafe(`SELECT id FROM auth_user WHERE username = 'test_dj1'`);
+      const [{ now }] = await sql.unsafe(`SELECT now()::text AS now`);
+      const codeRows = async () => {
+        const [{ count }] = await sql.unsafe(
+          `SELECT count(*)::int AS count FROM auth_verification
+           WHERE strpos(value, $1) > 0 AND strpos(value, $2) > 0`,
+          [clientId, userId]
+        );
+        return count;
+      };
+      try {
+        await sql.unsafe(
+          `INSERT INTO auth_oauth_application (id, name, client_id, redirect_urls, type)
+           VALUES ($1, $1, $1, $2, 'public')`,
+          [clientId, redirectUri]
+        );
+        const query = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          response_type: 'code',
+          scope: 'openid',
+          code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+          code_challenge_method: 'S256',
+        });
+        const anonymous = await fetch(`${authBaseUrl}/oauth2/authorize?${query}`, { redirect: 'manual' });
+        const prompt = anonymous.headers.getSetCookie().find((c) => c.startsWith('oidc_login_prompt='));
+        expect(prompt).toBeDefined();
+        const promptPair = prompt.split(';')[0];
+
+        const qrSession = await qrSignIn(authBaseUrl, 'test_dj1');
+        const res = await call({ Cookie: `${qrSession.cookie}; ${promptPair}` }, '/get-session');
+
+        expect([res.status, res.body?.user?.id, res.body?.redirect]).toEqual([200, userId, undefined]);
+        expect(await codeRows()).toBe(0);
+
+        // The control: the same cookie on a password sign-in does resume. The status is not asserted, since a
+        // database-registered client needs a consent page and this deployment has none.
+        await call({ Cookie: promptPair }, '/sign-in/username', { username: 'test_dj1', password: 'testpassword123' });
+
+        expect(await codeRows()).toBe(1);
+      } finally {
+        await sql.unsafe(`DELETE FROM auth_verification WHERE strpos(value, $1) > 0`, [clientId]);
+        await sql.unsafe(`DELETE FROM auth_oauth_application WHERE client_id = $1`, [clientId]);
+        await sql.unsafe(`DELETE FROM auth_session WHERE user_id = $1 AND created_at >= $2::timestamptz`, [
+          userId,
+          now,
+        ]);
       }
     });
 

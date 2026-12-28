@@ -114,6 +114,7 @@ describe('role-capped session guard', () => {
   let server: http.Server;
   let port: number;
   let resolvedAtHandler: unknown;
+  let cookieAtHandler: string | undefined;
   const reached = jest.fn();
   const getSession = jest.spyOn(auth.api, 'getSession') as unknown as jest.Mock<(args: unknown) => Promise<Resolved>>;
 
@@ -121,8 +122,9 @@ describe('role-capped session guard', () => {
     const app = express();
     app.use('/auth/admin', refuseRoleCappedSession);
     app.use('/auth', refuseRoleCappedRoutes);
-    app.use((_req, res) => {
+    app.use((req, res) => {
       reached();
+      cookieAtHandler = req.headers.cookie;
       resolvedAtHandler = res.locals[RESOLVED_SESSION_LOCAL];
       res.status(200).json({ reached: true });
     });
@@ -140,6 +142,7 @@ describe('role-capped session guard', () => {
     reached.mockClear();
     getSession.mockReset();
     resolvedAtHandler = undefined;
+    cookieAtHandler = undefined;
   });
 
   const send = (method: string, path: string, headers: Record<string, string> = {}) =>
@@ -186,6 +189,8 @@ describe('role-capped session guard', () => {
 
     expect(getSession).toHaveBeenCalledWith({
       headers: expect.objectContaining({ authorization: 'Bearer abc', cookie: 'better-auth.session_token=x' }),
+      // A request that is about to be refused must not write a session refresh first.
+      query: { disableRefresh: true },
     });
   });
 
@@ -216,6 +221,46 @@ describe('role-capped session guard', () => {
       tags: { subsystem: 'role-capped-session-guard' },
     });
   });
+
+  // better-auth's OIDC after-hook resumes /oauth2/authorize from this cookie on any response that sets the
+  // session cookie, so it only survives on the sign-ins, which create a new, uncapped session.
+  it.each([
+    ['the only pair', 'oidc_login_prompt=%7B%7D.sig%3D', ''],
+    ['the first pair', 'oidc_login_prompt=x; a=1', 'a=1'],
+    ['a middle pair', 'a=1; oidc_login_prompt=x; b=2', 'a=1; b=2'],
+    ['a repeated, padded name', 'a=1;  oidc_login_prompt =x;oidc_login_prompt=y', 'a=1'],
+    ['a pair after a valueless one', 'junk; oidc_login_prompt=x', 'junk'],
+    [
+      'only look-alikes',
+      'oidc_consent_prompt=c; xoidc_login_prompt=1; a=oidc_login_prompt',
+      'oidc_consent_prompt=c; xoidc_login_prompt=1; a=oidc_login_prompt',
+    ],
+  ])('drops the login-prompt cookie: %s', async (_label, cookie, expected) => {
+    await send('GET', '/auth/get-session', { cookie });
+
+    expect(cookieAtHandler).toBe(expected);
+    expect(getSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['GET', '/auth/get-session'],
+    ['POST', '/auth/device/token'],
+    ['GET', '/auth/sign-in'],
+    ['GET', '/auth/sign-in/../get-session'],
+  ])('drops it on %s %s', async (method, path) => {
+    await send(method, path, { cookie: 'a=1; oidc_login_prompt=x' });
+
+    expect(cookieAtHandler).toBe('a=1');
+  });
+
+  it.each(['/auth/sign-in/email', '/auth/sign-in/username', '/auth/sign-in/email-otp'])(
+    'keeps it on %s, where the sign-in resumes the authorization',
+    async (path) => {
+      await send('POST', path, { cookie: 'a=1; oidc_login_prompt=x' });
+
+      expect(cookieAtHandler).toBe('a=1; oidc_login_prompt=x');
+    }
+  );
 
   it('does not resolve a session on an open route', async () => {
     await send('POST', '/auth/sign-in/email');

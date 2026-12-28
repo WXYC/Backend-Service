@@ -168,7 +168,9 @@ A request from a session with any `role_ceiling`, by cookie or bearer, gets:
 - **Admin:** everything under `/auth/admin/`.
 - **Organization:** everything under `/auth/organization/` except the known reads (`ORGANIZATION_READS`), so a route a better-auth upgrade adds is refused until someone lists it. `set-active` is refused.
 - **Account:** `list-sessions`, `revoke-sessions`, `revoke-other-sessions`, `update-session`, `change-password`, `change-email`, `email-otp/change-email`, `email-otp/request-email-change`, `delete-user` (and its callback), `link-social`, `unlink-account`, `list-accounts`, `account-info`, `get-access-token`, `refresh-token`.
-- **OIDC:** `/auth/oauth2/authorize`. The ID token and userinfo claims carry the uncapped station role, and the authorization step is the only one that knows the session.
+- **OIDC:** `/auth/oauth2/authorize`. The ID token and userinfo claims carry the uncapped station role and are built without the session, so the refusal has to happen at authorization.
+
+**The resume path.** `/oauth2/authorize` is not the only way into the authorization step. better-auth's `oidc-provider` plugin has an after-hook that resumes a pending authorization on any endpoint whose response sets the session cookie, while the request carries the signed `oidc_login_prompt` cookie. An anonymous caller can get that cookie and replay it, and `/auth/get-session` sets the session cookie for every QR session. The same guard therefore removes `oidc_login_prompt` from the `Cookie` header of every `/auth` request outside `/auth/sign-in/`, so only a sign-in, which creates a session with no ceiling, resumes an authorization. Nothing is refused, and other cookies are untouched. Re-check the hook on a better-auth upgrade.
 
 Still open: `sign-out`, `revoke-session`, `update-user` and `/auth/wxyc/update-identity` (preferences and names; better-auth refuses `email` on `update-user`), and the sign-in routes (`/auth/sign-in/*`, `email-otp/send-verification-otp`), which are how the user lifts the cap. `/auth/device/*` is not guarded: approving another QR creates another capped session.
 
