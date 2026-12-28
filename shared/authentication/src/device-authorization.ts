@@ -1,5 +1,5 @@
 import { APIError } from 'better-auth/api';
-import { WXYCRoles, type WXYCRole } from './auth.roles';
+import { WXYCRoles, isRoleCappedSession, type WXYCRole } from './auth.roles';
 
 // QR device-authorization session TTL (ADR 0008). Browser sessions created
 // via /device/token live for 12h, long enough to cover a longest-possible
@@ -149,7 +149,7 @@ export async function revokeSteppedUpDeviceSession(
   }
   try {
     const carried = await readCarriedSession();
-    if (!carried?.session.roleCeiling || carried.user.id !== newSession.user.id) {
+    if (!carried || !isRoleCappedSession(carried.session) || carried.user.id !== newSession.user.id) {
       return;
     }
     await deleteSession(carried.session.token);

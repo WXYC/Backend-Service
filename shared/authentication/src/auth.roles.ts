@@ -467,6 +467,16 @@ export function normalizeRole(role: string): ImplementedRole | undefined {
   return canonicalizeRole(role);
 }
 
+/** Whether a session ceiling is set. Fails closed: anything but `null` and `undefined` is a ceiling, `''` included. */
+export function isRoleCeilingSet(ceiling: string | null | undefined): ceiling is string {
+  return ceiling !== null && ceiling !== undefined;
+}
+
+/** `isRoleCeilingSet` for a session, which an anonymous caller does not have. */
+export function isRoleCappedSession(session: { roleCeiling?: string | null } | null | undefined): boolean {
+  return isRoleCeilingSet(session?.roleCeiling);
+}
+
 /**
  * The role a session capped at `ceiling` acts with (BS#3858). No ceiling leaves `role` as it is. Under one, it is the
  * lower of the two by `roleToAuthorization`, and `member` when either is missing or unrecognised.
@@ -475,10 +485,14 @@ export function clampRoleToCeiling<TRole extends string | null | undefined>(
   role: TRole,
   ceiling: string | null | undefined
 ): TRole | ImplementedRole {
-  if (ceiling === null || ceiling === undefined) return role;
+  if (!isRoleCeilingSet(ceiling)) {
+    return role;
+  }
   const held = role ? normalizeRole(role) : undefined;
   const cap = normalizeRole(ceiling);
-  if (!held || !cap) return 'member';
+  if (!held || !cap) {
+    return 'member';
+  }
   return roleToAuthorization(held) < roleToAuthorization(cap) ? held : cap;
 }
 

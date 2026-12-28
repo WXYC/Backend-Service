@@ -15,7 +15,8 @@
  * Same shape as `device-authorization.ts`.
  */
 
-import { clampRoleToCeiling } from './auth.roles';
+import { clampRoleToCeiling, isRoleCeilingSet } from './auth.roles';
+import { DEVICE_SESSION_ROLE_CEILING } from './device-authorization';
 
 /** A single `auth_member` row's role, or `undefined` when the user has no membership. */
 export type MemberRoleRow = { role: string } | undefined;
@@ -44,7 +45,7 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
   fetchMemberRole: FetchMemberRole,
   onError: (error: unknown) => void,
   roleCeiling?: string | null
-): Promise<TUser & { role?: string; capabilities: string[]; roleCeiling?: 'dj' }> {
+): Promise<TUser & { role?: string; capabilities: string[]; roleCeiling?: typeof DEVICE_SESSION_ROLE_CEILING }> {
   let memberRow: MemberRoleRow;
 
   if (user?.id) {
@@ -55,9 +56,10 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
     }
   }
 
-  if (roleCeiling !== null && roleCeiling !== undefined) {
+  if (isRoleCeilingSet(roleCeiling)) {
     // `user.role` is the admin flag, which the `admin` alias would clamp to 'dj', so only the membership row is read.
-    return { ...user, role: clampRoleToCeiling(memberRow?.role, roleCeiling), capabilities: [], roleCeiling: 'dj' };
+    const role = clampRoleToCeiling(memberRow?.role, roleCeiling);
+    return { ...user, role, capabilities: [], roleCeiling: DEVICE_SESSION_ROLE_CEILING };
   }
 
   const capabilities = user?.capabilities ?? [];

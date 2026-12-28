@@ -11,6 +11,7 @@
  */
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 
+import * as deviceAuthorization from '../../../shared/authentication/src/device-authorization';
 import { buildJwtPayload, buildOidcUserInfoClaim } from '../../../shared/authentication/src/jwt-payload';
 
 type FetchMock = jest.Mock<(userId: string) => Promise<{ role: string } | undefined>>;
@@ -116,6 +117,14 @@ describe('buildJwtPayload under a session role ceiling (BS#3858)', () => {
     const payload = await buildJwtPayload(user, fetch, onError, ceiling);
 
     expect(payload).toEqual({ id: 'u1', email: 'dj@wxyc.org', role, capabilities: [], roleCeiling: 'dj' });
+  });
+
+  it('takes the emitted roleCeiling claim from DEVICE_SESSION_ROLE_CEILING', async () => {
+    const constant = jest.replaceProperty(deviceAuthorization, 'DEVICE_SESSION_ROLE_CEILING', 'member' as 'dj');
+    const payload = await buildJwtPayload(user, found('dj'), onError, 'dj');
+    constant.restore();
+
+    expect(payload.roleCeiling).toBe('member');
   });
 
   it('caps a user with no id', async () => {

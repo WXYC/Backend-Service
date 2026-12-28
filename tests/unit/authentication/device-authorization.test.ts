@@ -186,8 +186,8 @@ describe('revokeSteppedUpDeviceSession (BS#3862)', () => {
     expect(STEP_UP_SIGN_IN_PATHS).toEqual(['/sign-in/username', '/sign-in/email', '/sign-in/email-otp']);
   });
 
-  it("deletes the same user's capped session", async () => {
-    const read = jest.fn(() => Promise.resolve(qrSession));
+  it.each(['dj', ''])("deletes the same user's session capped at %j", async (roleCeiling) => {
+    const read = jest.fn(() => Promise.resolve({ ...qrSession, session: { token: 'qr-token', roleCeiling } }));
 
     await revokeSteppedUpDeviceSession(newSession, read, deleteSession, onError);
 

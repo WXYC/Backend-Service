@@ -3,6 +3,8 @@ import {
   WXYCRoles,
   normalizeRole,
   clampRoleToCeiling,
+  isRoleCappedSession,
+  isRoleCeilingSet,
   WXYC_GRANTS,
   ORG_ADMIN_GRANTS,
   STATEMENT_ACTIONS,
@@ -56,6 +58,32 @@ describe('normalizeRole', () => {
 
   it('should return undefined for an unrecognized role', () => {
     expect(normalizeRole('unknown')).toBeUndefined();
+  });
+});
+
+describe('isRoleCeilingSet', () => {
+  it.each([
+    ['dj', true],
+    ['member', true],
+    ['', true],
+    [null, false],
+    [undefined, false],
+  ])('%j → %s', (ceiling, expected) => {
+    expect(isRoleCeilingSet(ceiling)).toBe(expected);
+  });
+});
+
+describe('isRoleCappedSession', () => {
+  it.each([
+    ['a dj ceiling', { roleCeiling: 'dj' }, true],
+    ['any other ceiling', { roleCeiling: 'member' }, true],
+    ['an empty-string ceiling', { roleCeiling: '' }, true],
+    ['a null ceiling', { roleCeiling: null }, false],
+    ['no ceiling field', {}, false],
+    ['no session', null, false],
+    ['an undefined session', undefined, false],
+  ])('%s → %s', (_label, session, expected) => {
+    expect(isRoleCappedSession(session)).toBe(expected);
   });
 });
 
