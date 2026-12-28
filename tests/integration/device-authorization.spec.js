@@ -10,8 +10,9 @@
  * rejects their own pending code, browser sees `access_denied`), the
  * `slow_down` polling contract (RFC 8628 §3.5), the rolling-refresh
  * guard (getSession must not walk a 12h device-flow session back out to
- * the 7d default), and the step-up sign-in that replaces a QR session
- * (BS#3862).
+ * the 7d default), the step-up sign-in that replaces a QR session
+ * (BS#3862), and the revocation of a session the create hook did not stamp
+ * (BS#3945).
  *
  * Coordinates with: shared/authentication/src/auth.definition.ts (plugin
  * registration + hooks + session.update.before cap),
@@ -302,6 +303,53 @@ describe('QR device-authorization (ADR 0008)', () => {
 
     // Clean up the session row so we don't leak across specs.
     await sql.unsafe(`DELETE FROM auth_session WHERE token = $1`, [tokenBody.access_token]);
+  });
+
+  describe('a session the create hook did not stamp (BS#3945)', () => {
+    // The auth server is a separate process, so the stamp is undone in the database: the trigger turns the insert of a
+    // stamped QR session into the row a skipped stamp would leave (no ceiling, no cap, a year-long expiry).
+    beforeAll(async () => {
+      await sql.unsafe(`
+        CREATE OR REPLACE FUNCTION unstamp_qr_session() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          NEW.role_ceiling := NULL;
+          NEW.device_flow_expires_at := NULL;
+          NEW.expires_at := NEW.expires_at + interval '365 days';
+          RETURN NEW;
+        END $$`);
+      // A run killed before afterAll leaves the trigger behind.
+      await sql.unsafe(`DROP TRIGGER IF EXISTS unstamp_qr_session ON auth_session`);
+      await sql.unsafe(`
+        CREATE TRIGGER unstamp_qr_session BEFORE INSERT ON auth_session FOR EACH ROW
+        WHEN (NEW.device_flow_expires_at IS NOT NULL) EXECUTE FUNCTION unstamp_qr_session()`);
+    });
+
+    afterAll(async () => {
+      await sql.unsafe(`DROP TRIGGER IF EXISTS unstamp_qr_session ON auth_session`);
+      await sql.unsafe(`DROP FUNCTION IF EXISTS unstamp_qr_session()`);
+    });
+
+    test('/device/token revokes it, sets no cookie and answers server_error', async () => {
+      const { body: codeBody } = await requestDeviceCode(authBaseUrl);
+      const approverCookie = await signIn(authBaseUrl, 'test_dj1');
+      await claimDeviceCode(authBaseUrl, approverCookie, codeBody.user_code);
+      await approveDeviceCode(authBaseUrl, approverCookie, codeBody.user_code);
+      const sessionIds = async () =>
+        (
+          await sql.unsafe(`
+            SELECT s.id FROM auth_session s JOIN auth_user u ON u.id = s.user_id
+            WHERE u.username = 'test_dj1' ORDER BY s.id`)
+        ).map((row) => row.id);
+      const before = await sessionIds();
+
+      const { res, body } = await pollDeviceToken(authBaseUrl, codeBody.device_code);
+
+      expect(res.status).toBe(500);
+      expect(body).toMatchObject({ error: 'server_error' });
+      expect(body.access_token).toBeUndefined();
+      expect(res.headers.getSetCookie()).toEqual([]);
+      expect(await sessionIds()).toEqual(before);
+    });
   });
 
   // BS#3857: the role ceiling is the privilege boundary of a QR session, so it
