@@ -883,7 +883,9 @@ export const library = wxyc_schema.table(
  * titles and primary credits) so a common-word scan never reads the jsonb in
  * `library_track_data`. A record has a row in both tables or in neither. Kept
  * off `library` so the nightly writer does not fire the per-row `cdc_library`
- * trigger. Written by `jobs/library-track-index`; nothing reads it yet.
+ * trigger. Written by `jobs/library-track-index`; read by the shared catalog
+ * matcher while `CATALOG_SHARED_MATCHER_ENABLED` and
+ * `CATALOG_TRACK_INDEX_MATCH_ENABLED` are both on.
  */
 export const library_track_index = wxyc_schema.table(
   'library_track_index',

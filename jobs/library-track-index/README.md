@@ -10,7 +10,7 @@ Fills the two tables catalog track search reads from, out of each record's compi
 | `--dry-run`   | counting pass only; writes nothing, reports `pass_floor_holds`, `count_floor_holds`, `would_delete` and `held`, exits 0 |
 | anything else | refused, exit 1                                                                                                         |
 
-`LIBRARY_TRACK_INDEX_REFRESH_ENABLED` must be `true` for either; otherwise the job logs that nothing was read or written and exits 0. It also needs `LIBRARY_METADATA_URL`, `LML_API_KEY` and the `DB_*` settings. It is a cron job, run with no arguments at 13:37 UTC every day (5:37 AM PST, 6:37 AM PDT), capped at 512m; with the variable unset each run does nothing.
+`LIBRARY_TRACK_INDEX_REFRESH_ENABLED` must be `true` for either; otherwise the job logs that nothing was read or written and exits 0. It also needs `LIBRARY_METADATA_URL`, `LML_API_KEY` and the `DB_*` settings. It is a cron job, run with no arguments at 13:37 UTC every day (5:37 AM PST, 6:37 AM PDT), capped at 512m; with the variable unset each run does nothing. Production has had it set to `true` since 2026-12-28.
 
 ```sh
 docker run --rm --env-file .env -e LIBRARY_TRACK_INDEX_REFRESH_ENABLED=true <image> [--dry-run]

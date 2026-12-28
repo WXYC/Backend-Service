@@ -2,11 +2,21 @@
 
 Architecture and ranking notes for `GET /library`, the WXYC card-catalog search powering the dj-site library lookup.
 
+## What serves production
+
+Since 2026-12-28 production has the three settings below on. The code default of each is still off, and only the literal string `true` turns one on. So a `GET /library/query` request with search text, and a `GET /library` request whose `artist_name` and `album_title` are the same non-blank text, are answered by the shared catalog matcher (`apps/backend/services/library-shared-matcher.service.ts`), not by the ranker described below. Its rules are in [env-vars.md](../env-vars.md#catalog-track-search) and [ADR 0015](../adr/0015-catalog-search-query-operators.md#amendment-get-library-on-the-shared-matcher).
+
+- `CATALOG_SHARED_MATCHER_ENABLED` moves those two request shapes to the shared matcher.
+- `CATALOG_TRACK_INDEX_MATCH_ENABLED` adds track titles and credits to that matcher, and has no effect while the setting above is off.
+- `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` lets the nightly `jobs/library-track-index` run fill the tables those track matches are read from.
+
+The routing and ranker described in the rest of this document are the older path. It still serves the request line (including `GET /library/search`) and every other `GET /library` request, such as different text in the two fields or one field alone. With `CATALOG_SHARED_MATCHER_ENABLED` off, it serves every `GET /library` request.
+
 ## Overview
 
 DJs and music directors search the WXYC catalog (~64K library rows × ~24K artists) to find an album by artist, title, or both. The search has to feel instantaneous: the dj-site issues a query on every keystroke and routes the same string into both the `artist_name` and `album_title` fields ("Both mode"), which is the single most common shape and the one this design optimizes for.
 
-Implementation lives in `apps/backend/services/library.service.ts`. The HTTP entry point is `apps/backend/controllers/library.controller.ts` at `GET /library`.
+The path described below is implemented in `apps/backend/services/library.service.ts`. The HTTP entry point is `apps/backend/controllers/library.controller.ts` at `GET /library`.
 
 ## Why this changed
 
