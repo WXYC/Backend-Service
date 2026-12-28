@@ -6093,7 +6093,9 @@ paths:
         now. The rule: `off` means nobody; `staff` means music director or
         above, or holding the feature's tester capability (`reviews_beta` for
         `reviews`); `everyone` means every account with DJ access. An account
-        without DJ access never sees a feature. `audience` is returned beside
+        without DJ access never sees a feature. A QR sign-in session (a token
+        carrying `roleCeiling`) is judged at no more than that role, with no
+        capabilities. `audience` is returned beside
         `can_see` so a client can tell "hidden for now, opening later" (show
         the staff-phase notice) from "not here". The response holds only the
         caller's own access, never who holds a capability. The audience can

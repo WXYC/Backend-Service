@@ -1,3 +1,4 @@
+import { clampRoleToCeiling } from '@wxyc/authentication';
 import type { FeatureAccessResponse } from '@wxyc/shared/dtos';
 import { RequestHandler } from 'express';
 import { accessAt, audience, FEATURES, type FeatureKey } from '../config/featureAccess.js';
@@ -16,11 +17,14 @@ type _ResponseKeysAreFeatureKeys = Expect<Equal<FeatureKey, keyof FeatureAccessR
  * The signed-in account's audience and access for every feature. The role is the account's strongest `auth_member` role
  * and the capabilities are its `auth_user.capabilities`, both read in one `memberAccount` query, not the token's claims,
  * so a promotion or a grant shows at the next load; the token's role is the one `selectMemberRole` minted from a single
- * row (BS#2286) and lags a promotion. Each feature's flag is read once, and `can_see` is decided from that same read.
+ * row (BS#2286) and lags a promotion. The one claim read is `roleCeiling` (a QR session, BS#3861): under it the role is
+ * clamped and the capabilities are dropped, as they are in that token. Each feature's flag is read once, and `can_see` is decided from that same read.
  * `audience()` never rejects.
  */
 export const getFeatureAccess: RequestHandler = async (req, res) => {
-  const account = featureAccountOf(await memberAccount(req.auth!.id!));
+  const base = featureAccountOf(await memberAccount(req.auth!.id!));
+  const ceiling = req.auth!.roleCeiling;
+  const account = ceiling != null ? { role: clampRoleToCeiling(base.role, ceiling), capabilities: [] } : base;
   const keys = Object.keys(FEATURES) as FeatureKey[];
   const entries = await Promise.all(
     keys.map(async (feature) => {
