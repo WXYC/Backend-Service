@@ -94,6 +94,7 @@ describe.each([
   ['auth.definition.ts', '../../../shared/authentication/src/auth.definition.ts'],
   ['the real-router fixture', 'fixtures/mint-qr-session-jwts.ts'],
 ])('the QR session wiring of %s', (_label, path) => {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename
   const source = readFileSync(resolve(__dirname, path), 'utf8');
 
   it.each([
