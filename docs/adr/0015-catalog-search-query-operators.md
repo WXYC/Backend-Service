@@ -117,15 +117,16 @@ Decided by the maintainer for WXYC/Backend-Service#3949. The guess ran only when
 
 <!-- @rule id=catalog-shared-matcher-guess-beside-songs enforced-by=tests/integration/library-query-shared-matcher-guess.spec.js added=2026-12-27 -->
 
-- **Only a name match stops the closest-spelling guess.** With the track flag on, a query that gets a guess gets it beside its song matches, of either kind, unless a name matches. A name match is a record whose artist name, album title, label or alternate artist name hold every word (levels 1 to 3), or one brought in by another name that is exactly the typed text. The filters apply first, so a name they leave out stops nothing.
+- **Only a name match stops the closest-spelling guess.** With the track flag on, a query that gets a guess gets it beside its song matches, of either kind, unless a name matches. A name match is a record whose artist name, album title, label or alternate artist name hold every word (levels 1 to 3). The filters apply first, so a name they leave out stops nothing.
+- **Another name that is exactly the typed text does not stop it.** Its records keep their place among the names under `relevance`, but the guess is made with or without song matches, as it is with the track flag off, where only a match on levels 1 to 3 counts (WXYC/Backend-Service#1885). So the rule with songs searched is the rule without them plus the song families.
 
-With no name match the page holds one-song matches, then guesses, then other names, then other song matches. A record that is both a one-song match and a guess is a one-song match; one that is a guess and also found by another name or by words spread over several songs is a guess. Each record appears once, and `total` counts it once.
+With no name match the page holds one-song matches, then guesses, then other names, then other song matches. Under `relevance`, records of an other name that is exactly the typed text come ahead of all of these, as they do without a guess; they are no guess however they are spelled. A record that is both a one-song match and a guess is a one-song match; one that is a guess and also found by another name or by words spread over several songs is a guess. Each record appears once, and `total` counts it once.
 
 - **The guess itself does not change.** It is for the same queries (bare words, 2 characters or more, not `missing=true`), compares the same text to the same names with the same floor, and returns at most one page of records, so `total` depends on the page size where guesses are cut off. Under `relevance` the guesses come closest first, then by plays and `id`; a column sort orders them as it does the other families.
 - **Places.** On the first page guesses take the places the one-song matches leave, less those kept for alias and song matches. Later pages hold the remaining names, one-song matches, guesses, aliases and other song matches, in that order.
 - **The later steps do not run more often.** Compilation track credits and LML run, as before, only when no name or track matches. A query with neither runs the whole chain, the guess first.
 
-The guess is part of the matcher's page statement, and is read there only when a track matches and nothing is named. A search that a name matches does not run it, and the merge holds no more than one page of guesses however many songs match.
+The guess is part of the matcher's page statement, and is read there only when a track matches and no record is on levels 1 to 3. A search that such a record matches does not run it, and the merge holds no more than one page of guesses however many songs match. The statement the guess adds reads the record ids and their rank alone, and must pick what the closest-spelling step picks on its own, in its order.
 
 ## Accents on the shared matcher
 

@@ -1,7 +1,8 @@
 /**
  * The closest-spelling guess beside song matches on the shared catalog matcher, against Postgres. With the track index
  * read, only a name match stops the guess: the page is then the one-song matches, the guesses, the records of another
- * name and the other song matches, each record once.
+ * name and the other song matches, each record once. A record of an other name that is exactly the typed text keeps its
+ * place among the names and does not stop the guess.
  *
  * Most query words here are made up, so that no other spec's records answer them or look like them. Results are read
  * through this spec's own records only.
@@ -13,6 +14,7 @@ const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 const ROCK = 11;
 const JAZZ = 7;
 const CD = 1;
+const VINYL = 2;
 const EVERYTHING = 100000;
 
 const many = (count, of) => Array.from({ length: count }, (_, i) => of(i, String(i).padStart(2, '0')));
@@ -43,6 +45,11 @@ const ARTISTS = {
   'Nilüfer Yanya Guess': ['the frimmels'],
   'Nilüfer Yanya Crabs': ['thee plimsole crabs'],
   'Hermanos Gutiérrez Guess': ['the drubbins'],
+  Trundlewicks: [],
+  'Jessica Pratt Wicks': ['the trundlewicks'],
+  // Records of every filter's kind, for the guess inside the matcher against the one that runs alone.
+  Wubblefen: [],
+  'Stereolab Fen': [],
 };
 
 const record = (artist, key, album, titles = [], traits = {}) => [key, artist, album, { ...traits, titles }];
@@ -90,13 +97,31 @@ const RECORDS = [
   record(JESSICA, 'zimName', 'The Zimblatts Reunion'),
   record(VARIOUS, 'zimSpread', 'Zz Zim', ['The Ostinato', 'Zimblatts Dub']),
 
-  // Another name that is exactly the typed text counts as a name.
+  // Another name that is exactly the typed text keeps its place and does not stop the guess.
   record(NILUFER, 'frimAlias', 'Nights P'),
   record('Frimmels', 'frimGuess', 'Nights Q'),
   record(VARIOUS, 'frimSpread', 'Zz Frim', ['The Ostinato', 'Frimmels Dub']),
   // With no song match the guess runs behind it, as it did.
   record('Hermanos Gutiérrez Guess', 'drubAlias', 'Nights R'),
   record('Drubbins', 'drubGuess', 'Nights S'),
+  // A record of an exact other name that is spelled like the typed text too.
+  record('Jessica Pratt Wicks', 'twAlias', 'Nights V'),
+  record('Jessica Pratt Wicks', 'twBoth', 'Trundlewix'),
+  record('Trundlewicks', 'twGuess', 'Nights W'),
+  record(JUANA, 'twOne', 'Zz Tw', ['The Trundlewicks Waltz']),
+  record(VARIOUS, 'twSpread', 'Zz Trun', ['The Ostinato', 'Trundlewicks Dub']),
+
+  // Equal spellings go by plays and then id; the filters each leave some out.
+  record('Wubblefen', 'wfFirst', 'Nights X'),
+  record('Wubblefen', 'wfPlayed', 'Nights Y', [], { plays: 3 }),
+  record('Wubblefen', 'wfJazz', 'Nights Z', [], { genre: JAZZ }),
+  record('Wubblefen', 'wfVinyl', 'Mornings A', [], { format: VINYL }),
+  record('Wubblefen', 'wfStreaming', 'Mornings B', [], { streaming: true }),
+  record('Wubblefen', 'wfOffStreaming', 'Mornings C', [], { streaming: false }),
+  record('Wubblefen', 'wfMissing', 'Mornings D', [], { lost: '2024-01-01' }),
+  record('Wubblefen', 'wfFound', 'Mornings E', [], { lost: '2024-01-01', found: '2024-02-01' }),
+  record('Wubblefen', 'wfBins', 'Mornings F', [], { bins: ['H', 'M'], plays: 1 }),
+  record('Stereolab Fen', 'wfTitle', 'Wubblefen'),
 
   // More one-song matches than a small page, among them a record that is also a guess.
   record('Grobbin Welt', 'gwBoth', 'Nights T', ['Rag for The Road']),
@@ -183,7 +208,27 @@ const CASES = [
   ['no guess with NOT', { q: `${QUIB} NOT zzzq` }, QUIB_WITHOUT_GUESS],
   ['no guess with OR', { q: `${QUIB} OR zzzq` }, QUIB_WITHOUT_GUESS],
   ['a name match stops the guess', { q: 'The Zimblatts' }, ['zimName', 'zimSpread']],
-  ['another name that is exactly the typed text stops it too', { q: 'the frimmels' }, ['frimAlias', 'frimSpread']],
+  [
+    'another name that is exactly the typed text does not stop it, and stays ahead',
+    { q: 'the frimmels' },
+    ['frimAlias', 'frimGuess', 'frimSpread'],
+  ],
+  ['page two follows such a name', { q: 'the frimmels', limit: 2, page: 1 }, ['frimSpread']],
+  [
+    'a column sort puts such a name with the other names',
+    { q: 'the frimmels', sort: 'album' },
+    ['frimGuess', 'frimAlias', 'frimSpread'],
+  ],
+  [
+    'a record of such a name that is also a guess stays among the names',
+    { q: 'the trundlewicks' },
+    ['twAlias', 'twBoth', 'twOne', 'twGuess', 'twSpread'],
+  ],
+  [
+    'under a column sort it is a guess, the earlier of its two groups',
+    { q: 'the trundlewicks', sort: 'album' },
+    ['twOne', 'twGuess', 'twBoth', 'twAlias', 'twSpread'],
+  ],
   ['with no song match the guess still runs behind such a name', { q: 'the drubbins' }, ['drubAlias', 'drubGuess']],
   ['and keeps its place under a column sort', { q: 'the drubbins', sort: 'album' }, ['drubGuess', 'drubAlias']],
   [
@@ -267,6 +312,7 @@ const CLASSIC = [
   QUIB,
   'The Zimblatts',
   'the frimmels',
+  'the trundlewicks',
   MUBBLES,
   PLIMSOLE,
   GROBBIN,
@@ -275,6 +321,24 @@ const CLASSIC = [
 ];
 
 const OFF = ['The Vimbrel Upsetters', QUIB, 'Vemberli'];
+
+// What the guess inside the matcher's statement is compared over with the one that runs alone, on this spec's records
+// and the seeded ones: every filter, at page sizes that do and do not cut it off.
+const GUESSED = ['Wubblefen', 'The Wubblefen', 'Wublefen', QUIB, 'Stereolab', 'Juana Molina', 'Jessica Pratt'];
+const FILTERS = [
+  {},
+  { genres: ['Rock'] },
+  { genres: ['Rock', 'Jazz'], formats: ['cd'] },
+  { formats: ['vinyl'] },
+  { on_streaming: true },
+  { on_streaming: false },
+  { missing: false },
+  { rotation_bins: ['H'] },
+  { rotation_bins: ['H', 'M'], genres: ['Rock'] },
+];
+const COMPARED = GUESSED.flatMap((q) =>
+  FILTERS.flatMap((filters) => [1, 3, 100].map((limit) => ({ q, limit, ...filters })))
+);
 
 describe('shared catalog matcher closest-spelling guess beside song matches', () => {
   const sql = getTestDb();
@@ -285,6 +349,7 @@ describe('shared catalog matcher closest-spelling guess beside song matches', ()
   let walked;
   let classic;
   let off;
+  let compared;
 
   const run = (input, env) =>
     runTsxDriver('tests/utils/run-shared-matcher-alias-search.ts', [JSON.stringify(input)], {
@@ -306,6 +371,10 @@ describe('shared catalog matcher closest-spelling guess beside song matches', ()
     return answer.rows.map((row) => byId.get(row.id)).filter(Boolean);
   };
   const answerTo = (q) => answers[CASES.findIndex(([, query]) => query.q === q && Object.keys(query).length === 1)];
+  const comparedFor = (q, filters) =>
+    compared[COMPARED.findIndex((query) => query.q === q && query.limit === 100 && sameFilters(query, filters))];
+  const sameFilters = (query, filters) =>
+    JSON.stringify({ ...query, q: undefined, limit: undefined }) === JSON.stringify(filters);
 
   beforeAll(async () => {
     for (const [index, [name, variants]] of Object.entries(ARTISTS).entries()) {
@@ -333,11 +402,25 @@ describe('shared catalog matcher closest-spelling guess beside song matches', ()
     }
     for (const [index, [key, artist, album, traits]] of RECORDS.entries()) {
       const [row] = await sql.unsafe(
-        `INSERT INTO "${SCHEMA}".library (artist_id, genre_id, format_id, album_title, code_number, artist_name)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [artistIds[artist], traits.genre ?? ROCK, CD, album, 900 + index, artist]
+        `INSERT INTO "${SCHEMA}".library
+           (artist_id, genre_id, format_id, album_title, code_number, artist_name, on_streaming, date_lost, date_found)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+        [
+          artistIds[artist],
+          traits.genre ?? ROCK,
+          traits.format ?? CD,
+          album,
+          900 + index,
+          artist,
+          traits.streaming ?? null,
+          traits.lost ?? null,
+          traits.found ?? null,
+        ]
       );
       ids[key] = row.id;
+      for (const bin of traits.bins ?? []) {
+        await sql.unsafe(`INSERT INTO "${SCHEMA}".rotation (album_id, rotation_bin) VALUES ($1, $2)`, [row.id, bin]);
+      }
       if (traits.titles.length > 0) {
         const tracks = traits.titles.map((title) => ({ title, position: null, artist_credits: [] }));
         await sql`INSERT INTO ${sql(SCHEMA)}.library_track_data (library_id, source, tracks, fingerprint)
@@ -360,9 +443,10 @@ describe('shared catalog matcher closest-spelling guess beside song matches', ()
     await sql.unsafe(`REFRESH MATERIALIZED VIEW "${SCHEMA}".album_plays`);
 
     const params = (query) => ({ limit: query.limit ?? EVERYTHING, ...query });
-    ({ answers, shares } = run({
+    ({ answers, shares, compared } = run({
       queries: CASES.map(([, query]) => params(query)),
       shares: SHARES.map(([counts]) => counts),
+      guesses: COMPARED,
     }));
     walked = run({
       queries: WALKS.flatMap((walk) => {
@@ -387,6 +471,7 @@ describe('shared catalog matcher closest-spelling guess beside song matches', ()
   afterAll(async () => {
     const albumIds = Object.values(ids);
     const artists = Object.values(artistIds);
+    await sql`DELETE FROM ${sql(SCHEMA)}.rotation WHERE album_id IN ${sql(albumIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.flowsheet WHERE album_id IN ${sql(albumIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(albumIds)}`;
     await sql`DELETE FROM ${sql(SCHEMA)}.artist_search_alias WHERE artist_id IN ${sql(artists)}`;
@@ -406,12 +491,34 @@ describe('shared catalog matcher closest-spelling guess beside song matches', ()
     ['The Vimbrel Upsetters', 3],
     [QUIB, 10],
     ['The Zimblatts', 2],
+    ['the frimmels', 3],
+    ['the trundlewicks', 5],
   ])('the total of %j counts each record once', (q, total) => {
     expect(answerTo(q).total).toBe(total);
   });
 
   test('a page past the end still counts the guesses', () => {
     expect(answers[CASES.findIndex(([, query]) => query.page === 5)].total).toBe(15);
+  });
+
+  test.each(COMPARED.map((query, index) => [query, index]))(
+    'the guess inside the statement is the one that runs alone: %j',
+    (_query, index) => {
+      expect(compared[index].inside).toEqual(compared[index].alone);
+    }
+  );
+
+  test.each([
+    // Equal spellings go by plays and then id, the record titled so among them.
+    [{}, ['wfPlayed', 'wfBins', 'wfFirst', 'wfJazz']],
+    [{ formats: ['vinyl'] }, ['wfVinyl']],
+    [{ on_streaming: true }, ['wfStreaming']],
+    [{ rotation_bins: ['H'] }, ['wfBins']],
+  ])('the comparison is of guesses the filters shape: %j', (filters, first) => {
+    const byId = new Map(Object.entries(ids).map(([key, id]) => [id, key]));
+    const guessed = comparedFor('Wubblefen', filters).inside.map((id) => byId.get(id));
+
+    expect(guessed.slice(0, first.length)).toEqual(first);
   });
 
   test('a guess that another name also finds still says so, and one that songs hold keeps its tracks', () => {

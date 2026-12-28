@@ -41,11 +41,12 @@
  * its branch by id (see {@link trackRows}), so a branch ranks by the weakest of these and its words. `NOT` excludes
  * the records in that CTE, so a record with no track data is kept.
  *
- * The caller's closest-spelling guess, when it passes one, joins the page only where a track matches but nothing is
- * named (no name level and no exact variant). The families are then one-song matches, guesses, alias matches, other song
- * matches. A record that is both a guess and a one-song match is a one-song match; any other guess, alias match or song
- * match too, is a guess. Guesses keep the order the guess gives them under `relevance`, and take the requested sort
- * otherwise. With no name or track match at all the guess is left to the caller, ahead of its other fallbacks.
+ * The caller's closest-spelling guess, when it passes one, joins the page only where a track matches but no record is
+ * on a name level. An exact variant does not stop it: under `relevance` its records stay among the names, and are no
+ * guess. Behind them come one-song matches, guesses, alias matches and other song matches. A record that is both a guess
+ * and a one-song match is a one-song match; any other guess, alias match or song match too, is a guess. Guesses keep the
+ * order the guess gives them under `relevance`, and take the requested sort otherwise. With no name or track match at
+ * all the guess is left to the caller, ahead of its other fallbacks.
  *
  * A record on level 4 or 5 is a song match. It is a one-song match when one song, its title with its credits, holds
  * every word that the record's artist name and album title do not: the words of an `OR` branch it matches, those of
@@ -427,6 +428,21 @@ function filterPredicates(params: LibraryQueryParams): SQL[] {
       AND ${rotation.rotation_bin} IN (${valueList(params.rotation_bins)}) AND ${rotationActiveSql()})`);
   }
   return parts;
+}
+
+/** What a record must meet: the genre membership the view inner-joins, and the request's filters. */
+function recordPredicates(params: LibraryQueryParams): SQL[] {
+  return [
+    sql`EXISTS (SELECT 1 FROM ${genre_artist_crossreference}
+      WHERE ${genre_artist_crossreference.artist_id} = ${library.artist_id}
+        AND ${genre_artist_crossreference.genre_id} = ${library.genre_id})`,
+    ...filterPredicates(params),
+  ];
+}
+
+/** {@link recordPredicates} as one predicate on `library`, for the closest-spelling guess the matcher reads. */
+export function recordFilter(params: LibraryQueryParams): SQL {
+  return sql.join(recordPredicates(params), sql` AND `);
 }
 
 /**
@@ -1071,6 +1087,9 @@ function pageTrackHints(
 /** The families of a page with track levels on, in page order. */
 const [NAMES, ONE_SONG, GUESSES, ALIASES, OTHER_SONGS] = [0, 1, 2, 3, 4];
 
+/** A one-time filter, so that a search with no guess reads no row of `ranked` in search of one. */
+const ANY_GUESS = sql`(SELECT EXISTS (SELECT 1 FROM guess))`;
+
 /** What the split of the song matches is made from. `ranked` holds each candidate's `page_side`, its family so far. */
 type SongSplit = {
   branches: FlatBranch[];
@@ -1134,7 +1153,7 @@ function songSplit({ branches, records, order, wanted, reach, guessed }: SongSpl
     families: [
       sql`SELECT *, NULL::int AS page_song FROM ${inFamily(NAMES)}`,
       sql`SELECT * FROM one_songs`,
-      sql`SELECT *, NULL::int AS page_song FROM ${inFamily(GUESSES)}
+      sql`SELECT *, NULL::int AS page_song FROM ${inFamily(GUESSES)}${guessed ? sql` AND ${ANY_GUESS}` : sql``}
         UNION ALL SELECT * FROM alias_songs WHERE page_song IS NULL${guessed ? sql` AND page_guess IS NOT NULL` : sql``}`,
       sql`SELECT *, NULL::int AS page_song FROM ${inFamily(ALIASES)}
         UNION ALL SELECT * FROM alias_songs WHERE page_song IS NULL${notAGuess}`,
@@ -1156,8 +1175,8 @@ function songSplit({ branches, records, order, wanted, reach, guessed }: SongSpl
  * @param alias Set when the alias family applies.
  * @param countNames Whether `named` is to be counted apart from `found`.
  * @param guess The closest-spelling guess as `(id, guess_rank)` rows, set when the request is one that gets a guess. It
- *   is read only with track levels on, and only when a track matches and nothing is named: a name stops it, and with no
- *   match at all the caller runs it.
+ *   is read only with track levels on, and only when a track matches and no record is on a name level: such a record
+ *   stops it, and with no match at all the caller runs it.
  * @returns The page's rows, each with its `page_level` (NULL for an alias match, on a track level or not, and for a
  *   guess nothing else matched) and, with more than one family, its `page_family` (0 for a name or an exact variant;
  *   with track levels on, 1 for a one-song match, 2 for a guess, 3 for an alias and 4 for another song match, and
@@ -1193,13 +1212,8 @@ export async function searchFlatFirst(
   const families = variants !== undefined || trackFamily;
   // Only a track match leaves a page that holds both the guess and something matched.
   const guessRanks = trackFamily ? guess : undefined;
-  // The view inner-joins this membership, so it must bound the page and the count too, as the filters do.
-  const predicates = [
-    sql`EXISTS (SELECT 1 FROM ${genre_artist_crossreference}
-      WHERE ${genre_artist_crossreference.artist_id} = ${library.artist_id}
-        AND ${genre_artist_crossreference.genre_id} = ${library.genre_id})`,
-    ...filterPredicates(params),
-  ];
+  // The view inner-joins the membership, so it must bound the page and the count too, as the filters do.
+  const predicates = recordPredicates(params);
   let records = variants ? sql`candidates AS matched` : sql`matched`;
   if (guessRanks && !variants) records = sql`with_guess AS matched`;
   // A record a query names: on a name level, or brought in by a variant that is the typed query.
@@ -1209,20 +1223,26 @@ export async function searchFlatFirst(
       : sql`(matched.level <= ${LAST_NAME_LEVEL_SQL} OR matched.id IN (SELECT id FROM variant_exact))`;
   const from = (sortJoin: SQL) => sql`FROM ${records} INNER JOIN ${library} ON ${library.id} = matched.id ${sortJoin}
     WHERE ${sql.join(predicates, sql` AND `)}`;
-  // Read only when a match the filters keep is on a track and none is named, which is decided inside the statement.
-  // The gate reads the materialized CTEs, not the union over them, which would then be built apart from the page.
+  // Read only when a match the filters keep is on a track and none is on a name level, which is decided inside the
+  // statement. The gate reads the materialized CTE, not the union over it, which would then be built apart from the
+  // page.
   const gatedGuess = () => {
-    const some = (held: SQL, ...tests: SQL[]) =>
-      sql`EXISTS (SELECT 1 FROM ${held} INNER JOIN ${library} ON ${library.id} = matched.id
-        WHERE ${sql.join([...predicates, ...tests], sql` AND `)})`;
-    const onName = sql`matched.level <= ${LAST_NAME_LEVEL_SQL}`;
-    let gate = sql`${some(sql`matched`, sql`matched.level IS NOT NULL`)} AND NOT ${some(sql`matched`, onName)}`;
-    if (variants?.whole !== undefined) gate = sql`${gate} AND NOT ${some(sql`variant_exact AS matched`)}`;
-    return sql`SELECT * FROM (${guessRanks}) AS ranks WHERE (SELECT ${gate})`;
+    const some = (test: SQL) =>
+      sql`EXISTS (SELECT 1 FROM matched INNER JOIN ${library} ON ${library.id} = matched.id
+        WHERE ${sql.join([...predicates, test], sql` AND `)})`;
+    const gate = sql`${some(sql`matched.level IS NOT NULL`)} AND NOT ${some(sql`matched.level <= ${LAST_NAME_LEVEL_SQL}`)}`;
+    // Under `relevance` a record with an exact variant is already among the names, so it is no guess.
+    const unplaced =
+      params.sort === 'relevance' && variants?.whole !== undefined
+        ? sql` AND ranks.id NOT IN (SELECT id FROM variant_exact)`
+        : sql``;
+    return sql`SELECT * FROM (${guessRanks}) AS ranks WHERE (SELECT ${gate})${unplaced}`;
   };
   const eligibleGuess = guessRanks && gatedGuess();
   // The record's place in the guess, NULL for one that is not a guess. No join: most searches have no guess.
-  const pageGuess = sql`array_position(ARRAY(SELECT id FROM guess ORDER BY guess_rank), ${library.id})`;
+  const guessPlace = sql`array_position(ARRAY(SELECT id FROM guess ORDER BY guess_rank), ${library.id})`;
+  // A record on a name level stops the guess, so where there is a guess none is on one: its place is not looked up.
+  const pageGuess = sql`CASE WHEN matched.level <= ${LAST_NAME_LEVEL_SQL} THEN NULL ELSE ${guessPlace} END`;
 
   const { sort } = params;
   const playsJoin =
@@ -1239,7 +1259,7 @@ export async function searchFlatFirst(
   let byName = false;
   // A track match is ranked by level and plays, and a guess by its spelling, so their names are not compared.
   const byTrackOrGuess = guessRanks
-    ? sql`${pageGuess} IS NOT NULL OR matched.level > ${LAST_NAME_LEVEL_SQL}`
+    ? sql`matched.level > ${LAST_NAME_LEVEL_SQL} OR ${pageGuess} IS NOT NULL`
     : sql`matched.level > ${LAST_NAME_LEVEL_SQL}`;
   const onNames = (group: SQL) => (trackFamily ? sql`CASE WHEN ${byTrackOrGuess} THEN 3 ELSE ${group} END` : group);
   // A record on no name level that a variant brings in is an alias match, whether or not it is on a track level.
@@ -1307,7 +1327,7 @@ export async function searchFlatFirst(
   }
   // A guess that nothing matched has no level. One that is also a song match keeps its side until its songs are read.
   if (guessRanks) {
-    family = sql`CASE WHEN matched.level IS NULL AND ${pageGuess} IS NOT NULL THEN ${sql.raw(String(GUESSES))} ELSE ${family} END`;
+    family = sql`CASE WHEN matched.level IS NULL AND ${guessPlace} IS NOT NULL THEN ${sql.raw(String(GUESSES))} ELSE ${family} END`;
     columns = sql`${pageGuess} AS page_guess, ${columns}`;
   }
   const order = sql`${lead}page_level ASC, ${keys}`;
@@ -1406,7 +1426,7 @@ export async function searchFlatFirst(
       heads = [
         head(inFamily(NAMES)),
         head(inFamily(ONE_SONG), songOrder(sql`page_record`)),
-        ...(guessRanks ? [head(inFamily(GUESSES), guessOrder)] : []),
+        ...(guessRanks ? [head(sql`${inFamily(GUESSES)} AND ${ANY_GUESS}`, guessOrder)] : []),
         head(inFamily(ALIASES)),
       ];
     } else {
