@@ -1,15 +1,16 @@
 /**
  * Driven by jwt-role-ceiling-session.test.ts in a child process (better-auth is ESM-only, so jest cannot load it).
  * Runs the real better-auth router with an in-memory adapter and the production pieces of a QR sign-in (BS#3858):
- * `deviceSessionAuthOptions` (the session settings and hooks), `definePayloadFor`, `bearer()`, `jwt()` and
- * `deviceAuthorization()`. A station manager signs in with a password, approves a device code, and the JWTs that
- * `GET /get-session` (`set-auth-jwt`) and `GET /token` mint are decoded for both sessions.
+ * `deviceSessionAuthOptions` (the session settings, hooks and `/device/token` after-hook), `definePayloadFor`,
+ * `bearer()`, `jwt()` and `deviceAuthorization()`. A station manager signs in with a password, approves a device code,
+ * and the JWTs that `GET /get-session` (`set-auth-jwt`) and `GET /token` mint are decoded for both sessions.
  *
  * Then, carrying the QR session (BS#3953): an anonymous sign-in, which loads the caller session before it creates one,
  * and a step-up password sign-in, which does not. Prints one JSON object.
  */
 import { betterAuth } from 'better-auth';
 import { memoryAdapter } from 'better-auth/adapters/memory';
+import { createAuthMiddleware } from 'better-auth/api';
 import { anonymous, bearer, deviceAuthorization, jwt } from 'better-auth/plugins';
 import { deviceSessionAuthOptions } from '../../../../shared/authentication/src/device-session-options';
 import { definePayloadFor } from '../../../../shared/authentication/src/jwt-payload';
@@ -33,6 +34,7 @@ const callerSessions: unknown[] = [];
 const deviceSession = deviceSessionAuthOptions({
   readDeviceFlowCap,
   onError: (_message, error) => onError(error),
+  getErrorReporter: () => ({ captureException: onError }),
 });
 
 const auth = betterAuth({
@@ -58,6 +60,7 @@ const auth = betterAuth({
       },
     },
   },
+  hooks: { after: createAuthMiddleware((ctx) => deviceSession.afterDeviceToken(ctx)) },
   plugins: [
     anonymous(),
     stepUpRevocationPlugin(() => auth),
@@ -118,7 +121,10 @@ const grant = await call('/device/token', {
     client_id: 'dj-site',
   },
 });
-const qrToken = ((await grant.json()) as { access_token: string }).access_token;
+const granted = (await grant.json()) as { access_token: string; expires_in: number };
+const qrToken = granted.access_token;
+const sessionCookie = grant.headers.getSetCookie().find((cookie) => cookie.startsWith('better-auth.session_token='));
+const tokenResponse = { expiresIn: granted.expires_in, cookieMaxAge: sessionCookie?.match(/Max-Age=(\d+)/)?.[1] };
 
 const password_ = await mintedFor(passwordToken);
 const qr = await mintedFor(qrToken);
@@ -145,5 +151,7 @@ const stepUp = {
   qrSessionLeft: sessionRow(qrToken) !== undefined,
 };
 
-console.log(`RESULT ${JSON.stringify({ seenCeilings: seenAtMint, password: password_, qr, derived, stepUp })}`);
+console.log(
+  `RESULT ${JSON.stringify({ tokenResponse, seenCeilings: seenAtMint, password: password_, qr, derived, stepUp })}`
+);
 process.exit(0);

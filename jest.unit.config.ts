@@ -55,6 +55,7 @@ const config: Config = {
     '^better-auth/plugins/organization/access$': '<rootDir>/tests/mocks/better-auth-org-access.mock.ts',
     '^better-auth/node$': '<rootDir>/tests/mocks/better-auth-node.mock.ts',
     '^better-auth/api$': '<rootDir>/tests/mocks/better-auth-api.mock.ts',
+    '^better-auth/cookies$': '<rootDir>/tests/mocks/better-auth-cookies.mock.ts',
     // Remove .js extensions from relative imports (ESM compatibility)
     '^(\\.{1,2}/.*)\\.(js)$': '$1',
   },

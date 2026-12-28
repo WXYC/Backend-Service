@@ -17,7 +17,6 @@ import {
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { createAuthMiddleware, getSessionFromCtx } from 'better-auth/api';
-import { setSessionCookie } from 'better-auth/cookies';
 import {
   admin,
   anonymous,
@@ -35,12 +34,7 @@ import { authLogHandler } from './auth-log';
 import { capabilityAssignGuardPlugin } from './capability-assign-plugin';
 import { protectedAccountGuardPlugin, type GuardAuth } from './protected-account-guard';
 import { WXYCRoles } from './auth.roles';
-import {
-  applyDeviceApproveRoleGate,
-  applyDeviceSessionStampGate,
-  DEVICE_SESSION_TTL_MS,
-  DEVICE_TOKEN_PATH,
-} from './device-authorization';
+import { applyDeviceApproveRoleGate } from './device-authorization';
 import { deviceSessionAuthOptions } from './device-session-options';
 import { stepUpRevocationPlugin, type CarriedSessionApi } from './step-up-revocation-plugin';
 import { deriveUserNameOnCreate, deriveOrRejectUserNameOnUpdate } from './derive-user-display-name';
@@ -158,13 +152,14 @@ async function readDeviceFlowCap(token: string): Promise<Date | null> {
   return rows[0]?.cap ?? null;
 }
 
-/** The QR-session options, shared with the real-router test fixture (BS#3975). */
+/** The QR-session options and `/device/token` after-hook, shared with the real-router test fixture (BS#3975). */
 const deviceSession = deviceSessionAuthOptions({
   readDeviceFlowCap,
   onError: (message, error) => {
     console.error(`[device-auth] ${message}:`, error);
     getErrorReporter().captureException(error, { tags: { subsystem: 'device-authorization' } });
   },
+  getErrorReporter,
 });
 
 // Type annotation avoids TS2742: tsup's DTS emitter cannot reference
@@ -537,45 +532,8 @@ export const auth = betterAuth({
         return;
       }
 
-      // ADR 0008: the cookie and expires_in of a /device/token session. The row
-      // already carries its 12h expiry (stampDeviceSessionOnCreate); both are
-      // set to match it, so the browser and DB agree. A row without the stamp
-      // is revoked first (BS#3945, applyDeviceSessionStampGate).
-      // ctx.context.returned is the raw body object `ctx.json` produced when
-      // the dispatcher is invoked with asResponse=false (see
-      // node_modules/better-auth/dist/api/dispatch.mjs:225) — mutating
-      // expires_in on it propagates to the HTTP response.
-      if (ctx.path === DEVICE_TOKEN_PATH) {
-        const newSession = ctx.context.newSession;
-        const body = ctx.context.returned as { expires_in?: number } | undefined;
-        // Only on the success path: failed polls (authorization_pending,
-        // slow_down, expired_token, access_denied) don't populate newSession.
-        if (!newSession || !body) {
-          return;
-        }
-
-        // Before the cookie and expires_in, which would both claim 12h for a
-        // row the stamp skipped.
-        await applyDeviceSessionStampGate(
-          newSession.session,
-          (token) => ctx.context.internalAdapter.deleteSession(token),
-          getErrorReporter()
-        );
-
-        // The device-authorization plugin's /device/token route creates the
-        // session (setNewSession) but never setSessionCookie — it is an OAuth
-        // token endpoint that hands the session back as a bearer `access_token`
-        // in the body. WXYC's shared-computer QR flow is browser-based (the
-        // "device" is the control-room browser), and that browser drives SSR
-        // requireAuth off the session *cookie*, not the bearer. Without this the
-        // poll 200s but the browser never actually signs in (WXYC/dj-site#841).
-        // Emit the cookie here, clamped to the same 12h ceiling as the DB row
-        // (ADR 0008) via an explicit maxAge override.
-        await setSessionCookie(ctx, newSession, false, {
-          maxAge: DEVICE_SESSION_TTL_MS / 1000,
-        });
-        body.expires_in = DEVICE_SESSION_TTL_MS / 1000;
-      }
+      // ADR 0008: the cookie and expires_in of a /device/token session (no-op on every other path).
+      await deviceSession.afterDeviceToken(ctx);
     }),
   },
 

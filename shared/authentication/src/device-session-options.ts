@@ -3,21 +3,37 @@
  * (`tests/unit/authentication/fixtures/mint-qr-session-jwts.ts`), so the fixture runs what production runs (BS#3975).
  * It takes its database read and error sinks as arguments and must not import `@wxyc/database`.
  */
-import type { BetterAuthOptions } from 'better-auth';
-import { capSessionUpdateAgainstDeviceFlow, stampDeviceSessionOnCreate } from './device-authorization';
+import type { ErrorReporter } from '@wxyc/observability';
+import type { BetterAuthOptions, GenericEndpointContext } from 'better-auth';
+import { setSessionCookie } from 'better-auth/cookies';
+import {
+  applyDeviceSessionStampGate,
+  capSessionUpdateAgainstDeviceFlow,
+  DEVICE_SESSION_TTL_MS,
+  DEVICE_TOKEN_PATH,
+  stampDeviceSessionOnCreate,
+} from './device-authorization';
+
+/** An after-hook's context: `returned` is the endpoint's response body. */
+type AfterHookContext = GenericEndpointContext & { context: { returned?: unknown } };
 
 /**
  * `session`: the options to spread into betterAuth's `session` block. `databaseHooks.session`: the hooks that stamp and
- * hold a session's caps. `readDeviceFlowCap` reads a session row's hard cap; `onError` receives what a hook swallowed.
+ * hold a session's caps. `afterDeviceToken`: the `/device/token` arm of `hooks.after`, a no-op on every other path.
+ * `readDeviceFlowCap` reads a session row's hard cap; `onError` receives what a database hook swallowed;
+ * `getErrorReporter` is where the after-hook reports a session it revokes. `session.expiresIn` is the lifetime of
+ * every session, password and anonymous ones included, not only QR ones.
  */
 export function deviceSessionAuthOptions({
   readDeviceFlowCap,
   onError,
+  getErrorReporter,
 }: {
   readDeviceFlowCap: (token: string) => Promise<Date | null | undefined>;
   onError: (message: string, error: unknown) => void;
+  getErrorReporter: () => Pick<ErrorReporter, 'captureException'>;
 }) {
-  return {
+  const options = {
     // better-auth's default session.expiresIn is 7 days and updateAge is 1 day.
     // Sessions stay alive because the roll-forward extends expiresAt under the
     // same session token (the token value never changes) whenever the client
@@ -84,4 +100,49 @@ export function deviceSessionAuthOptions({
       },
     },
   } satisfies BetterAuthOptions;
+
+  // ADR 0008: the cookie and expires_in of a /device/token session. The row
+  // already carries its 12h expiry (stampDeviceSessionOnCreate); both are
+  // set to match it, so the browser and DB agree. A row without the stamp
+  // is revoked first (BS#3945, applyDeviceSessionStampGate).
+  // ctx.context.returned is the raw body object `ctx.json` produced when
+  // the dispatcher is invoked with asResponse=false (see
+  // node_modules/better-auth/dist/api/dispatch.mjs:225) — mutating
+  // expires_in on it propagates to the HTTP response.
+  const afterDeviceToken = async (ctx: AfterHookContext): Promise<void> => {
+    if (ctx.path !== DEVICE_TOKEN_PATH) {
+      return;
+    }
+    const newSession = ctx.context.newSession;
+    const body = ctx.context.returned as { expires_in?: number } | undefined;
+    // Only on the success path: failed polls (authorization_pending,
+    // slow_down, expired_token, access_denied) don't populate newSession.
+    if (!newSession || !body) {
+      return;
+    }
+
+    // Before the cookie and expires_in, which would both claim 12h for a
+    // row the stamp skipped.
+    await applyDeviceSessionStampGate(
+      newSession.session,
+      (token) => ctx.context.internalAdapter.deleteSession(token),
+      getErrorReporter()
+    );
+
+    // The device-authorization plugin's /device/token route creates the
+    // session (setNewSession) but never setSessionCookie — it is an OAuth
+    // token endpoint that hands the session back as a bearer `access_token`
+    // in the body. WXYC's shared-computer QR flow is browser-based (the
+    // "device" is the control-room browser), and that browser drives SSR
+    // requireAuth off the session *cookie*, not the bearer. Without this the
+    // poll 200s but the browser never actually signs in (WXYC/dj-site#841).
+    // Emit the cookie here, clamped to the same 12h ceiling as the DB row
+    // (ADR 0008) via an explicit maxAge override.
+    await setSessionCookie(ctx, newSession, false, {
+      maxAge: DEVICE_SESSION_TTL_MS / 1000,
+    });
+    body.expires_in = DEVICE_SESSION_TTL_MS / 1000;
+  };
+
+  return { ...options, afterDeviceToken };
 }
