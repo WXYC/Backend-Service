@@ -8,9 +8,12 @@
  *   `artist_name` and `track_title` (NULL equals NULL) at the same `track_position` (again NULL equals NULL).
  * - `update_would_collide`: deleted too. The repaired key is taken, but not by a twin: the row holding it is at another
  *   position, or it is another damaged row that will be rewritten to the same key (the lowest id is the one rewritten).
- * - `update`: nothing on the record holds the repaired key, so the row is rewritten in place.
- * - `needs_review`: it reverses, but the stored text may be correct and no row holds the reversal. A person decides.
- * - `unrepairable`: it carries a damage signature that cannot be reversed, or a field damaged twice. Reported only.
+ * - `update`: nothing on the record holds the repaired key and every damaged field is repaired, so the row is rewritten
+ *   in place.
+ * - `needs_review`: reported only; a person decides. No row holds the exact repaired key, and some field reverses but:
+ *   another field cannot be reversed, or a reversal is uncertain, or a repaired field would be written with surrounding
+ *   whitespace, or a clean row holds the same text apart from surrounding whitespace.
+ * - `unrepairable`: nothing can be reversed, or a field was damaged twice. Reported only.
  *
  * A row already holding the repaired key is evidence of its own, so it also settles a reversal the text alone leaves
  * open (`repair.ts`).
@@ -40,11 +43,16 @@ export interface PlannedRow {
   row: CreditRow;
   repaired_artist_name: string;
   repaired_track_title: string | null;
-  /** The row that holds, or will hold, the repaired key; null for `update`, `needs_review` and `unrepairable`. */
+  /**
+   * The row that holds, or will hold, the repaired key. On `needs_review` it is a clean row that differs from the
+   * repaired text only in surrounding whitespace, when there is one. Null for `update` and `unrepairable`.
+   */
   twin_id: number | null;
   twin_track_position: string | null;
-  /** Fields that could not be reversed, or were damaged twice. They are left as stored. */
+  /** Fields that could not be reversed, or were damaged twice. */
   unrepairable_fields: TextField[];
+  /** Fields that reverse, but whose stored text may be correct. */
+  uncertain_fields: TextField[];
 }
 
 export type PlanCounts = Record<Action, number> & {
@@ -59,18 +67,28 @@ const keyOf = (libraryId: number, artist: string, title: string | null) => JSON.
 /** The two text columns, as stored or as repaired. */
 type CreditText = Pick<CreditRow, 'artist_name' | 'track_title'>;
 
+/** `text` without the whitespace around each field, the no-break space included. */
+const trimmed = ({ artist_name, track_title }: CreditText): CreditText => ({
+  artist_name: artist_name.trim(),
+  track_title: track_title?.trim() ?? null,
+});
+
 /**
  * Reverse both text fields of one row. `full` takes every reversal and `sure` only the certain ones; a field that cannot
  * be reversed is kept as stored in both. A row holding a field damaged twice is kept as stored whole.
  */
 function repairRow(row: CreditRow) {
   const unrepairable: TextField[] = [];
+  const uncertain: TextField[] = [];
   let twiceDamaged = false;
   const reverse = (field: TextField, stored: string) => {
     const result = repairText(stored);
     if (result.status === 'unrepairable' || result.status === 'twice_damaged') {
       unrepairable.push(field);
       twiceDamaged ||= result.status === 'twice_damaged';
+    }
+    if (result.status === 'repaired' && !result.certain) {
+      uncertain.push(field);
     }
     return result.status === 'repaired'
       ? { full: result.value, sure: result.certain ? result.value : stored }
@@ -84,6 +102,7 @@ function repairRow(row: CreditRow) {
     full: twiceDamaged ? stored : { artist_name: artist.full, track_title: title.full },
     sure: twiceDamaged ? stored : { artist_name: artist.sure, track_title: title.sure },
     unrepairable_fields: unrepairable,
+    uncertain_fields: twiceDamaged ? [] : uncertain,
   };
 }
 
@@ -101,15 +120,18 @@ export function planRepair(rows: CreditRow[]): PlannedRow[] {
 
   // A twin is looked for among the rows with no certain reversal of their own.
   const holders = new Map<string, CreditRow>();
+  // The same rows by their text without surrounding whitespace, to report a near twin. Never grounds for a delete.
+  const nearHolders = new Map<string, CreditRow>();
   for (const { row, sure } of repairs) {
     if (!changes(row, sure)) {
       holders.set(keyWith(row, row), row);
+      nearHolders.set(keyWith(row, trimmed(row)), row);
     }
   }
 
   const rewritten = new Map<string, CreditRow>();
   const plan: PlannedRow[] = [];
-  for (const { row, full, sure, unrepairable_fields } of repairs) {
+  for (const { row, full, sure, unrepairable_fields, uncertain_fields } of repairs) {
     const planned = (action: Action, text: CreditText, twin?: CreditRow) =>
       plan.push({
         row,
@@ -117,6 +139,7 @@ export function planRepair(rows: CreditRow[]): PlannedRow[] {
         repaired_artist_name: text.artist_name,
         repaired_track_title: text.track_title,
         unrepairable_fields,
+        uncertain_fields,
         twin_id: twin?.id ?? null,
         twin_track_position: twin?.track_position ?? null,
       });
@@ -128,20 +151,25 @@ export function planRepair(rows: CreditRow[]): PlannedRow[] {
       continue;
     }
     // `full` comes first: a row holding only the certain repair may then itself be one that is being deleted.
-    const twinned = [full, sure].find((text) => changes(row, text) && holders.has(keyWith(row, text)));
+    const repaired = [full, sure].filter((text) => changes(row, text));
+    const twinned = repaired.find((text) => holders.has(keyWith(row, text)));
     if (twinned) {
       const holder = holders.get(keyWith(row, twinned))!;
       planned(holder.track_position === row.track_position ? 'delete' : 'update_would_collide', twinned, holder);
-    } else if (keyWith(row, full) !== keyWith(row, sure)) {
-      planned('needs_review', full);
+      continue;
+    }
+    const nearTwin = repaired.map((text) => nearHolders.get(keyWith(row, trimmed(text)))).find(Boolean);
+    const padded = keyWith(row, full) !== keyWith(row, trimmed(full));
+    if (nearTwin || padded || unrepairable_fields.length > 0 || uncertain_fields.length > 0) {
+      planned('needs_review', full, nearTwin);
+      continue;
+    }
+    const earlier = rewritten.get(keyWith(row, full));
+    if (earlier) {
+      planned('update_would_collide', full, earlier);
     } else {
-      const earlier = rewritten.get(keyWith(row, full));
-      if (earlier) {
-        planned('update_would_collide', full, earlier);
-      } else {
-        rewritten.set(keyWith(row, full), row);
-        planned('update', full);
-      }
+      rewritten.set(keyWith(row, full), row);
+      planned('update', full);
     }
   }
   return plan;
