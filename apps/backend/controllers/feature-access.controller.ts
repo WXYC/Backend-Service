@@ -18,8 +18,8 @@ type _ResponseKeysAreFeatureKeys = Expect<Equal<FeatureKey, keyof FeatureAccessR
  * and the capabilities are its `auth_user.capabilities`, both read in one `memberAccount` query, not the token's claims,
  * so a promotion or a grant shows at the next load; the token's role is the one `selectMemberRole` minted from a single
  * row (BS#2286) and lags a promotion. The one claim read is `roleCeiling` (a QR session, BS#3861): under it the role is
- * clamped and the capabilities are dropped, as they are in that token. Each feature's flag is read once, and `can_see` is decided from that same read.
- * `audience()` never rejects.
+ * clamped and the capabilities are dropped, as they are in that token. Each feature's flag is read once, and `can_see`
+ * is decided from that same read. `audience()` never rejects.
  */
 export const getFeatureAccess: RequestHandler = async (req, res) => {
   const base = featureAccountOf(await memberAccount(req.auth!.id!));
