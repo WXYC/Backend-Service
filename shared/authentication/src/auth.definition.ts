@@ -543,7 +543,9 @@ export const auth = betterAuth({
         const body = ctx.context.returned as { expires_in?: number } | undefined;
         // Only on the success path: failed polls (authorization_pending,
         // slow_down, expired_token, access_denied) don't populate newSession.
-        if (!newSession || !body) return;
+        if (!newSession || !body) {
+          return;
+        }
 
         // The device-authorization plugin's /device/token route creates the
         // session (setNewSession) but never setSessionCookie — it is an OAuth
