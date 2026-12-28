@@ -249,6 +249,19 @@ describe('actor + impersonator resolution', () => {
     expectAudited({ actorUserId: 'manager-1' });
   });
 
+  // BS#3859: an audit read must not write a session refresh, since the request may be refused below it.
+  it.each([
+    ['a flat mount', dispatchAuthenticated, () => mockReq({ path: orgCreateMount.path, body: {} })],
+    ['the admin prefix', adminPrefixAuditMiddleware(), () => mockAdminReq({ path: '/unban-user', body: {} })],
+  ])('reads the session without refreshing it on %s', async (_label, mw, request) => {
+    const getSessionSpy = jest.fn(() => Promise.resolve(null));
+    auth.api.getSession = getSessionSpy as never;
+
+    await start(mw, request());
+
+    expect(getSessionSpy).toHaveBeenCalledWith({ headers: expect.anything(), query: { disableRefresh: true } });
+  });
+
   it('attributes an impersonated action to the real manager via impersonatorUserId', async () => {
     auth.api.getSession = () =>
       Promise.resolve({ user: { id: 'dj-being-impersonated' }, session: { impersonatedBy: 'manager-1' } } as never);

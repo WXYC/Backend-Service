@@ -15,6 +15,7 @@ const reporter = useSpyReporter();
 
 import { auth } from '../../mocks/authentication.mock';
 import {
+  dropLoginPromptCookie,
   isRoleCappedSession,
   refuseRoleCappedRoutes,
   refuseRoleCappedSession,
@@ -120,6 +121,7 @@ describe('role-capped session guard', () => {
 
   beforeAll(async () => {
     const app = express();
+    app.use('/auth', dropLoginPromptCookie);
     app.use('/auth/admin', refuseRoleCappedSession);
     app.use('/auth', refuseRoleCappedRoutes);
     app.use((req, res) => {
