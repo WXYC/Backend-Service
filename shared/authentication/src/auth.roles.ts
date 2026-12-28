@@ -206,6 +206,7 @@ export const STATION_KEYS = Object.keys(stationStatement) as (keyof typeof stati
 const accessControl = createAccessControl(statement);
 
 import { canonicalizeRole, roleToAuthorization, type WXYCRole } from '@wxyc/shared/auth-client/auth';
+import type { SessionRoleCeiling } from './device-authorization';
 export type { WXYCRole } from '@wxyc/shared/auth-client/auth';
 export { roleToAuthorization, Authorization } from '@wxyc/shared/auth-client/auth';
 
@@ -467,14 +468,13 @@ export function normalizeRole(role: string): ImplementedRole | undefined {
   return canonicalizeRole(role);
 }
 
-/** Whether a session ceiling is set. Fails closed: anything but `null` and `undefined` is a ceiling, `''` included. */
-export function isRoleCeilingSet(ceiling: string | null | undefined): ceiling is string {
-  return ceiling !== null && ceiling !== undefined;
-}
-
-/** `isRoleCeilingSet` for a session, which an anonymous caller does not have. */
+/**
+ * Whether a session has a ceiling; an anonymous caller has no session. Fails closed: anything but `null` and
+ * `undefined` counts, so a value outside `SessionRoleCeiling` in the column is still a cap.
+ */
 export function isRoleCappedSession(session: { roleCeiling?: string | null } | null | undefined): boolean {
-  return isRoleCeilingSet(session?.roleCeiling);
+  const ceiling = session?.roleCeiling;
+  return ceiling !== null && ceiling !== undefined;
 }
 
 /**
@@ -485,7 +485,7 @@ export function clampRoleToCeiling<TRole extends string | null | undefined>(
   role: TRole,
   ceiling: string | null | undefined
 ): TRole | ImplementedRole {
-  if (!isRoleCeilingSet(ceiling)) {
+  if (ceiling === null || ceiling === undefined) {
     return role;
   }
   const held = role ? normalizeRole(role) : undefined;
@@ -498,19 +498,14 @@ export function clampRoleToCeiling<TRole extends string | null | undefined>(
 
 /**
  * The account a session capped at `ceiling` acts as (BS#3858): its role clamped by `clampRoleToCeiling`, and no
- * capabilities. No ceiling returns `account` itself.
+ * capabilities. An uncapped session acts as the account itself, so the caller does not call this.
  */
 export function capAccountAtCeiling<
   TAccount extends { role: string | null | undefined; capabilities: readonly string[] },
 >(
   account: TAccount,
-  ceiling: string | null | undefined
-):
-  | TAccount
-  | (Omit<TAccount, 'role' | 'capabilities'> & { role: TAccount['role'] | ImplementedRole; capabilities: [] }) {
-  if (!isRoleCeilingSet(ceiling)) {
-    return account;
-  }
+  ceiling: SessionRoleCeiling
+): Omit<TAccount, 'role' | 'capabilities'> & { role: TAccount['role'] | ImplementedRole; capabilities: [] } {
   return { ...account, role: clampRoleToCeiling(account.role, ceiling), capabilities: [] };
 }
 

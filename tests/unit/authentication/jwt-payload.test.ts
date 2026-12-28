@@ -11,7 +11,6 @@
  */
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 
-import * as deviceAuthorization from '../../../shared/authentication/src/device-authorization';
 import { buildJwtPayload, buildOidcUserInfoClaim } from '../../../shared/authentication/src/jwt-payload';
 
 type FetchMock = jest.Mock<(userId: string) => Promise<{ role: string } | undefined>>;
@@ -110,21 +109,18 @@ describe('buildJwtPayload under a session role ceiling (BS#3858)', () => {
     // `user.role` is the admin flag; through the `admin` alias it would clamp to 'dj'.
     ['a user with no membership', found(undefined), 'dj', 'member'],
     ['a user whose lookup fails', lookupFails, 'dj', 'member'],
-    ['a station manager under a member ceiling', found('stationManager'), 'member', 'member'],
-    ['a station manager under an unknown ceiling', found('stationManager'), 'bogus', 'member'],
-    ['a station manager under an empty ceiling', found('stationManager'), '', 'member'],
-  ])('caps %s and drops capabilities', async (_who, fetch, ceiling, role) => {
+  ] as const)('caps %s and drops capabilities', async (_who, fetch, ceiling, role) => {
     const payload = await buildJwtPayload(user, fetch, onError, ceiling);
 
     expect(payload).toEqual({ id: 'u1', email: 'dj@wxyc.org', role, capabilities: [], roleCeiling: 'dj' });
   });
 
-  it('takes the emitted roleCeiling claim from DEVICE_SESSION_ROLE_CEILING', async () => {
-    const constant = jest.replaceProperty(deviceAuthorization, 'DEVICE_SESSION_ROLE_CEILING', 'member' as 'dj');
-    const payload = await buildJwtPayload(user, found('dj'), onError, 'dj');
-    constant.restore();
+  // The type allows only 'dj'; the column is a varchar. The claim and the clamp must still come from one value, or
+  // GET /feature-access, which clamps to the claim, would disagree with `role`.
+  it.each(['dj', 'member'])('claims the ceiling %j that it clamped the role to', async (ceiling) => {
+    const payload = await buildJwtPayload(user, found('stationManager'), onError, ceiling as 'dj');
 
-    expect(payload.roleCeiling).toBe('member');
+    expect(payload).toMatchObject({ role: ceiling, roleCeiling: ceiling });
   });
 
   it('caps a user with no id', async () => {

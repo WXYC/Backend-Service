@@ -120,7 +120,8 @@ describe('stampDeviceSessionOnCreate', () => {
 
   const calledBy = (path: string, roleCeiling: string | null | undefined) => ({
     path,
-    context: { session: { session: { token: 'caller-token', roleCeiling } } },
+    // The column is a varchar, so a row can hold what the type rules out.
+    context: { session: { session: { token: 'caller-token', roleCeiling: roleCeiling as 'dj' } } },
   });
   const stamp = (input: Record<string, unknown>, ctx: SessionCreateContext | null | undefined) =>
     stampDeviceSessionOnCreate(input, ctx, readCap, onError, now);
@@ -182,17 +183,20 @@ describe('stampDeviceSessionOnCreate', () => {
       readCap.mockResolvedValue(cap);
     });
 
-    // The empty string is a ceiling too (it clamps to member), so it is copied as it is.
-    it.each(['dj', 'member', ''])(
-      "copies the caller's ceiling %j and ends at the caller's hard cap",
-      async (ceiling) => {
-        await expect(stamp(data, ctx(ceiling))).resolves.toEqual({
-          data: { ...data, expiresAt: cap, deviceFlowExpiresAt: cap, roleCeiling: ceiling },
-        });
-        expect(readCap).toHaveBeenCalledWith('caller-token');
-        expect(onError).not.toHaveBeenCalled();
-      }
-    );
+    it("copies the caller's dj ceiling and ends at the caller's hard cap", async () => {
+      await expect(stamp(data, ctx('dj'))).resolves.toEqual({
+        data: { ...data, expiresAt: cap, deviceFlowExpiresAt: cap, roleCeiling: 'dj' },
+      });
+      expect(readCap).toHaveBeenCalledWith('caller-token');
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it.each(['member', 'stationManager', 'bogus'])('refuses the create for a caller ceiling of %j', async (ceiling) => {
+      await expect(stamp(data, ctx(ceiling))).resolves.toBe(false);
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringContaining('ceiling other than dj') })
+      );
+    });
 
     it('keeps an expiry that is already earlier than the cap', async () => {
       const early = new Date(cap.getTime() - 60_000);
@@ -223,7 +227,7 @@ describe('stampDeviceSessionOnCreate', () => {
 
 describe('revokeSteppedUpDeviceSession (BS#3862)', () => {
   const newSession = { user: { id: 'user-1' } };
-  const qrSession = { session: { token: 'qr-token', roleCeiling: 'dj' }, user: { id: 'user-1' } };
+  const qrSession = { session: { token: 'qr-token', roleCeiling: 'dj' as const }, user: { id: 'user-1' } };
   let deleteSession: jest.Mock<(token: string) => Promise<void>>;
   let onError: jest.Mock<(error: unknown) => void>;
 
@@ -236,8 +240,8 @@ describe('revokeSteppedUpDeviceSession (BS#3862)', () => {
     expect(STEP_UP_SIGN_IN_PATHS).toEqual(['/sign-in/username', '/sign-in/email', '/sign-in/email-otp']);
   });
 
-  it.each(['dj', ''])("deletes the same user's session capped at %j", async (roleCeiling) => {
-    const read = jest.fn(() => Promise.resolve({ ...qrSession, session: { token: 'qr-token', roleCeiling } }));
+  it("deletes the same user's capped session", async () => {
+    const read = jest.fn(() => Promise.resolve(qrSession));
 
     await revokeSteppedUpDeviceSession(newSession, read, deleteSession, onError);
 

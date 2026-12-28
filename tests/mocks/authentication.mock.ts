@@ -57,8 +57,8 @@ export { clampRoleToCeiling } from '../../shared/authentication/src/auth.roles';
 // Real implementation, same convention: `capAccountAtCeiling` is the pure shape built on `clampRoleToCeiling`.
 export { capAccountAtCeiling } from '../../shared/authentication/src/auth.roles';
 
-// Real implementation, same convention: the two "is this session capped?" predicates are pure null checks.
-export { isRoleCeilingSet, isRoleCappedSession } from '../../shared/authentication/src/auth.roles';
+// Real implementation, same convention: "is this session capped?" is a pure null check.
+export { isRoleCappedSession } from '../../shared/authentication/src/auth.roles';
 
 // Real implementation: the turn context is a bare AsyncLocalStorage that `holdTurnAcross` runs the handler inside.
 export {

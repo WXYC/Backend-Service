@@ -23,7 +23,8 @@ type _ResponseKeysAreFeatureKeys = Expect<Equal<FeatureKey, keyof FeatureAccessR
  */
 export const getFeatureAccess: RequestHandler = async (req, res) => {
   const base = featureAccountOf(await memberAccount(req.auth!.id!));
-  const account = capAccountAtCeiling(base, req.auth!.roleCeiling);
+  const ceiling = req.auth!.roleCeiling;
+  const account = ceiling === undefined ? base : capAccountAtCeiling(base, ceiling);
   const keys = Object.keys(FEATURES) as FeatureKey[];
   const entries = await Promise.all(
     keys.map(async (feature) => {

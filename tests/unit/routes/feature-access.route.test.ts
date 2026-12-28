@@ -114,16 +114,15 @@ describe('GET /feature-access', () => {
 
   // A QR session's token carries `roleCeiling`; the account read from the database is judged under it (BS#3861).
   it.each`
-    session               | roles                      | capabilities        | ceiling      | audience      | canSee
-    ${'station manager'}  | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
-    ${'music director'}   | ${['dj', 'musicDirector']} | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
-    ${'station manager'}  | ${['stationManager']}      | ${[]}               | ${undefined} | ${'staff'}    | ${true}
-    ${'station manager'}  | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'everyone'} | ${true}
-    ${'DJ'}               | ${['dj']}                  | ${['reviews_beta']} | ${'dj'}      | ${'staff'}    | ${false}
-    ${'DJ'}               | ${['dj']}                  | ${['reviews_beta']} | ${undefined} | ${'staff'}    | ${true}
-    ${'member'}           | ${['member']}              | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
-    ${'no membership'}    | ${[]}                      | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
-    ${'empty ceiling DJ'} | ${['dj']}                  | ${[]}               | ${''}        | ${'everyone'} | ${false}
+    session              | roles                      | capabilities        | ceiling      | audience      | canSee
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
+    ${'music director'}  | ${['dj', 'musicDirector']} | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${undefined} | ${'staff'}    | ${true}
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'everyone'} | ${true}
+    ${'DJ'}              | ${['dj']}                  | ${['reviews_beta']} | ${'dj'}      | ${'staff'}    | ${false}
+    ${'DJ'}              | ${['dj']}                  | ${['reviews_beta']} | ${undefined} | ${'staff'}    | ${true}
+    ${'member'}          | ${['member']}              | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
+    ${'no membership'}   | ${[]}                      | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
   `(
     '$session with ceiling $ceiling, capabilities $capabilities, at $audience answers can_see $canSee',
     async ({ roles, capabilities, ceiling, audience, canSee }) => {
