@@ -511,7 +511,8 @@ function auditMiddleware(resolve: ResolvedMount) {
     let sessionReadFailed = false;
     const sessionPromise: Promise<void> | null = resolve.resolveActor
       ? auth.api
-          .getSession({ headers: fromNodeHeaders(req.headers) })
+          // BS#3859: the request may be refused below this mount, so the audit read writes no session refresh.
+          .getSession({ headers: fromNodeHeaders(req.headers), query: { disableRefresh: true } })
           .then((session) => {
             actorId = session?.user?.id ?? null;
             impersonatorId =

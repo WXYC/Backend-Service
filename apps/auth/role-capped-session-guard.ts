@@ -2,8 +2,9 @@
  * What a role-capped session may not do (BS#3859). Every QR sign-in carries `auth_session.role_ceiling` (BS#3857),
  * and these routes authorize from the database or change the account, so capping the JWT would not close them.
  * `app.ts` mounts `refuseRoleCappedSession` on `/auth/admin` and `refuseRoleCappedRoutes` on `/auth`, both below the
- * account-audit mounts (a refusal is still recorded) and above every handler they refuse. The route lists and the
- * reason for each are in docs/authentication.md.
+ * account-audit mounts (a refusal is still recorded) and above every handler they refuse. It mounts
+ * `dropLoginPromptCookie` on `/auth` ahead of the audit mounts, which read the session. The route lists and the reason
+ * for each are in docs/authentication.md.
  */
 import type { NextFunction, Request, Response } from 'express';
 import { fromNodeHeaders } from 'better-auth/node';
@@ -108,28 +109,24 @@ const LOGIN_PROMPT_COOKIE = 'oidc_login_prompt';
  * cookie while the request carries this cookie, which an anonymous caller can obtain and replay. `/get-session`
  * refreshes a QR session's cookie on every call, so the cookie is removed everywhere except the sign-ins, whose new
  * session has no ceiling. Removes every pair of that name, splitting on `;` as better-auth's cookie parsers do.
+ *
+ * Mount it ahead of every session read, the account-audit mounts included: a read that refreshes with the cookie
+ * still present fires the hook, which throws on a server-side call.
  */
-function dropLoginPromptCookie(req: Request): void {
-  if (req.headers.cookie === undefined) {
-    return;
+export function dropLoginPromptCookie(req: Request, _res: Response, next: NextFunction): void {
+  if (req.headers.cookie !== undefined && !routedPath(req).startsWith('/sign-in/')) {
+    req.headers.cookie = req.headers.cookie
+      .split(';')
+      .filter((pair) => pair.split('=')[0].trim() !== LOGIN_PROMPT_COOKIE)
+      .join(';')
+      .trim();
   }
-  req.headers.cookie = req.headers.cookie
-    .split(';')
-    .filter((pair) => pair.split('=')[0].trim() !== LOGIN_PROMPT_COOKIE)
-    .join(';')
-    .trim();
+  next();
 }
 
-/**
- * `refuseRoleCappedSession` for the refused routes. Also drops the login-prompt cookie from every request outside
- * `/sign-in/`; nothing else about other paths changes.
- */
+/** `refuseRoleCappedSession` for the refused routes; every other path passes through. */
 export function refuseRoleCappedRoutes(req: Request, res: Response, next: NextFunction): void {
-  const path = routedPath(req);
-  if (!path.startsWith('/sign-in/')) {
-    dropLoginPromptCookie(req);
-  }
-  if (!isRefusedToCappedSessions(path)) {
+  if (!isRefusedToCappedSessions(routedPath(req))) {
     next();
     return;
   }

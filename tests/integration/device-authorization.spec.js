@@ -594,6 +594,28 @@ describe('QR device-authorization (ADR 0008)', () => {
         expect([res.status, res.body?.user?.id, res.body?.redirect]).toEqual([200, userId, undefined]);
         expect(await codeRows()).toBe(0);
 
+        // An audited, refused route reads the session before the guard runs. With the cookie still on the request
+        // that read throws: the answer was 500, and the audit row named no actor.
+        const refused = await call({ Cookie: `${qrSession.cookie}; ${promptPair}` }, '/admin/set-role', {
+          userId: dj2.userId,
+          role: 'user',
+        });
+        expect([refused.status, refused.body]).toEqual([403, REFUSAL]);
+        // The audit write happens after the response, so poll for it.
+        let audited = [];
+        for (let attempt = 0; audited.length === 0 && attempt < 20; attempt += 1) {
+          audited = await sql.unsafe(
+            `SELECT actor_user_id, outcome, error_code FROM account_audit_event
+             WHERE action = 'admin.set-role' AND occurred_at >= $1::timestamptz`,
+            [now]
+          );
+          if (audited.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+        }
+        expect([...audited]).toEqual([{ actor_user_id: userId, outcome: 403, error_code: 'ROLE_CAPPED_SESSION' }]);
+        expect(await codeRows()).toBe(0);
+
         // The control: the same cookie on a password sign-in does resume. The status is not asserted, since a
         // database-registered client needs a consent page and this deployment has none.
         await call({ Cookie: promptPair }, '/sign-in/username', { username: 'test_dj1', password: 'testpassword123' });

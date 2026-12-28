@@ -82,6 +82,18 @@ describe('account-audit prefix mount ordering', () => {
     expect(authenticatedMountIndex).toBeLessThan(catchAllIndex);
   });
 
+  // BS#3859: the audit mounts and everything below them read the session. A read that happens while the
+  // login-prompt cookie is still on the request can resume an OIDC authorization, so the strip runs first.
+  it.each([
+    ['the admin prefix audit mount', String.raw`app\.use\('/auth/admin', adminPrefixAuditMiddleware\(\)\);`],
+    ['the public audit mount', String.raw`mountPublicAccountAudit\(app\);`],
+    ['the authenticated audit mount', String.raw`mountAuthenticatedAccountAudit\(app\);`],
+  ])('strips the login-prompt cookie ahead of %s', (_label, needle) => {
+    const stripIndex = statementIndex(authAppSource, String.raw`app\.use\('/auth', dropLoginPromptCookie\);`);
+    expect(stripIndex).toBeGreaterThan(-1);
+    expect(stripIndex).toBeLessThan(statementIndex(authAppSource, needle));
+  });
+
   // BS#3859: the role-capped session guard. Below the audit mounts, so a refused request is still recorded; above
   // every handler it refuses, since Express answers in registration order.
   describe('BS#3859 role-capped session guard ordering', () => {

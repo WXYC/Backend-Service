@@ -42,7 +42,7 @@ import {
   mountPublicAccountAudit,
 } from './account-audit-middleware';
 import { createAuthJsonBodyParser } from './json-content-type';
-import { refuseRoleCappedRoutes, refuseRoleCappedSession } from './role-capped-session-guard';
+import { dropLoginPromptCookie, refuseRoleCappedRoutes, refuseRoleCappedSession } from './role-capped-session-guard';
 import type { HealthCheckResponse } from '@wxyc/shared/dtos';
 import { checkRequestBanHandler } from './check-request-ban-handler';
 import { CompleteOnboardingError, completeOnboardingFromRequest } from './complete-onboarding';
@@ -262,6 +262,10 @@ if (!isTestEnv) {
   });
   app.use('/auth/admin', adminPrefixRateLimit);
 }
+
+// BS#3859: keep a replayed `oidc_login_prompt` cookie from resuming an OIDC authorization. MUST stay above the
+// account-audit mounts below, which are the first to read the session.
+app.use('/auth', dropLoginPromptCookie);
 
 // Account-audit prefix mount (BS#2537, parent epic #2534 decision 3). MUST
 // register above every hand-written `/auth/admin/*` route below — in
