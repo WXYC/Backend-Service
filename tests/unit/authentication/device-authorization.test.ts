@@ -8,11 +8,10 @@ import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 import {
   DEVICE_SESSION_TTL_MS,
   applyDeviceApproveRoleGate,
-  applyDeviceTokenSessionTtl,
   STEP_UP_SIGN_IN_PATHS,
   capSessionUpdateAgainstDeviceFlow,
   revokeSteppedUpDeviceSession,
-  stampRoleCeilingOnDeviceSession,
+  stampDeviceSessionOnCreate,
 } from '../../../shared/authentication/src/device-authorization';
 
 describe('applyDeviceApproveRoleGate', () => {
@@ -65,43 +64,6 @@ describe('applyDeviceApproveRoleGate', () => {
   });
 });
 
-describe('applyDeviceTokenSessionTtl', () => {
-  let updateSessionExpiry: jest.Mock<(token: string, expiresAt: Date, deviceFlowExpiresAt: Date) => Promise<void>>;
-
-  beforeEach(() => {
-    updateSessionExpiry = jest.fn(() => Promise.resolve());
-  });
-
-  it('exposes a 12-hour constant', () => {
-    expect(DEVICE_SESSION_TTL_MS).toBe(12 * 60 * 60 * 1000);
-  });
-
-  it('mutates the response body expires_in to 43200 (12h in seconds)', async () => {
-    const body: { expires_in?: number } = { expires_in: 7 * 24 * 60 * 60 };
-    await applyDeviceTokenSessionTtl('tok', body, new Date('2026-06-24T00:00:00Z'), updateSessionExpiry);
-    expect(body.expires_in).toBe(12 * 60 * 60);
-  });
-
-  it('targets the session whose token matches access_token', async () => {
-    const body: { expires_in?: number } = {};
-    await applyDeviceTokenSessionTtl('access-tok-xyz', body, new Date('2026-06-24T00:00:00Z'), updateSessionExpiry);
-    expect(updateSessionExpiry).toHaveBeenCalledTimes(1);
-    expect(updateSessionExpiry.mock.calls[0][0]).toBe('access-tok-xyz');
-  });
-
-  it('writes both expiresAt and deviceFlowExpiresAt at now + 12h', async () => {
-    const now = new Date('2026-06-24T00:00:00Z');
-    const body: { expires_in?: number } = {};
-    await applyDeviceTokenSessionTtl('tok', body, now, updateSessionExpiry);
-    const [, passedExpiresAt, passedDeviceFlow] = updateSessionExpiry.mock.calls[0];
-    expect(passedExpiresAt.getTime() - now.getTime()).toBe(DEVICE_SESSION_TTL_MS);
-    // The cap the update-hook enforces MUST be the same instant as the
-    // initial expiresAt, or the very first refresh would legitimately walk
-    // the row past mint + 12h.
-    expect(passedDeviceFlow.getTime()).toBe(passedExpiresAt.getTime());
-  });
-});
-
 describe('capSessionUpdateAgainstDeviceFlow', () => {
   const now = new Date('2026-06-24T00:00:00Z');
   const cap = new Date('2026-06-24T12:00:00Z'); // 12h after `now`
@@ -142,16 +104,31 @@ describe('capSessionUpdateAgainstDeviceFlow', () => {
   });
 });
 
-describe('stampRoleCeilingOnDeviceSession', () => {
-  const data = { userId: 'user-1', token: 'tok' };
+describe('stampDeviceSessionOnCreate', () => {
+  const now = new Date('2026-06-24T00:00:00Z');
+  const expiresAt = new Date('2026-06-24T12:00:00Z');
+  const yearOut = new Date('2027-06-24T00:00:00Z');
+  const data = { userId: 'user-1', token: 'tok', expiresAt: yearOut };
+  const stamped = { userId: 'user-1', token: 'tok', expiresAt, deviceFlowExpiresAt: expiresAt, roleCeiling: 'dj' };
+
+  it('exposes a 12-hour constant', () => {
+    expect(DEVICE_SESSION_TTL_MS).toBe(12 * 60 * 60 * 1000);
+  });
 
   it.each([
     ['no ceiling yet', data],
     ['a null ceiling', { ...data, roleCeiling: null }],
-  ])('caps a /device/token session with %s at dj, keeping the other fields', (_label, input) => {
-    expect(stampRoleCeilingOnDeviceSession(input, { path: '/device/token' })).toEqual({
-      data: { ...data, roleCeiling: 'dj' },
-    });
+  ])('gives a /device/token session with %s its 12h expiry, hard cap and dj ceiling', (_label, input) => {
+    expect(stampDeviceSessionOnCreate(input, { path: '/device/token' }, now)).toEqual({ data: stamped });
+  });
+
+  it('measures the 12h from the current time when no time is passed', () => {
+    jest.useFakeTimers({ now });
+    try {
+      expect(stampDeviceSessionOnCreate(data, { path: '/device/token' })).toEqual({ data: stamped });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it.each([
@@ -161,12 +138,12 @@ describe('stampRoleCeilingOnDeviceSession', () => {
     ['a null context', null],
     ['an undefined context', undefined],
   ])('leaves the session untouched for %s', (_label, ctx) => {
-    expect(stampRoleCeilingOnDeviceSession(data, ctx)).toBeUndefined();
+    expect(stampDeviceSessionOnCreate(data, ctx, now)).toBeUndefined();
   });
 
   it.each(['dj', 'stationManager'])('caps at dj even when the payload already carries %s', (roleCeiling) => {
-    expect(stampRoleCeilingOnDeviceSession({ ...data, roleCeiling }, { path: '/device/token' })).toEqual({
-      data: { ...data, roleCeiling: 'dj' },
+    expect(stampDeviceSessionOnCreate({ ...data, roleCeiling }, { path: '/device/token' }, now)).toEqual({
+      data: stamped,
     });
   });
 });

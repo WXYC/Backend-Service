@@ -139,8 +139,8 @@ export const session = pgTable(
     userAgent: text('user_agent'),
     impersonatedBy: varchar('impersonated_by', { length: 255 }),
     activeOrganizationId: varchar('active_organization_id', { length: 255 }),
-    // ADR 0008 — hard cap for QR sign-in sessions. Populated by the
-    // /device/token after-hook; enforced by databaseHooks.session.update.before
+    // ADR 0008 — hard cap for QR sign-in sessions. Stamped on /device/token by
+    // databaseHooks.session.create.before; enforced by databaseHooks.session.update.before
     // so better-auth's rolling refresh (getSession → updateSession with
     // expiresAt = now + 7d) cannot walk the row past the 12h ceiling.
     // Nullable so all pre-existing (non-device-flow) sessions are unaffected.

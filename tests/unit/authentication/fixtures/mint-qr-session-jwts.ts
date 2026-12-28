@@ -1,14 +1,14 @@
 /**
  * Driven by jwt-role-ceiling-session.test.ts in a child process (better-auth is ESM-only, so jest cannot load it).
  * Runs the real better-auth router with an in-memory adapter and the production pieces of a QR sign-in (BS#3858):
- * `roleCeiling` as a session additionalField, `stampRoleCeilingOnDeviceSession`, `definePayloadFor`, `bearer()`,
+ * `roleCeiling` as a session additionalField, `stampDeviceSessionOnCreate`, `definePayloadFor`, `bearer()`,
  * `jwt()` and `deviceAuthorization()`. A station manager signs in with a password, approves a device code, and the JWTs that
  * `GET /get-session` (`set-auth-jwt`) and `GET /token` mint are decoded for both sessions. Prints one JSON object.
  */
 import { betterAuth } from 'better-auth';
 import { memoryAdapter } from 'better-auth/adapters/memory';
 import { bearer, deviceAuthorization, jwt } from 'better-auth/plugins';
-import { stampRoleCeilingOnDeviceSession } from '../../../../shared/authentication/src/device-authorization';
+import { stampDeviceSessionOnCreate } from '../../../../shared/authentication/src/device-authorization';
 import { definePayloadFor } from '../../../../shared/authentication/src/jwt-payload';
 
 const BASE = 'http://localhost:8082';
@@ -26,14 +26,19 @@ const auth = betterAuth({
   database: memoryAdapter({ user: [], session: [], account: [], verification: [], jwks: [], deviceCode: [] }),
   emailAndPassword: { enabled: true },
   rateLimit: { enabled: false },
-  session: { additionalFields: { roleCeiling: { type: 'string', required: false, input: false } } },
+  session: {
+    additionalFields: {
+      deviceFlowExpiresAt: { type: 'date', required: false, input: false, returned: false },
+      roleCeiling: { type: 'string', required: false, input: false },
+    },
+  },
   user: {
     additionalFields: {
       capabilities: { type: 'string[]', required: false, defaultValue: ['editor'], input: false },
     },
   },
   databaseHooks: {
-    session: { create: { before: (data, ctx) => Promise.resolve(stampRoleCeilingOnDeviceSession(data, ctx)) } },
+    session: { create: { before: (data, ctx) => Promise.resolve(stampDeviceSessionOnCreate(data, ctx)) } },
   },
   plugins: [
     bearer(),

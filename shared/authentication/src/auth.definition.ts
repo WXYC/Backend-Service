@@ -37,9 +37,8 @@ import { protectedAccountGuardPlugin, type GuardAuth } from './protected-account
 import { WXYCRoles } from './auth.roles';
 import {
   applyDeviceApproveRoleGate,
-  applyDeviceTokenSessionTtl,
   capSessionUpdateAgainstDeviceFlow,
-  stampRoleCeilingOnDeviceSession,
+  stampDeviceSessionOnCreate,
   DEVICE_SESSION_TTL_MS,
   DEVICE_TOKEN_PATH,
 } from './device-authorization';
@@ -188,7 +187,10 @@ export const auth = betterAuth({
     updateAge: 60 * 60 * 24,
     cookieCache: { enabled: false },
     additionalFields: {
-      // BS#3857. input: false keeps POST /update-session from lifting a QR session's cap.
+      // input: false on both keeps POST /update-session from lifting a QR session's caps.
+      // ADR 0008: undeclared, better-auth drops the hard cap from the insert.
+      deviceFlowExpiresAt: { type: 'date', required: false, input: false, returned: false },
+      // BS#3857.
       roleCeiling: { type: 'string', required: false, input: false },
     },
   },
@@ -430,9 +432,9 @@ export const auth = betterAuth({
     // ADR 0008 — QR sign-in for the shared control-room computer (RFC 8628).
     // Browser at dj.wxyc.org calls /device/code, polls /device/token, and the
     // DJ approves from the iOS app via /device/approve. The role gate
-    // (hooks.before) rejects `member` users with `access_denied`; the
-    // session-TTL clamp (hooks.after) overrides the 7-day cookie default to
-    // 12h for device-auth sessions only. The verificationUri keeps a
+    // (hooks.before) rejects `member` users with `access_denied`; device-auth
+    // sessions alone live 12h (session.create.before for the row, hooks.after
+    // for the cookie). The verificationUri keeps a
     // universal-link fallback open for later but the iOS app reads the
     // user_code out of the QR payload directly — it does not navigate the
     // URL.
@@ -529,20 +531,19 @@ export const auth = betterAuth({
         return;
       }
 
-      // ADR 0008: clamp /device/token sessions to DEVICE_SESSION_TTL_MS.
-      // The plugin creates the session with the global default; we override
-      // its expiry and rewrite expires_in so the browser and DB agree.
+      // ADR 0008: the cookie and expires_in of a /device/token session. The row
+      // already carries its 12h expiry (stampDeviceSessionOnCreate); both are
+      // set to match it, so the browser and DB agree.
       // ctx.context.returned is the raw body object `ctx.json` produced when
       // the dispatcher is invoked with asResponse=false (see
       // node_modules/better-auth/dist/api/dispatch.mjs:225) — mutating
       // expires_in on it propagates to the HTTP response.
       if (ctx.path === DEVICE_TOKEN_PATH) {
         const newSession = ctx.context.newSession;
-        const token = newSession?.session?.token;
         const body = ctx.context.returned as { expires_in?: number } | undefined;
         // Only on the success path: failed polls (authorization_pending,
         // slow_down, expired_token, access_denied) don't populate newSession.
-        if (!newSession || !token || !body) return;
+        if (!newSession || !body) return;
 
         // The device-authorization plugin's /device/token route creates the
         // session (setNewSession) but never setSessionCookie — it is an OAuth
@@ -552,23 +553,11 @@ export const auth = betterAuth({
         // requireAuth off the session *cookie*, not the bearer. Without this the
         // poll 200s but the browser never actually signs in (WXYC/dj-site#841).
         // Emit the cookie here, clamped to the same 12h ceiling as the DB row
-        // (ADR 0008) via an explicit maxAge override. Runs before the TTL-clamp
-        // DB write so a transient DB error can't leave the browser cookieless.
+        // (ADR 0008) via an explicit maxAge override.
         await setSessionCookie(ctx, newSession, false, {
           maxAge: DEVICE_SESSION_TTL_MS / 1000,
         });
-
-        try {
-          await applyDeviceTokenSessionTtl(token, body, new Date(), async (t, expiresAt, deviceFlowExpiresAt) => {
-            await db.update(session).set({ expiresAt, deviceFlowExpiresAt }).where(eq(session.token, t));
-          });
-        } catch (error) {
-          // Don't fail the response just because the TTL extension hit a
-          // transient DB error — the session is still valid, just at the
-          // default expiry. Surface to Sentry so we notice the drift.
-          console.error('[device-auth] Failed to clamp session TTL:', error);
-          getErrorReporter().captureException(error, { tags: { subsystem: 'device-authorization' } });
-        }
+        body.expires_in = DEVICE_SESSION_TTL_MS / 1000;
       }
     }),
   },
@@ -650,8 +639,8 @@ export const auth = betterAuth({
     },
     session: {
       create: {
-        // BS#3857: see stampRoleCeilingOnDeviceSession.
-        before: async (data, ctx) => stampRoleCeilingOnDeviceSession(data, ctx),
+        // ADR 0008, BS#3857: see stampDeviceSessionOnCreate.
+        before: async (data, ctx) => stampDeviceSessionOnCreate(data, ctx),
       },
       update: {
         // ADR 0008 — enforce the device-flow 12h cap against better-auth's
