@@ -10,7 +10,7 @@ Since 2026-12-28 production has the three settings below on. The code default of
 - `CATALOG_TRACK_INDEX_MATCH_ENABLED` adds track titles and credits to that matcher, and has no effect while the setting above is off.
 - `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` lets the nightly `jobs/library-track-index` run fill the tables those track matches are read from.
 
-The routing and ranker described in the rest of this document are the older path. It still serves the request line (including `GET /library/search`) and every other `GET /library` request, such as different text in the two fields or one field alone. With `CATALOG_SHARED_MATCHER_ENABLED` off, it serves every `GET /library` request.
+The routing and ranker described in the rest of this document are the older path. It still serves the request line (including `GET /library/search`) and every other `GET /library` request, such as different text in the two fields or one field alone. With `CATALOG_SHARED_MATCHER_ENABLED` off, it serves every `GET /library` request. The shared matcher falls back to the same closest-spelling (trigram) search described below, so a change to how that search matches or scores affects both paths: for a query of bare words, two characters or more with at least one letter or digit, that does not ask for missing records, the matcher runs it when no name or track matches, and with `CATALOG_TRACK_INDEX_MATCH_ENABLED` on also beside song matches when no name matches.
 
 ## Overview
 
