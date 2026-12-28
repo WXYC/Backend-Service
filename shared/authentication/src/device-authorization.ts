@@ -144,10 +144,14 @@ export async function revokeSteppedUpDeviceSession(
   deleteSession: (token: string) => Promise<void>,
   onError: (error: unknown) => void
 ): Promise<void> {
-  if (!newSession) return;
+  if (!newSession) {
+    return;
+  }
   try {
     const carried = await readCarriedSession();
-    if (!carried?.session.roleCeiling || carried.user.id !== newSession.user.id) return;
+    if (!carried?.session.roleCeiling || carried.user.id !== newSession.user.id) {
+      return;
+    }
     await deleteSession(carried.session.token);
   } catch (error) {
     onError(error);

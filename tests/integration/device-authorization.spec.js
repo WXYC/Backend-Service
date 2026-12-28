@@ -157,7 +157,9 @@ async function emailCodeSignIn(authBaseUrl, sql, email, extraHeaders = {}) {
     headers,
     body: JSON.stringify({ email, type: 'sign-in' }),
   });
-  if (sendRes.status !== 200) throw new Error(`OTP send failed for ${email}: ${sendRes.status}`);
+  if (sendRes.status !== 200) {
+    throw new Error(`OTP send failed for ${email}: ${sendRes.status}`);
+  }
   // Stored as `<otp>:<attempts>`, in plain text outside production.
   const [{ value }] = await sql.unsafe(`SELECT value FROM auth_verification WHERE identifier = $1`, [
     `sign-in-otp-${email}`,
