@@ -1,0 +1,26 @@
+{
+  "name": "@wxyc/compilation-credit-encoding-repair",
+  "job-type": "one-shot",
+  "version": "1.0.0",
+  "description": "WXYC one-shot repair (BS#1996): undo double-encoded text in compilation_track_artist, deleting rows whose correct copy already exists and rewriting the rest. Dry-run by default; --execute to write.",
+  "type": "module",
+  "main": "./dist/job.js",
+  "scripts": {
+    "start": "node dist/job.js",
+    "build": "tsup --minify",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "docker:build": "docker build -t wxyc_compilation_credit_encoding_repair:ci -f ../../Dockerfile.compilation-credit-encoding-repair ../../"
+  },
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "dependencies": {
+    "@wxyc/database": "^1.0.0",
+    "postgres": "^3.4.9"
+  },
+  "peerDependencies": {
+    "drizzle-orm": "^0.45.0"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}

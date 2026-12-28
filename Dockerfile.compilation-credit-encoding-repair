@@ -1,0 +1,26 @@
+# Build stage: consumes the shared dist-export image (built once per deploy
+# by Dockerfile.deploy-builder) instead of running its own npm ci + build.
+# See docs/deploy.md "Shared builder image".
+ARG BUILDER_IMAGE=wxyc-deploy-builder:local
+FROM ${BUILDER_IMAGE} AS builder
+
+#Production stage
+FROM node:24-alpine AS prod
+
+WORKDIR /compilation-credit-encoding-repair
+
+COPY ./package* ./
+COPY ./jobs/compilation-credit-encoding-repair/package* ./jobs/compilation-credit-encoding-repair/
+COPY ./shared/database/package* ./shared/database/
+
+RUN npm install --omit=dev
+
+COPY --link --from=builder /jobs/compilation-credit-encoding-repair/dist ./jobs/compilation-credit-encoding-repair/dist
+COPY --link --from=builder /shared/database/dist ./shared/database/dist
+
+ENV DB_APPLICATION_NAME=wxyc-compilation-credit-encoding-repair
+
+# ENTRYPOINT + empty CMD so docker-level args (e.g. `--execute`) pass through to
+# the job rather than replacing the launcher.
+ENTRYPOINT ["node", "/compilation-credit-encoding-repair/jobs/compilation-credit-encoding-repair/dist/job.js"]
+CMD []
