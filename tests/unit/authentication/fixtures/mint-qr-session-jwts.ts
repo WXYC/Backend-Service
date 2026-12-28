@@ -1,8 +1,8 @@
 /**
  * Driven by jwt-role-ceiling-session.test.ts in a child process (better-auth is ESM-only, so jest cannot load it).
  * Runs the real better-auth router with an in-memory adapter and the production pieces of a QR sign-in (BS#3858):
- * `roleCeiling` as a session additionalField, `stampDeviceSessionOnCreate`, `definePayloadFor`, `bearer()`,
- * `jwt()` and `deviceAuthorization()`. A station manager signs in with a password, approves a device code, and the JWTs that
+ * `deviceSessionAuthOptions` (the session settings and hooks), `definePayloadFor`, `bearer()`, `jwt()` and
+ * `deviceAuthorization()`. A station manager signs in with a password, approves a device code, and the JWTs that
  * `GET /get-session` (`set-auth-jwt`) and `GET /token` mint are decoded for both sessions.
  *
  * Then, carrying the QR session (BS#3953): an anonymous sign-in, which loads the caller session before it creates one,
@@ -11,7 +11,7 @@
 import { betterAuth } from 'better-auth';
 import { memoryAdapter } from 'better-auth/adapters/memory';
 import { anonymous, bearer, deviceAuthorization, jwt } from 'better-auth/plugins';
-import { stampDeviceSessionOnCreate } from '../../../../shared/authentication/src/device-authorization';
+import { deviceSessionAuthOptions } from '../../../../shared/authentication/src/device-session-options';
 import { definePayloadFor } from '../../../../shared/authentication/src/jwt-payload';
 import { stepUpRevocationPlugin } from '../../../../shared/authentication/src/step-up-revocation-plugin';
 
@@ -30,6 +30,10 @@ const sessionRow = (token: string) => rows.session.find((row) => row.token === t
 const readDeviceFlowCap = (token: string) => Promise.resolve(sessionRow(token)?.deviceFlowExpiresAt);
 /** The caller session `create.before` was handed, one entry per session created. */
 const callerSessions: unknown[] = [];
+const deviceSession = deviceSessionAuthOptions({
+  readDeviceFlowCap,
+  onError: (_message, error) => onError(error),
+});
 
 const auth = betterAuth({
   baseURL: `${BASE}/auth`,
@@ -37,12 +41,7 @@ const auth = betterAuth({
   database: memoryAdapter(rows),
   emailAndPassword: { enabled: true },
   rateLimit: { enabled: false },
-  session: {
-    additionalFields: {
-      deviceFlowExpiresAt: { type: 'date', required: false, input: false, returned: false },
-      roleCeiling: { type: 'string', required: false, input: false },
-    },
-  },
+  session: { ...deviceSession.session },
   user: {
     additionalFields: {
       capabilities: { type: 'string[]', required: false, defaultValue: ['editor'], input: false },
@@ -50,10 +49,11 @@ const auth = betterAuth({
   },
   databaseHooks: {
     session: {
+      ...deviceSession.databaseHooks.session,
       create: {
         before: (data, ctx) => {
           callerSessions.push(ctx?.context.session?.session.token ?? null);
-          return stampDeviceSessionOnCreate(data, ctx, readDeviceFlowCap, onError);
+          return deviceSession.databaseHooks.session.create.before(data, ctx);
         },
       },
     },

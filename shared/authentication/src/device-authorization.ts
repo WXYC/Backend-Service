@@ -57,7 +57,8 @@ export type SessionCreateContext = {
 
 /**
  * Cap a new session as it is created. Fed by `databaseHooks.session.create.before`, so the fields are part of the row's
- * insert. A new session field here must also be declared in `session.additionalFields`, or better-auth drops it.
+ * insert. A new session field here must also be declared in `session.additionalFields` (device-session-options.ts), or
+ * better-auth drops it.
  *
  * On /device/token it becomes a QR session: it expires in DEVICE_SESSION_TTL_MS (ADR 0008), that same instant is its
  * hard cap against rolling refresh, and it is capped at DJ whatever the approver's role (BS#3857).
@@ -142,8 +143,8 @@ export async function applyDeviceSessionStampGate(
  * very first call would walk `expires_at` back out to 7 days and the
  * "self-cleans before the next morning" property of ADR 0008 collapses.
  *
- * Exposed for the unit test. The auth.definition.ts
- * `databaseHooks.session.update.before` invocation feeds this the incoming
+ * Exposed for the unit test. The `databaseHooks.session.update.before` hook in
+ * device-session-options.ts feeds this the incoming
  * update payload and the row's current `device_flow_expires_at`; if the
  * row is device-flow-marked and the incoming payload wants to bump
  * `expiresAt` past that cap, we override the payload so the update writes
