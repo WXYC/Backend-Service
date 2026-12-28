@@ -110,6 +110,20 @@ describe('stampDeviceSessionOnCreate', () => {
   const yearOut = new Date('2027-06-24T00:00:00Z');
   const data = { userId: 'user-1', token: 'tok', expiresAt: yearOut };
   const stamped = { userId: 'user-1', token: 'tok', expiresAt, deviceFlowExpiresAt: expiresAt, roleCeiling: 'dj' };
+  let readCap: jest.Mock<(token: string) => Promise<Date | null | undefined>>;
+  let onError: jest.Mock<(error: unknown) => void>;
+
+  const calledBy = (path: string, roleCeiling: string | null | undefined) => ({
+    path,
+    context: { session: { session: { token: 'caller-token', roleCeiling } } },
+  });
+  const stamp = (input: Parameters<typeof stampDeviceSessionOnCreate>[0], ctx: unknown) =>
+    stampDeviceSessionOnCreate(input, ctx as Parameters<typeof stampDeviceSessionOnCreate>[1], readCap, onError, now);
+
+  beforeEach(() => {
+    readCap = jest.fn(() => Promise.resolve(expiresAt));
+    onError = jest.fn();
+  });
 
   it('exposes a 12-hour constant', () => {
     expect(DEVICE_SESSION_TTL_MS).toBe(12 * 60 * 60 * 1000);
@@ -118,14 +132,16 @@ describe('stampDeviceSessionOnCreate', () => {
   it.each([
     ['no ceiling yet', data],
     ['a null ceiling', { ...data, roleCeiling: null }],
-  ])('gives a /device/token session with %s its 12h expiry, hard cap and dj ceiling', (_label, input) => {
-    expect(stampDeviceSessionOnCreate(input, { path: '/device/token' }, now)).toEqual({ data: stamped });
+  ])('gives a /device/token session with %s its 12h expiry, hard cap and dj ceiling', async (_label, input) => {
+    await expect(stamp(input, { path: '/device/token' })).resolves.toEqual({ data: stamped });
   });
 
-  it('measures the 12h from the current time when no time is passed', () => {
+  it('measures the 12h from the current time when no time is passed', async () => {
     jest.useFakeTimers({ now });
     try {
-      expect(stampDeviceSessionOnCreate(data, { path: '/device/token' })).toEqual({ data: stamped });
+      await expect(stampDeviceSessionOnCreate(data, { path: '/device/token' }, readCap, onError)).resolves.toEqual({
+        data: stamped,
+      });
     } finally {
       jest.useRealTimers();
     }
@@ -137,13 +153,65 @@ describe('stampDeviceSessionOnCreate', () => {
     ['a context with no path', {}],
     ['a null context', null],
     ['an undefined context', undefined],
-  ])('leaves the session untouched for %s', (_label, ctx) => {
-    expect(stampDeviceSessionOnCreate(data, ctx, now)).toBeUndefined();
+    ['a context whose caller session is null', { path: '/sign-in/email', context: { session: null } }],
+    ['an uncapped caller session', calledBy('/admin/impersonate-user', null)],
+  ])('leaves the session untouched for %s', async (_label, ctx) => {
+    await expect(stamp(data, ctx)).resolves.toBeUndefined();
+    expect(readCap).not.toHaveBeenCalled();
   });
 
-  it.each(['dj', 'stationManager'])('caps at dj even when the payload already carries %s', (roleCeiling) => {
-    expect(stampDeviceSessionOnCreate({ ...data, roleCeiling }, { path: '/device/token' }, now)).toEqual({
-      data: stamped,
+  it.each(['dj', 'stationManager'])('caps at dj even when the payload already carries %s', async (roleCeiling) => {
+    await expect(stamp({ ...data, roleCeiling }, { path: '/device/token' })).resolves.toEqual({ data: stamped });
+  });
+
+  it('gives a /device/token session the full device stamp whatever the caller session holds', async () => {
+    await expect(stamp(data, calledBy('/device/token', 'member'))).resolves.toEqual({ data: stamped });
+    expect(readCap).not.toHaveBeenCalled();
+  });
+
+  describe('a session created from a role-capped session (BS#3953)', () => {
+    const cap = new Date('2026-06-24T05:00:00Z');
+    const ctx = (roleCeiling: string) => calledBy('/some/new-route', roleCeiling);
+
+    beforeEach(() => {
+      readCap.mockResolvedValue(cap);
+    });
+
+    // The empty string is a ceiling too (it clamps to member), so it is copied as it is.
+    it.each(['dj', 'member', ''])(
+      "copies the caller's ceiling %j and ends at the caller's hard cap",
+      async (ceiling) => {
+        await expect(stamp(data, ctx(ceiling))).resolves.toEqual({
+          data: { ...data, expiresAt: cap, deviceFlowExpiresAt: cap, roleCeiling: ceiling },
+        });
+        expect(readCap).toHaveBeenCalledWith('caller-token');
+        expect(onError).not.toHaveBeenCalled();
+      }
+    );
+
+    it('keeps an expiry that is already earlier than the cap', async () => {
+      const early = new Date(cap.getTime() - 60_000);
+
+      await expect(stamp({ ...data, expiresAt: early }, ctx('dj'))).resolves.toEqual({
+        data: { ...data, expiresAt: early, deviceFlowExpiresAt: cap, roleCeiling: 'dj' },
+      });
+    });
+
+    it.each([null, undefined])('refuses the create when the caller cap reads as %s', async (none) => {
+      readCap.mockResolvedValue(none);
+
+      await expect(stamp(data, ctx('dj'))).resolves.toBe(false);
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringContaining('no hard cap') })
+      );
+    });
+
+    it('refuses the create and reports the error when the cap read fails', async () => {
+      const error = new Error('read failed');
+      readCap.mockRejectedValue(error);
+
+      await expect(stamp(data, ctx('dj'))).resolves.toBe(false);
+      expect(onError).toHaveBeenCalledWith(error);
     });
   });
 });

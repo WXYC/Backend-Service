@@ -148,6 +148,16 @@ const adminFlagSyncDeps = (hookName: string): AdminFlagSyncDeps => ({
   onError: (error) => console.error(`Error syncing admin role in ${hookName}:`, error),
 });
 
+/** A session row's `device_flow_expires_at`, which better-auth leaves off every session object it hands out. */
+async function readDeviceFlowCap(token: string): Promise<Date | null> {
+  const rows = await db
+    .select({ cap: session.deviceFlowExpiresAt })
+    .from(session)
+    .where(eq(session.token, token))
+    .limit(1);
+  return rows[0]?.cap ?? null;
+}
+
 // Type annotation avoids TS2742: tsup's DTS emitter cannot reference
 // better-auth's internal anonymous plugin types (unexported subpath).
 // The `as` is safe — all Auth instances share the same runtime API surface.
@@ -641,8 +651,12 @@ export const auth = betterAuth({
     },
     session: {
       create: {
-        // ADR 0008, BS#3857: see stampDeviceSessionOnCreate.
-        before: async (data, ctx) => stampDeviceSessionOnCreate(data, ctx),
+        // ADR 0008, BS#3857, BS#3953: see stampDeviceSessionOnCreate.
+        before: async (data, ctx) =>
+          stampDeviceSessionOnCreate(data, ctx, readDeviceFlowCap, (error) => {
+            console.error('[device-auth] Refused a session that could not inherit the QR cap:', error);
+            getErrorReporter().captureException(error, { tags: { subsystem: 'device-authorization' } });
+          }),
       },
       update: {
         // ADR 0008 — enforce the device-flow 12h cap against better-auth's
@@ -669,13 +683,7 @@ export const auth = betterAuth({
           const token = contextWithSession.context?.session?.session?.token;
           if (!token) return;
           try {
-            const rows = await db
-              .select({ cap: session.deviceFlowExpiresAt })
-              .from(session)
-              .where(eq(session.token, token))
-              .limit(1);
-            const cap = rows[0]?.cap ?? null;
-            return capSessionUpdateAgainstDeviceFlow(payload, cap);
+            return capSessionUpdateAgainstDeviceFlow(payload, await readDeviceFlowCap(token));
           } catch (error) {
             console.error('[device-auth] Session-update cap lookup failed:', error);
             getErrorReporter().captureException(error, { tags: { subsystem: 'device-authorization' } });

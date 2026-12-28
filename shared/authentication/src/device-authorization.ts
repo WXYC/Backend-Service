@@ -48,22 +48,52 @@ export async function applyDeviceApproveRoleGate(
   }
 }
 
+/** The parts of the endpoint context `stampDeviceSessionOnCreate` reads. */
+export type SessionCreateContext = {
+  path?: string;
+  context?: { session?: { session?: { token: string; roleCeiling?: string | null } } | null };
+};
+
 /**
- * Make the session /device/token is creating a QR session: it expires in DEVICE_SESSION_TTL_MS (ADR 0008), that same
- * instant is its hard cap against rolling refresh, and it is capped at DJ whatever the approver's role (BS#3857). Fed by
- * `databaseHooks.session.create.before`, so all three are part of the row's insert and no QR session can exist without
- * them. A new session field here must also be declared in `session.additionalFields`, or better-auth drops it.
+ * Cap a new session as it is created. Fed by `databaseHooks.session.create.before`, so the fields are part of the row's
+ * insert. A new session field here must also be declared in `session.additionalFields`, or better-auth drops it.
+ *
+ * On /device/token it becomes a QR session: it expires in DEVICE_SESSION_TTL_MS (ADR 0008), that same instant is its
+ * hard cap against rolling refresh, and it is capped at DJ whatever the approver's role (BS#3857).
+ *
+ * On any other route, a session created while the request's caller session is role-capped inherits that cap (BS#3953):
+ * the ceiling as it is, the hard cap, and an expiry no later than it. `ctx.context.session` is the filtered session,
+ * without the hard cap, so `readDeviceFlowCap` reads it from the caller's row; if it cannot, the create is refused
+ * (`false`). The step-up sign-in routes load no caller session before creating one, so theirs stay uncapped.
+ * `/email-otp/verify-email` creates its session without reading the caller's, so this backstop does not cover it.
  */
-export function stampDeviceSessionOnCreate(
+export async function stampDeviceSessionOnCreate(
   data: Record<string, unknown>,
-  ctx: { path?: string } | null | undefined,
+  ctx: SessionCreateContext | null | undefined,
+  readDeviceFlowCap: (token: string) => Promise<Date | null | undefined>,
+  onError: (error: unknown) => void,
   now: Date = new Date()
-): { data: Record<string, unknown> } | undefined {
-  if (ctx?.path !== DEVICE_TOKEN_PATH) {
+): Promise<{ data: Record<string, unknown> } | false | undefined> {
+  if (ctx?.path === DEVICE_TOKEN_PATH) {
+    const expiresAt = new Date(now.getTime() + DEVICE_SESSION_TTL_MS);
+    return { data: { ...data, expiresAt, deviceFlowExpiresAt: expiresAt, roleCeiling: DEVICE_SESSION_ROLE_CEILING } };
+  }
+
+  const caller = ctx?.context?.session?.session;
+  if (!caller || !isRoleCappedSession(caller)) {
     return undefined;
   }
-  const expiresAt = new Date(now.getTime() + DEVICE_SESSION_TTL_MS);
-  return { data: { ...data, expiresAt, deviceFlowExpiresAt: expiresAt, roleCeiling: DEVICE_SESSION_ROLE_CEILING } };
+  try {
+    const cap = await readDeviceFlowCap(caller.token);
+    if (!cap) {
+      throw new Error('The role-capped caller session has no hard cap to pass on');
+    }
+    const expiresAt = new Date(Math.min((data.expiresAt as Date).getTime(), cap.getTime()));
+    return { data: { ...data, expiresAt, deviceFlowExpiresAt: cap, roleCeiling: caller.roleCeiling } };
+  } catch (error) {
+    onError(error);
+    return false;
+  }
 }
 
 /**

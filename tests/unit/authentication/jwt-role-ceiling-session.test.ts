@@ -6,10 +6,17 @@ import { build } from 'esbuild';
 
 // better-auth is ESM-only, so the real router runs in a child process (same idiom as
 // capability-assign-plugin.test.ts). The fixture signs a station manager in twice, once by password and once by
-// QR device approval, over the better-auth version shared/authentication resolves.
+// QR device approval, then signs in again carrying the QR session (BS#3953), over the better-auth version
+// shared/authentication resolves.
 type Claims = { role?: string; roleCeiling?: string; capabilities?: string[] };
 type Minted = { setAuthJwt: Claims; token: Claims };
-type Result = { seenCeilings: (string | null)[]; password: Minted; qr: Minted };
+type Result = {
+  seenCeilings: (string | null)[];
+  password: Minted;
+  qr: Minted;
+  derived: { roleCeiling?: string | null; sharesHardCap: boolean; expiresByCap: boolean };
+  stepUp: { callerSessionAtHook: string | null; roleCeiling: string | null; qrSessionLeft: boolean };
+};
 
 describe('the JWT of a QR session against the real better-auth router (BS#3858)', () => {
   const authDir = resolve(__dirname, '../../../shared/authentication');
@@ -26,6 +33,8 @@ describe('the JWT of a QR session against the real better-auth router (BS#3858)'
       platform: 'node',
       format: 'esm',
       packages: 'external',
+      // The step-up revocation plugin reports through `@wxyc/observability`, whose dist the unit job does not build.
+      alias: { '@wxyc/observability': resolve(__dirname, 'fixtures/stub-authentication.ts') },
       logLevel: 'silent',
     });
     const run = spawnSync(process.execPath, [outFile], { encoding: 'utf8', timeout: 60_000 });
@@ -48,5 +57,14 @@ describe('the JWT of a QR session against the real better-auth router (BS#3858)'
   it.each(['setAuthJwt', 'token'] as const)('leaves the %s of their password session uncapped', (mint) => {
     expect(result.password[mint]).toMatchObject({ role: 'stationManager', capabilities: ['editor'] });
     expect(result.password[mint]).not.toHaveProperty('roleCeiling');
+  });
+
+  // Both rest on which routes load the caller session before creating one, a better-auth internal (BS#3953).
+  it('caps a session that a route creates after loading the QR session, until the same instant', () => {
+    expect(result.derived).toEqual({ roleCeiling: 'dj', sharesHardCap: true, expiresByCap: true });
+  });
+
+  it('hands create.before no caller session on a step-up sign-in, so its session is uncapped', () => {
+    expect(result.stepUp).toEqual({ callerSessionAtHook: null, roleCeiling: null, qrSessionLeft: false });
   });
 });

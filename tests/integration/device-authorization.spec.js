@@ -532,6 +532,45 @@ describe('QR device-authorization (ADR 0008)', () => {
       }
     });
 
+    test('a refused impersonation creates no session (BS#3953)', async () => {
+      const sessionsOfDj2 = () =>
+        sql.unsafe(`SELECT id FROM auth_session WHERE user_id = $1 ORDER BY id`, [dj2.userId]);
+      const before = [...(await sessionsOfDj2())];
+
+      for (const auth of ['cookie', 'bearer']) {
+        const res = await call(headersFor(auth, qr.test_station_manager), '/admin/impersonate-user', {
+          userId: dj2.userId,
+        });
+        expect([auth, res.status]).toEqual([auth, 403]);
+      }
+      expect([...(await sessionsOfDj2())]).toEqual(before);
+    });
+
+    // The anonymous sign-in loads the caller session before it creates one, so it shows the copy against the real row.
+    test.each(['cookie', 'bearer'])(
+      'a session created from a QR session by %s carries its cap (BS#3953)',
+      async (auth) => {
+        const capOf = async (token) => {
+          const [row] = await sql.unsafe(
+            `SELECT user_id, role_ceiling, device_flow_expires_at, expires_at FROM auth_session WHERE token = $1`,
+            [token]
+          );
+          return row;
+        };
+        const res = await call(headersFor(auth, qr.test_dj1), '/sign-in/anonymous', {});
+        expect(res.status).toBe(200);
+        const caller = await capOf(qr.test_dj1.token);
+        const derived = await capOf(res.body.token);
+        try {
+          expect(derived.role_ceiling).toBe(caller.role_ceiling);
+          expect(derived.device_flow_expires_at).toEqual(caller.device_flow_expires_at);
+          expect(derived.expires_at.getTime()).toBeLessThanOrEqual(caller.device_flow_expires_at.getTime());
+        } finally {
+          await sql.unsafe(`DELETE FROM auth_user WHERE id = $1`, [derived.user_id]);
+        }
+      }
+    );
+
     test('a path better-auth would resolve onto an admin route is refused too', async () => {
       const path = '/x/../admin/list-users';
       const { token, password } = qr.test_station_manager;
