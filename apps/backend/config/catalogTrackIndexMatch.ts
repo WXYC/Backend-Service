@@ -17,3 +17,10 @@ import { createEnvFlagConfig, type EnvFlagConfig } from './envFlag.js';
 export type CatalogTrackIndexMatchConfig = EnvFlagConfig;
 
 export const { loadConfig, getConfig, resetConfig } = createEnvFlagConfig('CATALOG_TRACK_INDEX_MATCH_ENABLED');
+
+/**
+ * The most songs a record can have and still have its track list read to tell whether one song holds a query's words.
+ * A record with more is not a one-song match where the list would have to be read: it keeps its other place. Such
+ * lists are few but hold most of the songs that read would go through.
+ */
+export const MAX_ONE_SONG_TRACKS = 200;

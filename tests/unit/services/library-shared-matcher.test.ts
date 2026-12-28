@@ -1497,6 +1497,15 @@ describe('shared catalog matcher', () => {
       }
     );
 
+    it('reads no track of a record with more than 200 songs', async () => {
+      const [data] = await flat('Orb Towers');
+
+      // The 201st element is absent. The test is on the row, ahead of everything that reads its tracks.
+      expect(data).toContain(
+        'WHERE library_track_data.library_id = c.page_id AND (library_track_data.tracks -> 200) IS NULL AND found.level IS NOT NULL'
+      );
+    });
+
     it('asks of a song only the words the artist name and album title do not hold', async () => {
       const [data] = await flat('Orb Towers');
 

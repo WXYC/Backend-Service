@@ -5,10 +5,11 @@
  * It decides the order of the song matches, so it runs before the page is chosen, as an expression the matcher puts on
  * one candidate record at a time. Songs are read from `library_track_data` only for a record that holds two or more of
  * the words in its track data alone: with one, `library_track_index` already answers, since no lexeme of it crosses two
- * titles or credits.
+ * titles or credits. A record with more songs than {@link MAX_ONE_SONG_TRACKS} is not read.
  */
 import { sql, type SQL } from 'drizzle-orm';
 import { library, library_track_data, library_track_index } from '@wxyc/database';
+import { MAX_ONE_SONG_TRACKS } from '../config/catalogTrackIndexMatch.js';
 import { needle, trackTexts } from './library-track-hints.service.js';
 
 /**
@@ -52,8 +53,8 @@ const everyLacked = (terms: SongTerm[], test: (term: SongTerm, i: number) => SQL
 
 /**
  * The level at which one song of the record `id` holds what its names lack: 4 as whole words, 5 with a word start, NULL
- * when no song holds it all, or the names lack nothing. It is also NULL when the track list has to be read and a
- * track's credits are not a list, or the list itself is not one.
+ * when no song holds it all, or the names lack nothing. It is also NULL when the track list has to be read and it has
+ * more than {@link MAX_ONE_SONG_TRACKS} songs, a track's credits are not a list, or the list itself is not one.
  */
 function branchSongLevel(id: SQL, terms: SongTerm[]): SQL {
   const inIndex = (query: SQL) => sql`${library_track_index.search_doc} @@ ${query}`;
@@ -73,6 +74,9 @@ function branchSongLevel(id: SQL, terms: SongTerm[]): SQL {
     everyLacked(terms, ({ word }) => mayHoldWord(word)),
     true
   );
+  // True with no element past the limit, so a list of just that many songs is read. It loads the stored list once, ahead
+  // of everything that expands it, and takes a value that is not a list, where `jsonb_array_length` raises an error.
+  const withinLimit = sql`(${library_track_data.tracks} -> ${sql.raw(String(MAX_ONE_SONG_TRACKS))}) IS NULL`;
   return sql`(SELECT CASE
       WHEN ${lacking} = 0 THEN NULL
       WHEN ${lacking} = 1 THEN CASE WHEN ${everyLacked(terms, ({ whole }) => inIndex(whole))} THEN 4 ELSE 5 END
@@ -84,7 +88,7 @@ function branchSongLevel(id: SQL, terms: SongTerm[]): SQL {
           FROM (SELECT doc FROM ${songs} WHERE ${mayBeOnIt}) AS songs
           WHERE ${everyLacked(terms, ({ query }) => sql`doc @@ ${query}`)}
         ) AS found
-        WHERE ${library_track_data.library_id} = ${id} AND found.level IS NOT NULL)
+        WHERE ${library_track_data.library_id} = ${id} AND ${withinLimit} AND found.level IS NOT NULL)
     END
     FROM ${library_track_index}
     INNER JOIN ${library} ON ${library.id} = ${library_track_index.library_id}

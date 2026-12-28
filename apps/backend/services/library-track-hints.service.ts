@@ -59,7 +59,8 @@ const itemsOf = (value: SQL | Column): SQL =>
  *
  * @param words The words searched for, which decide whether the title and credits are gapped.
  * @param mayHold A test of `folded` that a track must pass to be vectorized, which is most of the read's cost.
- * @param first A test of the element itself that drops a track before anything else is read from it.
+ * @param withPlain Adds `plain`, the element's title and credits as stored, lowered and accent folded, which a caller
+ *   can test before anything is parsed.
  */
 export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, withPlain = false): SQL {
   const gapped = needsGap(words);
