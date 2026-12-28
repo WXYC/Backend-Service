@@ -1,4 +1,4 @@
-import { clampRoleToCeiling, isRoleCeilingSet } from '@wxyc/authentication';
+import { capAccountAtCeiling } from '@wxyc/authentication';
 import type { FeatureAccessResponse } from '@wxyc/shared/dtos';
 import { RequestHandler } from 'express';
 import { accessAt, audience, FEATURES, type FeatureKey } from '../config/featureAccess.js';
@@ -23,8 +23,7 @@ type _ResponseKeysAreFeatureKeys = Expect<Equal<FeatureKey, keyof FeatureAccessR
  */
 export const getFeatureAccess: RequestHandler = async (req, res) => {
   const base = featureAccountOf(await memberAccount(req.auth!.id!));
-  const ceiling = req.auth!.roleCeiling;
-  const account = isRoleCeilingSet(ceiling) ? { role: clampRoleToCeiling(base.role, ceiling), capabilities: [] } : base;
+  const account = capAccountAtCeiling(base, req.auth!.roleCeiling);
   const keys = Object.keys(FEATURES) as FeatureKey[];
   const entries = await Promise.all(
     keys.map(async (feature) => {

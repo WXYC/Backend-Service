@@ -2,6 +2,7 @@ import { adminAc } from 'better-auth/plugins/organization/access';
 import {
   WXYCRoles,
   normalizeRole,
+  capAccountAtCeiling,
   clampRoleToCeiling,
   isRoleCappedSession,
   isRoleCeilingSet,
@@ -123,6 +124,31 @@ describe('clampRoleToCeiling', () => {
     ['stationManager', '', 'member'],
   ] as const)('role %s under ceiling %s is %s', (role, ceiling, expected) => {
     expect(clampRoleToCeiling(role, ceiling)).toBe(expected);
+  });
+});
+
+describe('capAccountAtCeiling', () => {
+  // [case, role, ceiling, expected role, expected capabilities]
+  it.each([
+    ['no ceiling (null)', 'stationManager', null, 'stationManager', ['reviews']],
+    ['no ceiling (undefined)', 'stationManager', undefined, 'stationManager', ['reviews']],
+    ['a dj ceiling over a station manager', 'stationManager', 'dj', 'dj', []],
+    ['an empty-string ceiling (fails closed)', 'stationManager', '', 'member', []],
+    ['a member under a dj ceiling (not raised)', 'member', 'dj', 'member', []],
+  ])('%s', (_case, role, ceiling, expectedRole, expectedCapabilities) => {
+    const account = { id: 'u1', role, capabilities: ['reviews'] };
+
+    expect(capAccountAtCeiling(account, ceiling)).toEqual({
+      id: 'u1',
+      role: expectedRole,
+      capabilities: expectedCapabilities,
+    });
+  });
+
+  it('returns the account itself when there is no ceiling', () => {
+    const account = { role: 'dj', capabilities: [] };
+
+    expect(capAccountAtCeiling(account, null)).toBe(account);
   });
 });
 
