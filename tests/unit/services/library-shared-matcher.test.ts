@@ -1476,7 +1476,7 @@ describe('shared catalog matcher', () => {
       });
       afterEach(() => builder.mockReset());
 
-      it('reads it, in the page and count statements, only where a track matches and nothing is named', async () => {
+      it('reads it, in the page and count statements, only where a track matches and no record is on a name level', async () => {
         for (const statement of await flat('Stereolab')) {
           expect(statement).toMatch(
             /guess AS MATERIALIZED \(SELECT \* FROM \(SELECT id, guess_rank FROM stand_in\) AS ranks WHERE \(SELECT EXISTS \(.*matched\.level IS NOT NULL\) AND NOT EXISTS \(.*matched\.level <= 3\)\)\)/
@@ -1495,6 +1495,39 @@ describe('shared catalog matcher', () => {
         expect(data).toContain('name_count + alias_count + song_count + guess_count AS page_total');
         expect(data).toMatch(/WHEN 1 THEN .* WHEN 2 THEN LEAST\(guess_count,.* WHEN 3 THEN .* ELSE /);
       });
+
+      it.each(['Stereolab', 'Stereolab Emperor'])(
+        'for %j, looks up no record on a name level and reads no ranked row for the guesses when there are none',
+        async (q) => {
+          // Only `relevance` compares names, where the lookup is read a third time.
+          const [data] = await flat(q, { sort: 'relevance' });
+          const lookup = 'CASE WHEN matched.level <= 3 THEN NULL ELSE array_position(';
+
+          expect(data).toContain(lookup);
+          // The cheap level test comes before the lookup.
+          expect(data).toContain(`matched.level > 3 OR ${lookup}`);
+          expect(data).toMatch(
+            /FROM ranked WHERE page_(family|side) = 2 AND \(SELECT EXISTS \(SELECT 1 FROM guess\)\)/
+          );
+        }
+      );
+
+      it.each([
+        ['relevance', true],
+        ['album', false],
+      ] as const)(
+        'lets an exact other name stop nothing, and under %s keeps its records out of the guess: %s',
+        async (sort, excluded) => {
+          process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+          resetAliasConfig();
+
+          for (const statement of await flat('Stereolab', { sort })) {
+            const guess = statement.split('guess AS MATERIALIZED')[1].split('candidates AS')[0];
+            expect(guess).not.toContain('FROM variant_exact AS matched');
+            expect(guess.includes('AND ranks.id NOT IN (SELECT id FROM variant_exact)')).toBe(excluded);
+          }
+        }
+      );
 
       it('asks for as many guesses as the page holds, under the request filters', async () => {
         await flat('  Stereolab Emperor ', { limit: 7, on_streaming: true });

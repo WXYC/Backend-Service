@@ -135,8 +135,10 @@ import {
   isVariousArtistsName,
   getRotationTracksFromRelease,
   __resetReleaseTracklistCacheForTests,
+  trigramGuessRanks,
 } from '../../../apps/backend/services/library.service';
 import { renderSql } from '../../utils/render-sql';
+import { sql } from 'drizzle-orm';
 import { resetConfig as resetCatalogTrackSearchConfig } from '../../../apps/backend/config/catalogTrackSearch';
 
 /**
@@ -1255,6 +1257,18 @@ describe('library.service', () => {
       const sqlArg = lastCatalogQueryArg(db.execute, 'cta');
       const flat = flattenSqlValues(sqlArg);
       expect(flat).toContain(true);
+    });
+  });
+
+  describe('trigramGuessRanks', () => {
+    it('reads the record id and rank alone, from the records and their plays', () => {
+      const statement = renderSql(trigramGuessRanks('Stereolab', 5, sql`the_filter`)).replace(/\s+/g, ' ');
+
+      expect(statement).toContain('GREATEST(similarity(library.artist_name, Stereolab)');
+      expect(statement).toContain('library.album_title % Stereolab) AND the_filter');
+      expect(statement).toContain('ORDER BY score DESC, album_plays_count DESC, id ASC LIMIT 5');
+      // The view's columns and joins are what cost the most to plan, and the matcher reads none of them.
+      expect(statement).not.toMatch(/rotation|DISTINCT|DENSE_RANK|artists\./);
     });
   });
 

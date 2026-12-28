@@ -32,7 +32,13 @@ import type { ArtistMatchHint, ArtistSearchAliasSource } from './requestLine/typ
 import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearchAlias.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
 import { getConfig as getTrackIndexConfig } from '../config/catalogTrackIndexMatch.js';
-import { fallbackFilter, planBranches, searchFlatFirst, type CatalogTerm } from './library-shared-matcher.service.js';
+import {
+  fallbackFilter,
+  planBranches,
+  recordFilter,
+  searchFlatFirst,
+  type CatalogTerm,
+} from './library-shared-matcher.service.js';
 import { checkLibraryArtistNameHealth } from './library-artist-name-assertion.service.js';
 import { getServicesPostHogClient } from '../utils/posthog.js';
 import WxycError from '../utils/error.js';
@@ -404,7 +410,7 @@ export async function searchLibraryViewRows(
  * or a quoted term (a query holding one), level, exact-word rank, word-start
  * rank, plays, then `id`. When no record matches, fallback rows are ordered as
  * {@link runFallbacks} says. With the track index read, the closest-spelling
- * guess also runs beside song matches when nothing is named, between the
+ * guess also runs beside song matches when no record is on a name level, between the
  * one-song matches and the alias records (see `searchFlatFirst`). A query
  * with no letter or digit matches its terms as substrings. A query with no
  * text, or only operators and ignored words, has no ranks and is ordered by
@@ -477,10 +483,11 @@ async function searchCatalog<T extends SortableRow>(
   // records alone still take them. The view query below never runs for text the matcher planned.
   if (sharedMatcher && conditions.length > 0) {
     if (branches.length === 0) return searchCatalog({ ...params, q: '' }, format);
-    // With the track index read, only a name stops the closest-spelling guess. Where only songs match, the matcher's
-    // own statement places it; with no match at all it runs first in the chain below, with the later steps behind it.
+    // With the track index read, only a record on a name level stops the closest-spelling guess. Where songs match and
+    // none does, the matcher's own statement places it; with no name or track match at all it runs first in the chain
+    // below, with the later steps behind it.
     const guessed = tracksSearchable ? guessText(params, conditions) : undefined;
-    const guess = guessed === undefined ? undefined : trigramGuessRanks(guessed, params.limit, fallbackFilter(params));
+    const guess = guessed === undefined ? undefined : trigramGuessRanks(guessed, params.limit, recordFilter(params));
     const search = (page: number, limit: number, planned = branches) =>
       searchFlatFirst(
         planned,

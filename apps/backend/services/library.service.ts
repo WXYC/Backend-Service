@@ -3592,52 +3592,33 @@ export type LmlFallbackRun = { rowCount: number; failed: boolean; cacheHit: bool
 const catalogPlays = () => sql`COALESCE(${album_plays.plays}, 0)`;
 const catalogPlaysJoin = () => sql` LEFT JOIN ${album_plays} ON ${album_plays.album_id} = ${library.id}`;
 
-/**
- * The statement of {@link searchLibraryByTrigramBoth} with no alias rows: the shared matcher's fuzzy step, which
- * passes `catalog`, and the request line's with aliases off.
- */
-function trigramStatement(query: string, n: number, on_streaming?: boolean, catalog?: CatalogFallback): SQL {
-  // Moved off the chained builder so the limit can count albums rather than
-  // rotation fan-out rows (see `albumScopedQuery`). The comment this replaced
-  // warned that the chained shape was required to reach the per-column GIN
-  // trigram indexes; that was worth checking rather than trusting, and it does
-  // not hold for this conversion — the predicate is interpolated unchanged, so
-  // the bind shape is preserved. Verified on a production clone: both shapes
-  // plan an identical `BitmapOr` over `library_artist_name_trgm_idx` and
-  // `title_trgm_idx` at the same costs and row counts.
-  const trigramPredicate = sql`(${library.artist_name} % ${query} OR ${library.album_title} % ${query})`;
-  const streamingPredicate = on_streaming !== undefined ? eq(library.on_streaming, on_streaming) : undefined;
-  const matching = streamingPredicate ? and(trigramPredicate, streamingPredicate) : trigramPredicate;
-  const where = catalog?.filter ? sql`${matching} AND ${catalog.filter}` : matching;
-  const score = sql`GREATEST(similarity(${library.artist_name}, ${query}), similarity(${library.album_title}, ${query}))`;
-
-  // The catalog breaks a tie by plays before id, and returns that count as `plays`.
-  const plays = catalog ? sql`, ${catalogPlays()} AS album_plays_count` : sql``;
-  const tieBreak = catalog ? sql`${catalogPlays()} DESC, ` : sql``;
-  return albumScopedQuery({
-    inner: sql`
-      SELECT ${LIBRARY_VIEW_PROJECTION_RAW},
-             ${score} AS album_score${plays},
-             DENSE_RANK() OVER (ORDER BY ${score} DESC, ${tieBreak}${library.id} ASC) AS album_rank
-      FROM ${library}
-      ${LIBRARY_VIEW_JOINS_RAW}${catalog ? catalogPlaysJoin() : sql``}
-      WHERE ${where}
-    `,
-    limit: n,
-    outerOrderBy: catalog ? sql`album_score DESC, album_plays_count DESC, id ASC` : sql`album_score DESC, id ASC`,
-  });
-}
+// The closest-spelling guess compares the two names a record is filed under.
+const spelledLike = (query: string) => sql`(${library.artist_name} % ${query} OR ${library.album_title} % ${query})`;
+const spellingScore = (query: string) =>
+  sql`GREATEST(similarity(${library.artist_name}, ${query}), similarity(${library.album_title}, ${query}))`;
 
 /**
- * The records the shared matcher's fuzzy step returns for `query`, as `(id, guess_rank)` rows with 1 for the closest
- * spelling, at most `n` of them: the statement of {@link searchLibraryByTrigramBoth}, for the matcher to run inside
- * its own when song matches and the guess share a page.
+ * The records the closest-spelling step of {@link searchLibraryByTrigramBoth} returns for `query`, as
+ * `(id, guess_rank)` rows with 1 for the closest spelling, at most `n` of them, for the shared matcher to read inside
+ * its own statement when song matches and the guess share a page.
  *
- * @param filter The request's filters (see {@link CatalogFallback}).
+ * It must pick the same ids in the same order as that step, but reads no view column: PostgreSQL plans it for every
+ * search that could take a guess, and the view's joins cost the most to plan. The view's inner joins to the artist,
+ * format and genre follow foreign keys, so leaving them out drops no record.
+ *
+ * @param filter What a record must meet, on `library` alone: the genre membership the view inner-joins, and the
+ *   request's filters (see `recordFilter`).
  */
-export function trigramGuessRanks(query: string, n: number, filter?: SQL): SQL {
-  return sql`SELECT id, ROW_NUMBER() OVER (ORDER BY album_score DESC, album_plays_count DESC, id ASC)::int AS guess_rank
-    FROM (${trigramStatement(query, n, undefined, { filter })}) AS guessed`;
+export function trigramGuessRanks(query: string, n: number, filter: SQL): SQL {
+  const closestFirst = sql`score DESC, album_plays_count DESC, id ASC`;
+  return sql`SELECT id, ROW_NUMBER() OVER (ORDER BY ${closestFirst})::int AS guess_rank
+    FROM (
+      SELECT ${library.id}, ${spellingScore(query)} AS score, ${catalogPlays()} AS album_plays_count
+      FROM ${library}${catalogPlaysJoin()}
+      WHERE ${spelledLike(query)} AND ${filter}
+    ) AS spelled
+    ORDER BY ${closestFirst}
+    LIMIT ${n}`;
 }
 
 /**
@@ -3663,9 +3644,37 @@ export async function searchLibraryByTrigramBoth(
   const { enabled: aliasEnabled, minSimilarity: aliasMinSimilarity } = getCatalogSearchAliasConfig();
 
   if (catalog || !aliasEnabled) {
-    const rows = (await db.execute(trigramStatement(query, n, on_streaming, catalog))) as unknown as Array<
-      TaggedLibraryViewEntry & AlbumRankHelperColumns
-    >;
+    // Moved off the chained builder so the limit can count albums rather than
+    // rotation fan-out rows (see `albumScopedQuery`). The comment this replaced
+    // warned that the chained shape was required to reach the per-column GIN
+    // trigram indexes; that was worth checking rather than trusting, and it does
+    // not hold for this conversion — the predicate is interpolated unchanged, so
+    // the bind shape is preserved. Verified on a production clone: both shapes
+    // plan an identical `BitmapOr` over `library_artist_name_trgm_idx` and
+    // `title_trgm_idx` at the same costs and row counts.
+    const trigramPredicate = spelledLike(query);
+    const streamingPredicate = on_streaming !== undefined ? eq(library.on_streaming, on_streaming) : undefined;
+    const matching = streamingPredicate ? and(trigramPredicate, streamingPredicate) : trigramPredicate;
+    const where = catalog?.filter ? sql`${matching} AND ${catalog.filter}` : matching;
+    const score = spellingScore(query);
+
+    // The catalog breaks a tie by plays before id, and returns that count as `plays`.
+    const plays = catalog ? sql`, ${catalogPlays()} AS album_plays_count` : sql``;
+    const tieBreak = catalog ? sql`${catalogPlays()} DESC, ` : sql``;
+    const rows = (await db.execute(
+      albumScopedQuery({
+        inner: sql`
+          SELECT ${LIBRARY_VIEW_PROJECTION_RAW},
+                 ${score} AS album_score${plays},
+                 DENSE_RANK() OVER (ORDER BY ${score} DESC, ${tieBreak}${library.id} ASC) AS album_rank
+          FROM ${library}
+          ${LIBRARY_VIEW_JOINS_RAW}${catalog ? catalogPlaysJoin() : sql``}
+          WHERE ${where}
+        `,
+        limit: n,
+        outerOrderBy: catalog ? sql`album_score DESC, album_plays_count DESC, id ASC` : sql`album_score DESC, id ASC`,
+      })
+    )) as unknown as Array<TaggedLibraryViewEntry & AlbumRankHelperColumns>;
 
     return rows.map((row) =>
       catalog ? { ...toLibraryViewRow(row), plays: row.album_plays_count as number } : toLibraryViewRow(row)
