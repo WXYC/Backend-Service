@@ -37,7 +37,11 @@ describe('auth.definition.ts session configuration', () => {
   });
 
   it('sets expiresIn to at least 30 days', () => {
-    const { session } = deviceSessionAuthOptions({ readDeviceFlowCap: () => Promise.resolve(null), onError: () => {} });
+    const { session } = deviceSessionAuthOptions({
+      readDeviceFlowCap: () => Promise.resolve(null),
+      onError: () => {},
+      getErrorReporter: () => ({ captureException: () => {} }),
+    });
     expect(session.expiresIn).toBeGreaterThanOrEqual(30 * 24 * 60 * 60);
   });
 

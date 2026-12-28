@@ -11,6 +11,7 @@ import { build } from 'esbuild';
 type Claims = { role?: string; roleCeiling?: string; capabilities?: string[] };
 type Minted = { setAuthJwt: Claims; token: Claims };
 type Result = {
+  tokenResponse: { expiresIn: number; cookieMaxAge?: string };
   seenCeilings: (string | null)[];
   password: Minted;
   qr: Minted;
@@ -44,6 +45,10 @@ describe('the JWT of a QR session against the real better-auth router (BS#3858)'
     }
     result = JSON.parse(line.slice('RESULT '.length));
   }, 90_000);
+
+  it('answers /device/token with a 12h session cookie and expires_in', () => {
+    expect(result.tokenResponse).toEqual({ expiresIn: 43200, cookieMaxAge: '43200' });
+  });
 
   // The gating check: everything else rests on better-auth handing `definePayload` the session row with the column.
   it('hands definePayload the session row with its roleCeiling, at both mint points', () => {
