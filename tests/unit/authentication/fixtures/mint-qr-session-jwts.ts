@@ -3,13 +3,17 @@
  * Runs the real better-auth router with an in-memory adapter and the production pieces of a QR sign-in (BS#3858):
  * `roleCeiling` as a session additionalField, `stampDeviceSessionOnCreate`, `definePayloadFor`, `bearer()`,
  * `jwt()` and `deviceAuthorization()`. A station manager signs in with a password, approves a device code, and the JWTs that
- * `GET /get-session` (`set-auth-jwt`) and `GET /token` mint are decoded for both sessions. Prints one JSON object.
+ * `GET /get-session` (`set-auth-jwt`) and `GET /token` mint are decoded for both sessions.
+ *
+ * Then, carrying the QR session (BS#3953): an anonymous sign-in, which loads the caller session before it creates one,
+ * and a step-up password sign-in, which does not. Prints one JSON object.
  */
 import { betterAuth } from 'better-auth';
 import { memoryAdapter } from 'better-auth/adapters/memory';
-import { bearer, deviceAuthorization, jwt } from 'better-auth/plugins';
+import { anonymous, bearer, deviceAuthorization, jwt } from 'better-auth/plugins';
 import { stampDeviceSessionOnCreate } from '../../../../shared/authentication/src/device-authorization';
 import { definePayloadFor } from '../../../../shared/authentication/src/jwt-payload';
+import { stepUpRevocationPlugin } from '../../../../shared/authentication/src/step-up-revocation-plugin';
 
 const BASE = 'http://localhost:8082';
 /** What `definePayload` found on the session row, one entry per mint. */
@@ -20,10 +24,17 @@ const onError = (error: unknown) => console.error(error);
 
 const definePayload = definePayloadFor(selectMemberRole, onError);
 
+type Row = { token: string; expiresAt: Date; deviceFlowExpiresAt?: Date | null; roleCeiling?: string | null };
+const rows = { user: [], session: [] as Row[], account: [], verification: [], jwks: [], deviceCode: [] };
+const sessionRow = (token: string) => rows.session.find((row) => row.token === token);
+const readDeviceFlowCap = (token: string) => Promise.resolve(sessionRow(token)?.deviceFlowExpiresAt);
+/** The caller session `create.before` was handed, one entry per session created. */
+const callerSessions: unknown[] = [];
+
 const auth = betterAuth({
   baseURL: `${BASE}/auth`,
   secret: 'a-test-secret-that-is-long-enough-for-better-auth-1234',
-  database: memoryAdapter({ user: [], session: [], account: [], verification: [], jwks: [], deviceCode: [] }),
+  database: memoryAdapter(rows),
   emailAndPassword: { enabled: true },
   rateLimit: { enabled: false },
   session: {
@@ -38,9 +49,18 @@ const auth = betterAuth({
     },
   },
   databaseHooks: {
-    session: { create: { before: (data, ctx) => Promise.resolve(stampDeviceSessionOnCreate(data, ctx)) } },
+    session: {
+      create: {
+        before: (data, ctx) => {
+          callerSessions.push(ctx?.context.session?.session.token ?? null);
+          return stampDeviceSessionOnCreate(data, ctx, readDeviceFlowCap, onError);
+        },
+      },
+    },
   },
   plugins: [
+    anonymous(),
+    stepUpRevocationPlugin(() => auth),
     bearer(),
     jwt({
       jwt: {
@@ -102,5 +122,28 @@ const qrToken = ((await grant.json()) as { access_token: string }).access_token;
 
 const password_ = await mintedFor(passwordToken);
 const qr = await mintedFor(qrToken);
-console.log(`RESULT ${JSON.stringify({ seenCeilings, password: password_, qr })}`);
+// The step-up below mints again, when the revocation reads the session it replaces.
+const seenAtMint = [...seenCeilings];
+
+const carryingQr = { authorization: `Bearer ${qrToken}` };
+const hardCap = sessionRow(qrToken)?.deviceFlowExpiresAt?.getTime() ?? 0;
+const tokenFrom = async (res: Response) => ((await res.json()) as { token: string }).token;
+
+const derivedRow = sessionRow(await tokenFrom(await call('/sign-in/anonymous', { body: {}, headers: carryingQr })));
+const derived = {
+  roleCeiling: derivedRow?.roleCeiling,
+  sharesHardCap: derivedRow?.deviceFlowExpiresAt?.getTime() === hardCap,
+  expiresByCap: (derivedRow?.expiresAt.getTime() ?? Infinity) <= hardCap,
+};
+
+const steppedUpToken = await tokenFrom(
+  await call('/sign-in/email', { body: { email, password }, headers: carryingQr })
+);
+const stepUp = {
+  callerSessionAtHook: callerSessions.at(-1),
+  roleCeiling: sessionRow(steppedUpToken)?.roleCeiling ?? null,
+  qrSessionLeft: sessionRow(qrToken) !== undefined,
+};
+
+console.log(`RESULT ${JSON.stringify({ seenCeilings: seenAtMint, password: password_, qr, derived, stepUp })}`);
 process.exit(0);
