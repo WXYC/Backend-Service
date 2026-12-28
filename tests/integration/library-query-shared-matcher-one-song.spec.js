@@ -171,7 +171,12 @@ const CASES = [
     ['vWholePlayed', 'vWhole', 'vStart', ...V_SPREAD],
   ],
   ['a credit and a title of one song', { q: 'zorvak molina' }, ['zCredit', 'zSpread']],
-  ["the artist's words need not be on the song", { q: 'stereolab quimbat morrow' }, ['qOne', 'qSpread']],
+  [
+    // No name holds all three words, so the artist's other records follow as closest-spelling guesses.
+    "the artist's words need not be on the song",
+    { q: 'stereolab quimbat morrow' },
+    ['qOne', 'qSpread', ...keysOf('pName', 30)],
+  ],
   ["nor the album's, but the label's must", { q: 'dots quimbat morrow' }, ['qOne', 'qSpread', 'qLabel']],
   [
     'a record matched by another name and by one song is a one-song match',

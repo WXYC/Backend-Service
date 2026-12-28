@@ -5,12 +5,15 @@
  * tests/integration/library-query-shared-matcher.spec.js, because a rendered string cannot say what a predicate matches.
  */
 import { jest } from '@jest/globals';
+import { sql } from 'drizzle-orm';
 import { db } from '../../mocks/database.mock';
 import { renderSql } from '../../utils/render-sql';
 
 jest.mock('../../../apps/backend/services/library.service', () => ({
   searchLibraryByTrigramBoth: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
   runCatalogTrackSearchCascade: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
+  // No guess unless a test gives the builder a statement to stand for it.
+  trigramGuessRanks: jest.fn(),
 }));
 
 // No record is accented unless a test says so: the read is a statement of its own, which would shift every count here.
@@ -33,6 +36,7 @@ import { isPlainTextQuery, searchLibrary } from '../../../apps/backend/services/
 import {
   runCatalogTrackSearchCascade,
   searchLibraryByTrigramBoth,
+  trigramGuessRanks,
 } from '../../../apps/backend/services/library.service';
 import { buildAliasHitsCte } from '../../../apps/backend/utils/alias-hits';
 import { normalizeQueryWords, planBranches } from '../../../apps/backend/services/library-shared-matcher.service';
@@ -1462,6 +1466,59 @@ describe('shared catalog matcher', () => {
 
       expect(data).toContain("FROM WHERE library_track_index.search_doc @@ to_tsquery('simple', 'live':*)");
       expect(data).not.toContain('page_turn');
+    });
+
+    describe('with the closest-spelling guess', () => {
+      const builder = jest.mocked(trigramGuessRanks);
+      beforeEach(() => {
+        builder.mockReset();
+        builder.mockReturnValue(sql`SELECT id, guess_rank FROM stand_in`);
+      });
+      afterEach(() => builder.mockReset());
+
+      it('reads it, in the page and count statements, only where a track matches and nothing is named', async () => {
+        for (const statement of await flat('Stereolab')) {
+          expect(statement).toMatch(
+            /guess AS MATERIALIZED \(SELECT \* FROM \(SELECT id, guess_rank FROM stand_in\) AS ranks WHERE \(SELECT EXISTS \(.*matched\.level IS NOT NULL\) AND NOT EXISTS \(.*matched\.level <= 3\)\)\)/
+          );
+          expect(statement).toContain('FROM with_guess AS matched');
+          // The gate reads the materialized matches alone, so the union over them is not built apart from the page.
+          expect(statement.split('guess AS MATERIALIZED')[1].split('with_guess AS')[0]).not.toContain('candidates');
+        }
+      });
+
+      it('gives the guesses a family and a first-page share of their own, after the one-song matches', async () => {
+        const [data] = await flat('Stereolab');
+
+        expect(data).toMatch(/CASE WHEN matched\.level IS NULL AND array_position\(.*\) IS NOT NULL THEN 2 ELSE/);
+        expect(data).toContain('COUNT(*) FILTER (WHERE page_family = 2)::int AS guess_count');
+        expect(data).toContain('name_count + alias_count + song_count + guess_count AS page_total');
+        expect(data).toMatch(/WHEN 1 THEN .* WHEN 2 THEN LEAST\(guess_count,.* WHEN 3 THEN .* ELSE /);
+      });
+
+      it('asks for as many guesses as the page holds, under the request filters', async () => {
+        await flat('  Stereolab Emperor ', { limit: 7, on_streaming: true });
+
+        expect(builder).toHaveBeenCalledWith('Stereolab Emperor', 7, expect.anything());
+      });
+
+      it.each(['"Stereolab"', 'artist:Stereolab', 'Orb OR Towers', 'Orb NOT towers', 'Orb "Jungle Lion"', 'z', '!!!'])(
+        'builds none for %j',
+        async (q) => {
+          await flat(q);
+
+          expect(builder).not.toHaveBeenCalled();
+        }
+      );
+
+      it('builds none when missing records are asked for, or with the track index off', async () => {
+        await flat('Stereolab', { missing: true });
+        delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+        resetTrackIndexConfig();
+        await flat('Stereolab');
+
+        expect(builder).not.toHaveBeenCalled();
+      });
     });
 
     it('gives song matches their own family and first-page share, with or without aliases', async () => {

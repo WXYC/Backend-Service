@@ -97,7 +97,8 @@ const ANSWERED = INVISIBLE.flatMap(([what, mark]) => [
 // [rule, q, the records found, in any order]
 const CASES = [
   ['two words of a song', 'jungle lion', ['upsetters', 'apart', 'reversed', 'longer', 'named', 'titled']],
-  ['a song and its artist', 'jungle lion upsetters', UPSETTERS],
+  // No name holds all three words, so the records spelled like them follow the song match as guesses.
+  ['a song and its artist', 'jungle lion upsetters', [...UPSETTERS, 'named', 'titled']],
   ['track: a whole title or a part of one', 'track:"jungle lion"', SONG],
   ['track: words, on any tracks', 'track:jungle track:lion', BOTH_WORDS],
   ['track: alone', 'track:jungle', BOTH_WORDS],

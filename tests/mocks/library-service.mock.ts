@@ -203,6 +203,7 @@ const LIBRARY_SERVICE_FUNCTION_EXPORTS = [
   '__resetTrackSearchCacheForTests',
   'searchLibraryByTrackRaw',
   'searchLibraryByTrigramBoth',
+  'trigramGuessRanks',
   'searchLibraryByTrack',
   'searchByArtist',
   'searchLibraryByCTARaw',
