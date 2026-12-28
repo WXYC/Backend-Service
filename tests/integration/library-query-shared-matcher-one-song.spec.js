@@ -24,6 +24,7 @@ const ARTISTS = {
   'Cat Power Onesong': ['fribblex gronks'],
   'Nilüfer Yanya Onesong': ['plonk wibbles'],
   'Hermanos Gutiérrez Onesong': ['grelv skanks'],
+  'Chuquimamani-Condori Onesong': ['brindle skerries'],
 };
 
 const many = (count, of) => Array.from({ length: count }, (_, i) => of(i, String(i).padStart(2, '0')));
@@ -35,7 +36,10 @@ const record = (artist, key, album, titles = [], traits = {}) => [
   { ...traits, tracks: titles.map((title) => (typeof title === 'string' ? song(title) : title)) },
 ];
 
-const [UPSETTERS, VARIOUS, STEREOLAB, JUANA, JESSICA, CAT, NILUFER, HERMANOS] = Object.keys(ARTISTS);
+const [UPSETTERS, VARIOUS, STEREOLAB, JUANA, JESSICA, CAT, NILUFER, HERMANOS, CHUQUI] = Object.keys(ARTISTS);
+
+// A track list of `count` songs, the last of them holding the query's words.
+const listOf = (count) => [...many(count - 1, (i) => `Ostinato ${i}`), 'Brindle Skerry'];
 
 // A record whose stored track list is not the shape the job writes. Its index still holds the words.
 const unreadable = (key, album, stored) => [key, VARIOUS, album, { tracks: [], stored, indexed: 'Vexil Krumb' }];
@@ -113,6 +117,16 @@ const RECORDS = [
   unreadable('kBesideGood', 'Kg', [song('Vexil Krumb'), { ...badCredits(null), title: 'Untitled' }]),
   record(VARIOUS, 'kSpread', 'Kh', ['Vexil', 'Krumb']),
   record(JUANA, 'kOne', 'Ki', ['Vexil Krumb']),
+
+  // A list of 200 songs is read for a one-song match, and one of 201 is not.
+  record(JUANA, 'lShort', 'Ra', ['Brindle Skerry'], { plays: 1 }),
+  record(VARIOUS, 'l200', 'Rb', listOf(200)),
+  record(CHUQUI, 'lBoth201', 'Rc', listOf(201)),
+  record(CHUQUI, 'lAliasOnly', 'Rd'),
+  record(VARIOUS, 'l201', 'Re', listOf(201), { plays: 3 }),
+  record(VARIOUS, 'lSpread', 'Rf', ['Brindle', 'Skerry'], { plays: 6 }),
+  // The album holds one word, so the index alone settles that one song holds the other, however long the list.
+  record(VARIOUS, 'lTitle201', 'Skerry Rg', listOf(201)),
 ];
 
 const UNREADABLE = [
@@ -225,9 +239,30 @@ const CASES = [
     { q: 'vexil', sort: 'album' },
     [...UNREADABLE, 'kSpread', 'kOne'],
   ],
+
+  [
+    'a record with 200 songs is a one-song match, and one with 201 keeps the place it had',
+    { q: 'brindle skerry', sort: 'album' },
+    ['lShort', 'l200', 'lTitle201', 'lBoth201', 'lAliasOnly', 'l201', 'lSpread'],
+  ],
+  [
+    'under relevance too',
+    { q: 'brindle skerry' },
+    ['lShort', 'l200', 'lTitle201', 'lBoth201', 'lAliasOnly', 'lSpread', 'l201'],
+  ],
+  [
+    'the long records page with the groups they stay in',
+    { q: 'brindle skerry', sort: 'album', limit: 3, page: 1 },
+    ['lBoth201', 'lAliasOnly', 'l201'],
+  ],
+  [
+    'with one word no list is read, so its length does not matter',
+    { q: 'brindle', sort: 'album' },
+    ['lShort', 'l200', 'lBoth201', 'l201', 'lSpread', 'lTitle201', 'lAliasOnly'],
+  ],
 ];
 
-const TOTALS = { 'plonk wibble': PLONK.length, 'grelv skank': GRELV.length };
+const TOTALS = { 'plonk wibble': PLONK.length, 'grelv skank': GRELV.length, 'brindle skerry': 7 };
 const SIZES = [5, 9, 10, 20, 50];
 const SORTS = ['relevance', 'artist', 'album', 'plays', 'date'];
 const WALKS = ['plonk wibble', 'grelv skank'].flatMap((q) =>
@@ -237,7 +272,14 @@ const WALKS = ['plonk wibble', 'grelv skank'].flatMap((q) =>
 const groupOf = (key) =>
   ['pName', /^(pOne|gWhole|gBoth|gStart)/, /^(pAlias|gAlias)/, /^(pSpread|gSpread)/].findIndex((of) => key.match(of));
 
-const CLASSIC = ['jungle lion', 'vrombek lion', 'plonk wibble', 'vrombek lion OR zorvak molina', 'grelv skank'];
+const CLASSIC = [
+  'jungle lion',
+  'vrombek lion',
+  'plonk wibble',
+  'vrombek lion OR zorvak molina',
+  'grelv skank',
+  'brindle skerry',
+];
 
 describe('shared catalog matcher one-song matches', () => {
   const sql = getTestDb();
