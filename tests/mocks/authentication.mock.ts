@@ -60,6 +60,9 @@ export { capAccountAtCeiling } from '../../shared/authentication/src/auth.roles'
 // Real implementation, same convention: "is this session capped?" is a pure null check.
 export { isRoleCappedSession } from '../../shared/authentication/src/auth.roles';
 
+// The real value: a constant the capped readers clamp to.
+export { DEVICE_SESSION_ROLE_CEILING } from '../../shared/authentication/src/device-authorization';
+
 // Real implementation: the turn context is a bare AsyncLocalStorage that `holdTurnAcross` runs the handler inside.
 export {
   capabilityTurn,

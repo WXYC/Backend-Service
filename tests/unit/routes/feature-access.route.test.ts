@@ -134,6 +134,25 @@ describe('GET /feature-access', () => {
     }
   );
 
+  // A capped token minted as `member` (a stored ceiling nothing writes, or a failed lookup) is judged as one here too.
+  it('judges a capped token whose role is member as a member', async () => {
+    givenAudience('everyone');
+    signIn('member', [], 'dj');
+    mockMemberAccount.mockResolvedValue(account(['stationManager']));
+    expect((await get()).body).toEqual({ reviews: { audience: 'everyone', can_see: false } });
+  });
+
+  it('judges a token with a null ceiling as uncapped, capabilities included', async () => {
+    givenAudience('staff');
+    mockedJwtVerify.mockResolvedValue({
+      payload: { sub: 'test-user-id', role: 'dj', roleCeiling: null },
+      protectedHeader: { alg: 'RS256' },
+      key: {} as never,
+    });
+    mockMemberAccount.mockResolvedValue(account(['dj'], ['reviews_beta']));
+    expect((await get()).body).toEqual({ reviews: { audience: 'staff', can_see: true } });
+  });
+
   it('answers can_see false for an account with no membership, which has no role', async () => {
     givenAudience('everyone');
     signIn('dj');

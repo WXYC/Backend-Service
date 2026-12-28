@@ -20,6 +20,14 @@ export const DEVICE_SESSION_ROLE_CEILING = 'dj' satisfies WXYCRole;
 export type SessionRoleCeiling = typeof DEVICE_SESSION_ROLE_CEILING;
 
 /**
+ * Narrow a stored `role_ceiling` to the type. `null` is anything else, no value included; the column is a varchar, so
+ * ask `isRoleCappedSession` first: a capped session that parses to `null` holds a value nothing writes, and is refused.
+ */
+export function parseSessionRoleCeiling(stored: string | null | undefined): SessionRoleCeiling | null {
+  return stored === DEVICE_SESSION_ROLE_CEILING ? stored : null;
+}
+
+/**
  * Reject non-DJ users at /device/approve. Exported so the unit test can
  * exercise the policy without standing up the better-auth middleware.
  *
@@ -91,7 +99,7 @@ export async function stampDeviceSessionOnCreate(
   }
   try {
     // The type rules this out, but the column is a varchar.
-    if (caller.roleCeiling !== DEVICE_SESSION_ROLE_CEILING) {
+    if (!parseSessionRoleCeiling(caller.roleCeiling)) {
       throw new Error(`The caller session has a role ceiling other than ${DEVICE_SESSION_ROLE_CEILING}`);
     }
     const cap = await readDeviceFlowCap(caller.token);

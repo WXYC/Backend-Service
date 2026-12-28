@@ -12,6 +12,7 @@ import {
   STATION_KEYS,
   type WXYCRole,
 } from '../../../shared/authentication/src/auth.roles';
+import type { Equal, Expect } from '../../utils/type-equal';
 import { ROLES } from '@wxyc/shared/auth-client/auth';
 
 /**
@@ -111,10 +112,6 @@ describe('clampRoleToCeiling', () => {
     expect(clampRoleToCeiling(role, ceiling)).toBe(expected);
   });
 });
-
-/** Compile-time equality, checked by `npm run typecheck:tests`. */
-type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
-type Expect<T extends true> = T;
 
 describe('capAccountAtCeiling', () => {
   // [case, role, expected role]

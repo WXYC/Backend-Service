@@ -115,13 +115,27 @@ describe('buildJwtPayload under a session role ceiling (BS#3858)', () => {
     expect(payload).toEqual({ id: 'u1', email: 'dj@wxyc.org', role, capabilities: [], roleCeiling: 'dj' });
   });
 
-  // The type allows only 'dj'; the column is a varchar. The claim and the clamp must still come from one value, or
-  // GET /feature-access, which clamps to the claim, would disagree with `role`.
-  it.each(['dj', 'member'])('claims the ceiling %j that it clamped the role to', async (ceiling) => {
-    const payload = await buildJwtPayload(user, found('stationManager'), onError, ceiling as 'dj');
+  it("claims 'dj' for a 'dj' ceiling and reports nothing", async () => {
+    const report = jest.fn();
+    const payload = await buildJwtPayload(user, found('stationManager'), report, 'dj');
 
-    expect(payload).toMatchObject({ role: ceiling, roleCeiling: ceiling });
+    expect(payload).toMatchObject({ role: 'dj', roleCeiling: 'dj' });
+    expect(report).not.toHaveBeenCalled();
   });
+
+  // The column is a varchar. A value nothing writes fails closed, is reported, and is never echoed as the claim.
+  it.each(['', 'bogus', 'member', 'musicDirector', 'stationManager'])(
+    "fails closed on a stored ceiling of %j: member, no capabilities, the claim 'dj'",
+    async (stored) => {
+      const report = jest.fn();
+      const payload = await buildJwtPayload(user, found('stationManager'), report, stored);
+
+      expect(payload).toEqual({ id: 'u1', email: 'dj@wxyc.org', role: 'member', capabilities: [], roleCeiling: 'dj' });
+      expect(report).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'The session has a role ceiling other than dj' })
+      );
+    }
+  );
 
   it('caps a user with no id', async () => {
     const noId = { id: undefined, role: 'admin' };

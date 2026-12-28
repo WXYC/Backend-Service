@@ -147,7 +147,8 @@ export const session = pgTable(
     // Nullable so all pre-existing (non-device-flow) sessions are unaffected.
     deviceFlowExpiresAt: timestamp('device_flow_expires_at', { withTimezone: true }),
     // BS#3857 — the most this session may do: 'dj' or NULL (no ceiling),
-    // nothing else (`SessionRoleCeiling`, BS#3974). 'dj' on every
+    // nothing else (`SessionRoleCeiling`, BS#3974); any other stored value
+    // is read as a cap and fails closed. 'dj' on every
     // /device/token session and on one created from a capped one
     // (BS#3953), NULL on all others. Stamped by
     // databaseHooks.session.create.before and not writable by clients.
