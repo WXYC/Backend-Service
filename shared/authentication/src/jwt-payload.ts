@@ -15,8 +15,8 @@
  * Same shape as `device-authorization.ts`.
  */
 
-import { capAccountAtCeiling } from './auth.roles';
-import type { SessionRoleCeiling } from './device-authorization';
+import { capAccountAtCeiling, isRoleCappedSession } from './auth.roles';
+import { DEVICE_SESSION_ROLE_CEILING, parseSessionRoleCeiling, type SessionRoleCeiling } from './device-authorization';
 
 /** A single `auth_member` row's role, or `undefined` when the user has no membership. */
 export type MemberRoleRow = { role: string } | undefined;
@@ -38,13 +38,15 @@ type WithCapabilities = { capabilities?: string[] | null };
  *
  * Under a session `roleCeiling` (BS#3858) none of that fallthrough applies:
  * `role` is the membership role clamped to the ceiling (`member` with no row),
- * capabilities are empty, and the payload says it was capped.
+ * capabilities are empty, and the payload says it was capped. `roleCeiling` is
+ * the raw column: any value but `'dj'` is reported and mints `member`. The claim
+ * is `'dj'` on every capped payload, so no reader takes it for uncapped.
  */
 export async function buildJwtPayload<TUser extends { id?: string } & WithCapabilities>(
   user: TUser,
   fetchMemberRole: FetchMemberRole,
   onError: (error: unknown) => void,
-  roleCeiling?: SessionRoleCeiling | null
+  roleCeiling?: string | null
 ): Promise<TUser & { role?: string; capabilities: string[]; roleCeiling?: SessionRoleCeiling }> {
   let memberRow: MemberRoleRow;
 
@@ -58,10 +60,16 @@ export async function buildJwtPayload<TUser extends { id?: string } & WithCapabi
 
   const capabilities = user?.capabilities ?? [];
 
-  if (roleCeiling !== null && roleCeiling !== undefined) {
+  if (isRoleCappedSession({ roleCeiling })) {
+    const known = parseSessionRoleCeiling(roleCeiling) !== null;
+    if (!known) {
+      onError(new Error(`The session has a role ceiling other than ${DEVICE_SESSION_ROLE_CEILING}`));
+    }
     // `user.role` is the admin flag, which the `admin` alias would clamp to 'dj', so only the membership row is read.
-    const account = capAccountAtCeiling({ role: memberRow?.role, capabilities }, roleCeiling);
-    return { ...user, ...account, roleCeiling };
+    // No role at all clamps to `member`.
+    const role = known ? memberRow?.role : undefined;
+    const account = capAccountAtCeiling({ role, capabilities }, DEVICE_SESSION_ROLE_CEILING);
+    return { ...user, ...account, roleCeiling: DEVICE_SESSION_ROLE_CEILING };
   }
 
   // With no organization membership, or a failed query, the user's own fields stand.
@@ -79,7 +87,7 @@ export const definePayloadFor =
     session,
   }: {
     user: { id: string } & Record<string, unknown>;
-    session: { roleCeiling?: SessionRoleCeiling | null } & Record<string, unknown>;
+    session: { roleCeiling?: string | null } & Record<string, unknown>;
   }) =>
     buildJwtPayload(user, fetchMemberRole, onError, session.roleCeiling);
 

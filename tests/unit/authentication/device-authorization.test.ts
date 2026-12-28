@@ -191,12 +191,16 @@ describe('stampDeviceSessionOnCreate', () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
-    it.each(['member', 'stationManager', 'bogus'])('refuses the create for a caller ceiling of %j', async (ceiling) => {
-      await expect(stamp(data, ctx(ceiling))).resolves.toBe(false);
-      expect(onError).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining('ceiling other than dj') })
-      );
-    });
+    it.each(['', 'member', 'stationManager', 'bogus'])(
+      'refuses the create for a caller ceiling of %j',
+      async (ceiling) => {
+        await expect(stamp(data, ctx(ceiling))).resolves.toBe(false);
+        expect(onError).toHaveBeenCalledWith(
+          expect.objectContaining({ message: expect.stringContaining('ceiling other than dj') })
+        );
+        expect(readCap).not.toHaveBeenCalled();
+      }
+    );
 
     it('keeps an expiry that is already earlier than the cap', async () => {
       const early = new Date(cap.getTime() - 60_000);

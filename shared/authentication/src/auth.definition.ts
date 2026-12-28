@@ -386,7 +386,7 @@ export const auth = betterAuth({
       // Custom payload to include organization member role and capabilities
       jwt: {
         definePayload: definePayloadFor(selectMemberRole, (error) =>
-          console.error('[JWT] Failed to fetch member role:', error)
+          console.error('[JWT] Failed to resolve the session role:', error)
         ),
       },
     }),
