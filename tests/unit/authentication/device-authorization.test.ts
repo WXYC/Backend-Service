@@ -7,13 +7,17 @@ import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 
 import {
   DEVICE_SESSION_TTL_MS,
+  DEVICE_TOKEN_PATH,
   applyDeviceApproveRoleGate,
+  applyDeviceSessionStampGate,
+  isStampedDeviceSession,
   STEP_UP_SIGN_IN_PATHS,
   capSessionUpdateAgainstDeviceFlow,
   revokeSteppedUpDeviceSession,
   stampDeviceSessionOnCreate,
   type SessionCreateContext,
 } from '../../../shared/authentication/src/device-authorization';
+import type { ErrorReporter } from '../../../shared/observability/src/error-reporter';
 
 describe('applyDeviceApproveRoleGate', () => {
   let clearClaimant: jest.Mock<(userId: string) => Promise<void>>;
@@ -283,5 +287,69 @@ describe('revokeSteppedUpDeviceSession (BS#3862)', () => {
     ).resolves.toBeUndefined();
 
     expect(onError).toHaveBeenCalledWith(error);
+  });
+});
+
+describe('the /device/token stamp check (BS#3945)', () => {
+  const now = new Date('2026-06-24T00:00:00Z');
+  const cap = new Date('2026-06-24T12:00:00Z');
+  const yearOut = new Date('2027-06-24T00:00:00Z');
+  const skipped = { token: 'tok', userId: 'user-1', expiresAt: yearOut };
+  const stamped = { ...skipped, expiresAt: cap, deviceFlowExpiresAt: cap, roleCeiling: 'dj' };
+
+  describe('isStampedDeviceSession', () => {
+    it('accepts what stampDeviceSessionOnCreate writes', async () => {
+      const readCap = jest.fn(() => Promise.resolve(cap));
+      const onError = jest.fn();
+      const out = await stampDeviceSessionOnCreate(skipped, { path: DEVICE_TOKEN_PATH }, readCap, onError, now);
+      expect(isStampedDeviceSession({ ...skipped, ...(out ? out.data : undefined) })).toBe(true);
+    });
+
+    it.each<[string, Parameters<typeof isStampedDeviceSession>[0], boolean]>([
+      ['an expiry before the cap', { ...stamped, expiresAt: new Date(cap.getTime() - 1) }, true],
+      ['a skipped stamp', skipped, false],
+      ['a null ceiling', { ...stamped, roleCeiling: null }, false],
+      ['an empty ceiling', { ...stamped, roleCeiling: '' }, false],
+      ['a ceiling above dj', { ...stamped, roleCeiling: 'stationManager' }, false],
+      ['no hard cap', { ...stamped, deviceFlowExpiresAt: undefined }, false],
+      ['a null hard cap', { ...stamped, deviceFlowExpiresAt: null }, false],
+      ['an expiry after the cap', { ...stamped, expiresAt: new Date(cap.getTime() + 1) }, false],
+    ])('given %s, returns the expected verdict', (_label, session, expected) => {
+      expect(isStampedDeviceSession(session)).toBe(expected);
+    });
+  });
+
+  describe('applyDeviceSessionStampGate', () => {
+    let deleteSession: jest.Mock<(token: string) => Promise<void>>;
+    let captureException: jest.Mock<ErrorReporter['captureException']>;
+
+    beforeEach(() => {
+      deleteSession = jest.fn(() => Promise.resolve());
+      captureException = jest.fn();
+    });
+
+    it('does nothing to a stamped session', async () => {
+      await expect(applyDeviceSessionStampGate(stamped, deleteSession, { captureException })).resolves.toBeUndefined();
+      expect(deleteSession).not.toHaveBeenCalled();
+      expect(captureException).not.toHaveBeenCalled();
+    });
+
+    it('revokes an unstamped session, reports once and fails with server_error', async () => {
+      await expect(applyDeviceSessionStampGate(skipped, deleteSession, { captureException })).rejects.toMatchObject({
+        statusCode: 500,
+        body: { error: 'server_error', error_description: expect.any(String) },
+      });
+      expect(deleteSession.mock.calls).toEqual([['tok']]);
+      expect(captureException.mock.calls).toEqual([
+        [expect.any(Error), { tags: { subsystem: 'device-authorization' } }],
+      ]);
+    });
+
+    it('has already reported when the revocation itself fails, and still fails the sign-in', async () => {
+      const failure = new Error('db down');
+      deleteSession.mockRejectedValue(failure);
+      await expect(applyDeviceSessionStampGate(skipped, deleteSession, { captureException })).rejects.toBe(failure);
+      expect(captureException).toHaveBeenCalledTimes(1);
+    });
   });
 });

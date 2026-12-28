@@ -1,3 +1,4 @@
+import type { ErrorReporter } from '@wxyc/observability';
 import { APIError } from 'better-auth/api';
 import { WXYCRoles, isRoleCappedSession, type WXYCRole } from './auth.roles';
 
@@ -94,6 +95,39 @@ export async function stampDeviceSessionOnCreate(
     onError(error);
     return false;
   }
+}
+
+/** The three fields `stampDeviceSessionOnCreate` writes, as a newly created session carries them. */
+type DeviceStampFields = { roleCeiling?: string | null; expiresAt: Date; deviceFlowExpiresAt?: Date | null };
+
+/** True when the session carries all three of `stampDeviceSessionOnCreate`'s writes (BS#3945). */
+export function isStampedDeviceSession({ roleCeiling, expiresAt, deviceFlowExpiresAt }: DeviceStampFields): boolean {
+  return roleCeiling === DEVICE_SESSION_ROLE_CEILING && !!deviceFlowExpiresAt && expiresAt <= deviceFlowExpiresAt;
+}
+
+/**
+ * Fail a /device/token sign-in whose session the create hook did not stamp (BS#3945). The stamp depends on better-auth
+ * passing the route to that hook; if an upgrade stops doing so, QR sessions would otherwise be minted uncapped and
+ * long-lived with nothing logged. The session is revoked, not repaired, so the after-hook makes no second write of the
+ * stamp. It is reported before the delete, so a failed delete is still reported, and that failure also fails the
+ * sign-in.
+ */
+export async function applyDeviceSessionStampGate(
+  session: DeviceStampFields & { token: string },
+  deleteSession: (token: string) => Promise<void>,
+  reporter: Pick<ErrorReporter, 'captureException'>
+): Promise<void> {
+  if (isStampedDeviceSession(session)) {
+    return;
+  }
+  reporter.captureException(new Error(`${DEVICE_TOKEN_PATH} created a session without its device-flow stamp`), {
+    tags: { subsystem: 'device-authorization' },
+  });
+  await deleteSession(session.token);
+  throw new APIError('INTERNAL_SERVER_ERROR', {
+    error: 'server_error',
+    error_description: 'Sign-in could not be completed. Start again with a new code.',
+  });
 }
 
 /**

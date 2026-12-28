@@ -37,6 +37,7 @@ import { protectedAccountGuardPlugin, type GuardAuth } from './protected-account
 import { WXYCRoles } from './auth.roles';
 import {
   applyDeviceApproveRoleGate,
+  applyDeviceSessionStampGate,
   capSessionUpdateAgainstDeviceFlow,
   stampDeviceSessionOnCreate,
   DEVICE_SESSION_TTL_MS,
@@ -543,7 +544,8 @@ export const auth = betterAuth({
 
       // ADR 0008: the cookie and expires_in of a /device/token session. The row
       // already carries its 12h expiry (stampDeviceSessionOnCreate); both are
-      // set to match it, so the browser and DB agree.
+      // set to match it, so the browser and DB agree. A row without the stamp
+      // is revoked first (BS#3945, applyDeviceSessionStampGate).
       // ctx.context.returned is the raw body object `ctx.json` produced when
       // the dispatcher is invoked with asResponse=false (see
       // node_modules/better-auth/dist/api/dispatch.mjs:225) — mutating
@@ -556,6 +558,14 @@ export const auth = betterAuth({
         if (!newSession || !body) {
           return;
         }
+
+        // Before the cookie and expires_in, which would both claim 12h for a
+        // row the stamp skipped.
+        await applyDeviceSessionStampGate(
+          newSession.session,
+          (token) => ctx.context.internalAdapter.deleteSession(token),
+          getErrorReporter()
+        );
 
         // The device-authorization plugin's /device/token route creates the
         // session (setNewSession) but never setSessionCookie — it is an OAuth
