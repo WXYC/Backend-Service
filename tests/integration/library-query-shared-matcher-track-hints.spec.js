@@ -24,6 +24,7 @@ const ARTISTS = {
   'Stereolab Hint Probe': [],
   'Various Artists Hint Probe': [],
   'Cat Power Hint Probe': ['zhalvary', 'zhorbit'],
+  'Upsetters Hint Probe': [],
 };
 
 const t = (title, position = null, ...artist_credits) => ({ title, position, artist_credits });
@@ -133,6 +134,38 @@ const RECORDS = [
   ],
   // The text search would take the bracketed words for a tag, and drop them.
   ['bracket', 'Stereolab Hint Probe', 'Zh Bracket', 'override', [t('Zhlead <Zhinside> Tail', '1')]],
+  // Every track is credited to the record's artist, so each holds the artist's name.
+  [
+    'doubleSeven',
+    'Upsetters Hint Probe',
+    'Double Seven',
+    'override',
+    [t('Kentucky Skank', '1', 'Upsetters'), t('Jungle Lion', '2', 'Upsetters'), t('In The Iaah', '3', 'Upsetters')],
+  ],
+  [
+    'compilation',
+    'Various Artists Hint Probe',
+    'Zh Radio Picks',
+    'compilation',
+    [
+      t('la paradoja', '1', 'Juana Molina'),
+      t('Back, Baby', '2', 'Jessica Pratt'),
+      t('In a Sentimental Mood', '3', 'Duke Ellington', 'John Coltrane'),
+      t('uno es \u00e1rbol', '4', 'Juana Molina'),
+    ],
+  ],
+  // More tracks holding a word the names lack than are listed, after two credited tracks that hold none.
+  [
+    'cappedCredits',
+    'Stereolab Hint Probe',
+    'Zh Margerine',
+    'override',
+    [
+      t('Cybele Reverie', '1', 'Stereolab'),
+      t('Percolator', '2', 'Stereolab'),
+      ...Array.from({ length: 12 }, (_, i) => t(`Miss Modular ${i + 1}`, String(i + 3), 'Stereolab')),
+    ],
+  ],
   // Found by its variant and by a compilation credit, and by no name or track level.
   ['fallback', 'Cat Power Hint Probe', 'Zh Fallback', null, []],
 ];
@@ -173,14 +206,10 @@ const CASES = [
   ],
   ['at most ten', 'zhmany', 'capped', Array.from({ length: 10 }, (_, i) => [`Zhmany ${i + 1}`, `${i + 1}`, null])],
   [
-    'a track with a word the names lack comes ahead of earlier ones',
+    'only the track with a word the names lack is listed, though earlier ones hold another word',
     'zhdeco zhonion',
     'explains',
-    [
-      ['Zhonion Town', '3', 'Cat Power'],
-      ['Zhbaby', '1', 'Zhdeco Force'],
-      ['Zhtamale', '2', 'Zhdeco Force'],
-    ],
+    [['Zhonion Town', '3', 'Cat Power']],
   ],
   [
     'a word the names lack counts before all the words held, which then settle ties',
@@ -189,7 +218,6 @@ const CASES = [
     [
       ['Zhgood Zhshoes', '3', null],
       ['Zhshoes', '2', null],
-      ['Zhgood Zhtimes Reprise', '1', null],
     ],
   ],
   [
@@ -205,11 +233,7 @@ const CASES = [
     'the names hold a word as the match reads them, inside a word or in the label',
     'zhfoo zhbarlabel zhlacking',
     'labelled',
-    [
-      ['Zhlacking Three', '3', null],
-      ['Zhfoo One', '1', null],
-      ['Zhbarlabel Two', '2', null],
-    ],
+    [['Zhlacking Three', '3', null]],
   ],
   ['a word does not match across a title and a credit, or two credits', "he's", 'seam', null],
   ['nor beside a word of letters alone', "he's zhgone", 'seam', [['Zhgone', '3', null]]],
@@ -233,6 +257,37 @@ const CASES = [
   ['case, accents and punctuation are ignored', 'ZHABlok', 'accent', [['(Zhablók)', '1', null]]],
   ['a credit counts as the index counts it', 'zhguest', 'creditOnly', [['Untitled', '1', 'Zhguest']]],
   ['an alias record a track matches too', 'zhalvary', 'aliasAndTrack', [['Zhalvary', '1', null]]],
+  [
+    'an artist and a song title list that song alone',
+    'upsetters jungle lion',
+    'doubleSeven',
+    [['Jungle Lion', '2', 'Upsetters']],
+  ],
+  ['a song title alone', 'jungle lion', 'doubleSeven', [['Jungle Lion', '2', 'Upsetters']]],
+  [
+    "a compilation searched by a credited artist lists that artist's tracks",
+    'juana molina',
+    'compilation',
+    [
+      ['la paradoja', '1', 'Juana Molina'],
+      ['uno es \u00e1rbol', '4', 'Juana Molina'],
+    ],
+  ],
+  [
+    'two tracks each explaining a word are both listed, the one explaining more first',
+    'upsetters jungle lion kentucky',
+    'doubleSeven',
+    [
+      ['Jungle Lion', '2', 'Upsetters'],
+      ['Kentucky Skank', '1', 'Upsetters'],
+    ],
+  ],
+  [
+    'at most ten of the tracks that explain the match',
+    'stereolab modular',
+    'cappedCredits',
+    Array.from({ length: 10 }, (_, i) => [`Miss Modular ${i + 1}`, `${i + 3}`, 'Stereolab']),
+  ],
 ];
 
 describe('shared catalog matcher track hints', () => {
@@ -382,6 +437,20 @@ describe('shared catalog matcher track hints', () => {
     ]) {
       expect(view).toHaveProperty(column);
     }
+  });
+
+  test("when the record's names hold every word, every track holding one is listed", () => {
+    const hints = runTsxDriver(
+      'tests/utils/run-track-hints.ts',
+      [JSON.stringify({ ids: [ids.doubleSeven], words: ['upsetters', 'double'] })],
+      { marker: 'HINTS_RESULT', timeoutMs: 240000 }
+    );
+
+    expect(shown(hints[ids.doubleSeven])).toEqual([
+      ['Kentucky Skank', '1', 'Upsetters'],
+      ['Jungle Lion', '2', 'Upsetters'],
+      ['In The Iaah', '3', 'Upsetters'],
+    ]);
   });
 
   test('with the track flag off, no record has a track hint', () => {

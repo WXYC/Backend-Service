@@ -94,10 +94,12 @@ export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, 
 }
 
 /**
- * Each record's tracks holding any of the words, at most {@link MAX_TRACK_HINTS}: first those holding the most words
- * the record's names lack, which show why the record is in the list; then those holding the most of all the words;
- * then those with a position; then the rest. Positions order compilation tracks, which are stored as text order; pinned tracks keep their stored
- * order, the release's. Tracks with one title and credit give one hint.
+ * The tracks that show why each record is in the list, at most {@link MAX_TRACK_HINTS} a record. Where a track holds a
+ * word that the record's names lack, only the tracks holding such a word: a track holding nothing but the artist's name
+ * explains nothing. Where no track does, every track holding any of the words. First come those holding the most words
+ * the names lack; then those holding the most of all the words; then those with a position; then the rest. Positions
+ * order compilation tracks, which are stored as text order; pinned tracks keep their stored order, the release's. Tracks
+ * with one title and credit give one hint.
  *
  * A track's text is vectorized only if it holds some word's {@link needle}: vectorizing is most of the read's cost.
  *
@@ -138,7 +140,7 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
     CROSS JOIN LATERAL (
       SELECT *
       FROM (
-        SELECT DISTINCT ON (title, artist_credit) *
+        SELECT DISTINCT ON (title, artist_credit) *, bool_or(lacking > 0) OVER () AS explained
         FROM (
           SELECT track->>'title' AS title, track->>'position' AS position, credits.artist_credit, ord,
                  CASE WHEN ${library_track_data.source} = 'compilation'
@@ -153,6 +155,7 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
         WHERE hits > 0
         ORDER BY title, artist_credit, ${best}
       ) AS distinct_tracks
+      WHERE lacking > 0 OR NOT explained
       ORDER BY ${best}
       LIMIT ${MAX_TRACK_HINTS}
     ) AS hint
