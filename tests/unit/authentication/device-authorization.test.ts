@@ -17,7 +17,7 @@ import {
   stampDeviceSessionOnCreate,
   type SessionCreateContext,
 } from '../../../shared/authentication/src/device-authorization';
-import type { ErrorReporter } from '../../../shared/observability/src/error-reporter';
+import type { ErrorReporter } from '@wxyc/observability';
 
 describe('applyDeviceApproveRoleGate', () => {
   let clearClaimant: jest.Mock<(userId: string) => Promise<void>>;

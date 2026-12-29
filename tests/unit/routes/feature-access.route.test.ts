@@ -114,17 +114,19 @@ describe('GET /feature-access', () => {
     expect((await get()).body.reviews.can_see).toBe(false);
   });
 
-  // A QR session's token carries `roleCeiling`; the account read from the database is judged under it (BS#3861).
+  // A QR session's token carries `roleCeiling`; the account read from the database is judged under it (BS#3861). Any
+  // other value than 'dj' is never minted, and still caps at 'dj' (BS#3974).
   it.each`
-    session              | roles                      | capabilities        | ceiling      | audience      | canSee
-    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
-    ${'music director'}  | ${['dj', 'musicDirector']} | ${[]}               | ${'dj'}      | ${'staff'}    | ${false}
-    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${undefined} | ${'staff'}    | ${true}
-    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'dj'}      | ${'everyone'} | ${true}
-    ${'DJ'}              | ${['dj']}                  | ${['reviews_beta']} | ${'dj'}      | ${'staff'}    | ${false}
-    ${'DJ'}              | ${['dj']}                  | ${['reviews_beta']} | ${undefined} | ${'staff'}    | ${true}
-    ${'member'}          | ${['member']}              | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
-    ${'no membership'}   | ${[]}                      | ${[]}               | ${'dj'}      | ${'everyone'} | ${false}
+    session              | roles                      | capabilities        | ceiling             | audience      | canSee
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'dj'}             | ${'staff'}    | ${false}
+    ${'music director'}  | ${['dj', 'musicDirector']} | ${[]}               | ${'dj'}             | ${'staff'}    | ${false}
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${undefined}        | ${'staff'}    | ${true}
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'dj'}             | ${'everyone'} | ${true}
+    ${'DJ'}              | ${['dj']}                  | ${['reviews_beta']} | ${'dj'}             | ${'staff'}    | ${false}
+    ${'DJ'}              | ${['dj']}                  | ${['reviews_beta']} | ${undefined}        | ${'staff'}    | ${true}
+    ${'member'}          | ${['member']}              | ${[]}               | ${'dj'}             | ${'everyone'} | ${false}
+    ${'no membership'}   | ${[]}                      | ${[]}               | ${'dj'}             | ${'everyone'} | ${false}
+    ${'station manager'} | ${['stationManager']}      | ${[]}               | ${'stationManager'} | ${'staff'}    | ${false}
   `(
     '$session with ceiling $ceiling, capabilities $capabilities, at $audience answers can_see $canSee',
     async ({ roles, capabilities, ceiling, audience, canSee }) => {
@@ -137,12 +139,15 @@ describe('GET /feature-access', () => {
   );
 
   // The cap is `'dj'` alone (BS#3974): the token's own role does not lower it further.
-  it("judges a capped token whose role is member at its account's role, capped at 'dj'", async () => {
-    givenAudience('everyone');
-    signIn('member', [], 'dj');
-    mockMemberAccount.mockResolvedValue(account(['dj']));
-    expect((await get()).body).toEqual({ reviews: { audience: 'everyone', can_see: true } });
-  });
+  it.each(['member', undefined])(
+    "judges a capped token whose role is %s at its account's role, capped at 'dj'",
+    async (tokenRole) => {
+      givenAudience('everyone');
+      signIn(tokenRole, [], 'dj');
+      mockMemberAccount.mockResolvedValue(account(['dj']));
+      expect((await get()).body).toEqual({ reviews: { audience: 'everyone', can_see: true } });
+    }
+  );
 
   it('judges a token with a null ceiling as uncapped, capabilities included', async () => {
     givenAudience('staff');
