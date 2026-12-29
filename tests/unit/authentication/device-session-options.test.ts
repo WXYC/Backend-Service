@@ -116,7 +116,10 @@ describe('deviceSessionAuthOptions (BS#3975)', () => {
       const body = { expires_in: 31536000 };
       const newSession = { session: { token: 'qr-token', expiresAt: yearOut } };
 
-      await expect(after(contextFor('/device/token', newSession, body))).rejects.toBeDefined();
+      await expect(after(contextFor('/device/token', newSession, body))).rejects.toMatchObject({
+        statusCode: 500,
+        body: { error: 'server_error' },
+      });
 
       expect(deleteSession).toHaveBeenCalledWith('qr-token');
       expect(captureException).toHaveBeenCalledWith(expect.any(Error), {
