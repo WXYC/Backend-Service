@@ -10,8 +10,10 @@ jest.mock('jose', () => ({
   jwtVerify: jest.fn(),
   decodeJwt: jest.fn(),
 }));
-// The seam's `roleToAuthorization` lives in auth.roles, beside the middleware's export.
+// The seam's `roleToAuthorization` lives in auth.roles, beside the middleware's export; the ceiling the route caps at
+// lives in device-authorization.
 jest.mock('@wxyc/authentication', () => ({
+  ...jest.requireActual('../../../shared/authentication/src/device-authorization'),
   ...jest.requireActual('../../../shared/authentication/src/auth.roles'),
   ...jest.requireActual('../../../shared/authentication/src/auth.middleware'),
 }));
@@ -134,12 +136,12 @@ describe('GET /feature-access', () => {
     }
   );
 
-  // A capped token minted as `member` (a stored ceiling nothing writes, or a failed lookup) is judged as one here too.
-  it('judges a capped token whose role is member as a member', async () => {
+  // The cap is `'dj'` alone (BS#3974): the token's own role does not lower it further.
+  it("judges a capped token whose role is member at its account's role, capped at 'dj'", async () => {
     givenAudience('everyone');
     signIn('member', [], 'dj');
-    mockMemberAccount.mockResolvedValue(account(['stationManager']));
-    expect((await get()).body).toEqual({ reviews: { audience: 'everyone', can_see: false } });
+    mockMemberAccount.mockResolvedValue(account(['dj']));
+    expect((await get()).body).toEqual({ reviews: { audience: 'everyone', can_see: true } });
   });
 
   it('judges a token with a null ceiling as uncapped, capabilities included', async () => {
