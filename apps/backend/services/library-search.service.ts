@@ -838,7 +838,9 @@ async function runFallbacks<T extends SortableRow>(
   format: RowFormat<T>,
   onLml: CatalogFallback['onLml']
 ): Promise<{ rows: T[] } & Pick<LibraryQueryResponse, 'closest_spelling'>> {
-  if (params.missing === true || !isBareWordQuery(conditions)) return { rows: [] };
+  if (params.missing === true || !isBareWordQuery(conditions)) {
+    return { rows: [] };
+  }
   const q = params.q.trim();
   const catalog = { filter: fallbackFilter(params) };
   const guessed = guessText(params, conditions);
