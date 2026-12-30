@@ -71,6 +71,20 @@ describe('finishing a show after it ends (BS#2701)', () => {
       [oldShowId]
     );
 
+  const until = async (what, check) => {
+    const deadline = Date.now() + 5000;
+    while (!(await check())) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting until ${what}`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  /** How the old show opens and closes, by entry type: its songs go between. */
+  const START = ['show_start', 'dj_join'];
+  const END = ['dj_leave', 'show_end'];
+
   const takeOver = async () => {
     await openOldShow();
     liveShowId = await startShow(NEXT_DJ_ID, NEXT_DJ, 'live', { intent: 'takeover', expected_show_id: oldShowId });
@@ -209,15 +223,13 @@ describe('finishing a show after it ends (BS#2701)', () => {
         await post(global.access_token, track(title, { show_id: oldShowId })).expect(201);
       }
     };
-    const closing = ['dj_leave', 'show_end'];
-    const opening = ['show_start', 'dj_join'];
 
     test('after a takeover: before the closing markers and the next show, in typed order, in every read', async () => {
       await takeOver();
       await addLate();
       await post(NEXT_DJ, track('Back, Baby', { artist_name: 'Jessica Pratt' })).expect(201);
 
-      const oldShow = [...opening, 'la paradoja', 'Cosoco', ...LATE, ...closing];
+      const oldShow = [...START, 'la paradoja', 'Cosoco', ...LATE, ...END];
       expect((await playlist()).entries.map(label).reverse()).toEqual(oldShow);
       const ours = (await feed()).filter((e) => [oldShowId, liveShowId].includes(e.show_id));
       expect(ours.map(label).reverse()).toEqual([...oldShow, 'show_start', 'Back, Baby']);
@@ -292,7 +304,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
       expect(results.map((r) => r.status)).toEqual(Array(8).fill(201));
       const rows = await rowsOf(oldShowId);
       expect(new Set(rows.map((r) => r.play_order)).size).toBe(rows.length);
-      expect(rows.slice(-2).map(label)).toEqual(closing);
+      expect(rows.slice(-2).map(label)).toEqual(END);
     });
 
     test('a show that ended without a show_end marker takes the entry after its last one', async () => {
@@ -369,7 +381,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
           await post(MANAGER, track(title, { show_id: oldShowId })).expect(201);
         }
 
-        const expected = [...opening, 'la paradoja', 'Cosoco', ...LATE, ...closing];
+        const expected = [...START, 'la paradoja', 'Cosoco', ...LATE, ...END];
         const rows = await inFeedOrder();
         expect(rows.map(label)).toEqual(expected);
         expect((await rowsOf(oldShowId)).map(label)).toEqual(expected);
@@ -415,7 +427,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
         await post(MANAGER, track('late one', { show_id: oldShowId })).expect(201);
 
         const rows = await inFeedOrder();
-        expect(rows.map(label)).toEqual([...opening, 'la paradoja', 'Cosoco', 'late one', ...closing]);
+        expect(rows.map(label)).toEqual([...START, 'la paradoja', 'Cosoco', 'late one', ...END]);
         expect(rows.every((r) => r.after_start && r.by_end)).toBe(true);
       });
 
@@ -453,12 +465,6 @@ describe('finishing a show after it ends (BS#2701)', () => {
     });
   });
 
-  /**
-   * The reported moment: a DJ presses Enter while the next DJ is taking over. `endShow` claims the show in one statement
-   * and writes its closing markers in later ones, so an add can run between them. Each test stops the sign-off at a
-   * chosen point by holding a row lock from a second connection, and waits until PostgreSQL itself reports that the
-   * request is blocked, so the interleaving never depends on timing.
-   */
   describe('the markers of an ended show', () => {
     const MARKERS = ['show_start', 'dj_join', 'dj_leave', 'show_end'];
     const rowOfType = async (type) => (await rowsOf(oldShowId)).find((r) => r.entry_type === type);
@@ -562,8 +568,6 @@ describe('finishing a show after it ends (BS#2701)', () => {
 
   describe('how far an entry can be moved', () => {
     const order = async () => (await rowsOf(oldShowId)).map(label);
-    const START = ['show_start', 'dj_join'];
-    const END = ['dj_leave', 'show_end'];
 
     // Six rows: show_start 1, dj_join 2, la paradoja 3, Cosoco 4, dj_leave 5, show_end 6.
     test.each([
@@ -624,6 +628,12 @@ describe('finishing a show after it ends (BS#2701)', () => {
     });
   });
 
+  /**
+   * The reported moment: a DJ presses Enter while the next DJ is taking over. `endShow` claims the show in one statement
+   * and writes its closing markers in later ones, so an add can run between them. Each test stops the sign-off at a
+   * chosen point by holding a row lock from a second connection, and waits until PostgreSQL itself reports that the
+   * request is blocked, so the interleaving never depends on timing.
+   */
   describe('racing the sign-off', () => {
     let held = [];
     /**
@@ -653,15 +663,6 @@ describe('finishing a show after it ends (BS#2701)', () => {
     const holdMembership = (djId) =>
       hold(`SELECT 1 FROM ${SCHEMA}.show_djs WHERE show_id = $1 AND dj_id = $2 FOR UPDATE`, [oldShowId, djId]);
 
-    const until = async (what, check) => {
-      const deadline = Date.now() + 5000;
-      while (!(await check())) {
-        if (Date.now() > deadline) {
-          throw new Error(`Timed out waiting until ${what}`);
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-    };
     const untilBlocked = (sessions) =>
       until(`${sessions} session(s) are blocked`, async () => {
         const [{ n }] = await sql`
@@ -689,7 +690,22 @@ describe('finishing a show after it ends (BS#2701)', () => {
           expected_show_id: oldShowId,
         }),
     };
-    const addNamed = (title) => post(global.access_token, track(title, { show_id: oldShowId })).then((res) => res);
+    /** Supertest sends nothing until it is awaited; this sends the request now. */
+    const send = (req) => req.then((res) => res);
+    const addNamed = (title) => send(post(global.access_token, track(title, { show_id: oldShowId })));
+    /** Runs `act` while every insert of an `entryType` row into the old show fails. */
+    const whileInsertsFail = async (entryType, act) => {
+      await sql.unsafe(`
+        CREATE FUNCTION ${SCHEMA}.bs2701_fail() RETURNS trigger LANGUAGE plpgsql AS
+          $f$ BEGIN RAISE EXCEPTION 'bs2701 probe'; END $f$;
+        CREATE TRIGGER bs2701_fail BEFORE INSERT ON ${SCHEMA}.flowsheet FOR EACH ROW
+          WHEN (NEW.entry_type = '${entryType}' AND NEW.show_id = ${Number(oldShowId)}) EXECUTE FUNCTION ${SCHEMA}.bs2701_fail();`);
+      try {
+        return await act();
+      } finally {
+        await sql.unsafe(`DROP FUNCTION ${SCHEMA}.bs2701_fail() CASCADE`);
+      }
+    };
 
     const openSolo = async () => {
       oldShowId = await startShow(global.primary_dj_id, global.access_token, 'old');
@@ -791,8 +807,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
     );
 
     describe('a reorder', () => {
-      const moveToBottom = async (title) =>
-        move(global.access_token, (await rowByTitle(title)).id, 999).then((res) => res);
+      const moveToBottom = async (title) => send(move(global.access_token, (await rowByTitle(title)).id, 999));
       const holdEntry = (title) =>
         hold(`SELECT 1 FROM ${SCHEMA}.flowsheet WHERE show_id = $1 AND track_title = $2 FOR UPDATE`, [
           oldShowId,
@@ -838,7 +853,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
         const { id } = (await rowsOf(oldShowId)).at(-1);
         // Stops the reorder after it has locked show_end and before it shifts dj_leave. The add moves both.
         const release = await holdEntry('la paradoja');
-        const moving = move(MANAGER, id, 3).then((res) => res);
+        const moving = send(move(MANAGER, id, 3));
         await untilBlocked(1);
         const adding = addNamed('late one');
         await untilBlocked(2);
@@ -956,16 +971,8 @@ describe('finishing a show after it ends (BS#2701)', () => {
 
       test('costs the DJ nothing when it fails', async () => {
         await openWithMissedHours();
-        await sql.unsafe(`
-          CREATE FUNCTION ${SCHEMA}.bs2701_fail() RETURNS trigger LANGUAGE plpgsql AS
-            $f$ BEGIN RAISE EXCEPTION 'bs2701 probe'; END $f$;
-          CREATE TRIGGER bs2701_fail BEFORE INSERT ON ${SCHEMA}.flowsheet FOR EACH ROW
-            WHEN (NEW.entry_type = 'breakpoint' AND NEW.show_id = ${Number(oldShowId)}) EXECUTE FUNCTION ${SCHEMA}.bs2701_fail();`);
-        try {
-          expect((await addNamed('named')).status).toBe(201);
-        } finally {
-          await sql.unsafe(`DROP FUNCTION ${SCHEMA}.bs2701_fail() CASCADE`);
-        }
+        const adding = await whileInsertsFail('breakpoint', () => addNamed('named'));
+        expect(adding.status).toBe(201);
 
         expect((await rowsOf(oldShowId)).map(label)).toEqual(['show_start', 'la paradoja', 'named']);
       });
@@ -976,9 +983,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
       const before = await rowsOf(oldShowId);
       // The add still reads an open show, then waits for this row and reads it again once the end has committed.
       const release = await hold(`UPDATE ${SCHEMA}.shows SET end_time = now() WHERE id = $1`, [oldShowId]);
-      const adding = post(global.access_token, { message: 'forged', entry_type: 'show_end', show_id: oldShowId }).then(
-        (res) => res
-      );
+      const adding = send(post(global.access_token, { message: 'forged', entry_type: 'show_end', show_id: oldShowId }));
       await untilBlocked(1);
       await release();
 
@@ -1027,20 +1032,13 @@ describe('finishing a show after it ends (BS#2701)', () => {
 
     test('a sign-off that fails at its last marker leaves the show closed, nobody active, and no stray marker', async () => {
       await openWithCoHosts();
-      await sql.unsafe(`
-        CREATE FUNCTION ${SCHEMA}.bs2701_fail() RETURNS trigger LANGUAGE plpgsql AS
-          $f$ BEGIN RAISE EXCEPTION 'bs2701 probe'; END $f$;
-        CREATE TRIGGER bs2701_fail BEFORE INSERT ON ${SCHEMA}.flowsheet FOR EACH ROW
-          WHEN (NEW.entry_type = 'show_end' AND NEW.show_id = ${Number(oldShowId)}) EXECUTE FUNCTION ${SCHEMA}.bs2701_fail();`);
-      try {
-        await request
+      await whileInsertsFail('show_end', () =>
+        request
           .post('/flowsheet/end')
           .set('Authorization', global.access_token)
           .send({ dj_id: global.primary_dj_id })
-          .expect(500);
-      } finally {
-        await sql.unsafe(`DROP FUNCTION ${SCHEMA}.bs2701_fail() CASCADE`);
-      }
+          .expect(500)
+      );
 
       const [state] = await sql.unsafe(
         `SELECT end_time IS NOT NULL AS ended,
@@ -1127,17 +1125,13 @@ describe('finishing a show after it ends (BS#2701)', () => {
       });
 
       try {
-        const late = await post(global.access_token, track('late song', { show_id: oldShowId })).expect(201);
+        await post(global.access_token, track('late song', { show_id: oldShowId })).expect(201);
         // A live add afterwards bounds the wait: once its insert has arrived, the late row's would have too.
         const live = await post(NEXT_DJ, track('Back, Baby', { artist_name: 'Jessica Pratt' })).expect(201);
-        const deadline = Date.now() + 5000;
         const inserted = () => events.filter((e) => e.type === 'insert').map((e) => e.payload.id);
-        while (!inserted().includes(live.body.id) && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 25));
-        }
+        await until('the live insert to arrive', () => inserted().includes(live.body.id));
 
         expect(inserted()).toEqual([live.body.id]);
-        expect(inserted()).not.toContain(late.body.id);
         expect(events.filter((e) => e.type === 'refetch').map((e) => e.payload.source)).toContain('late-add');
       } finally {
         stream.destroy();

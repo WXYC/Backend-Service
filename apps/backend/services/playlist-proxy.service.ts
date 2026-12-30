@@ -372,90 +372,35 @@ function computeHourMs(row: RecentRow): number {
 }
 
 /**
- * `chronOrderID` decision record (BS#2118 site 3) — the decision BS#2132
- * deferred to the parent issue.
+ * `chronOrderID` decision record (BS#2118 site 3, amended by BS#2701).
  *
- * AMENDED BY BS#2701. A DJ may now add an entry to a show for 24 hours after
- * it ends, so the residual described below (a recent row with the highest id)
- * became an everyday one, and the operator constraint cannot cover it. The
- * three keys are still row ids, so every client keeps working unchanged, but
- * `withChronOrderIds` deals the window's ids out in play order instead of
- * giving each row its own. They are identical unless a row in the window is
- * out of order; then the rows it displaced shift by one id each. Clients
- * identify a row by `id`, never by this key, so a shift only re-sorts. The
- * constraint at the bottom still holds for how many rows an import may push
- * through the window, no longer for where they sort. What follows is the
- * record as BS#2118 left it.
+ * DECISION: the three `chronOrderID` keys (here, and at the v=2 grouped and
+ * v=1 flat playcuts) stay row ids, so the wire contract needs no coordinated
+ * iOS/Android release, but `withChronOrderIds` deals the window's ids out in
+ * play order instead of giving each row its own. They are identical unless a
+ * row in the window is out of order; then the rows it displaced shift by one
+ * id each. Clients identify a row by `id`, never by this key, so a shift only
+ * re-sorts.
  *
- * DECISION: LEFT `id`-DERIVED. `chronOrderID: row.id` below, and its two
- * siblings at the v=2 grouped `GroupedPlaycut.chronOrderID` and the v=1 flat
- * `FlatEntry.chronOrderID`, are unchanged. This is the conservative option
- * — no wire-contract change, no coordinated iOS/Android release — but it is
- * defensible ONLY together with the operator constraint at the bottom of
- * this comment. Read that constraint as the actual mitigation.
+ * WHY NOT THE ROW'S OWN ID. A row can carry the highest id in the table and an
+ * `add_time` inside this window: a DJ finishing an ended show (BS#2701), a
+ * late-logged delivery, a historical import. Its own id would sort it to the
+ * head of the client's timeline as now-playing, undoing the `add_time` order
+ * `fetchRecentRows` reads in (BS#2132). Only this endpoint is exposed: on
+ * `/v2/flowsheet` iOS derives its own order from `show_id` and `play_order`,
+ * and here `PlaylistService.swift` and `PlaycutHistoryStore.swift` re-sort by
+ * this key.
  *
- * WHY THE BLAST RADIUS IS SMALLER THAN IT LOOKS. iOS already derives its own
- * chronological order on the v2 path and never consults this field there:
- * `FlowsheetConverter.chronOrderID(showID:playOrder:id:)` (`wxyc-ios-64`,
- * `Shared/Playlist/Sources/Playlist/V2/FlowsheetConverter.swift`) computes
- * `(show_id << 32) | play_order`, falling back to `id` only when `show_id`
- * is nil. An imported row carries its real (chronological) `show_id`, so
- * `/v2/flowsheet` sorts it correctly with no backend change at all. That
- * leaves `/playlists/recentEntries` — this file — as the only surface where
- * `chronOrderID` is both `id`-derived AND consumed for client-side
- * re-sorting (`PlaylistService.swift`, `PlaycutHistoryStore.swift`).
+ * OPERATOR CONSTRAINT, now only about volume: any historical import, backfill,
+ * repair, or last-write re-run (#1543) that writes `flowsheet` must run outside
+ * this endpoint's live window, or be paced so its rows are older than ~15 h
+ * (200 rows at ~325 entries/day) by then. Its rows would sort correctly but
+ * push real plays out of the window. Nothing in this codebase enforces it, and
+ * `LIVE_FS_INSERT_MAX_AGE_HOURS` (`metadata-broadcast.ts`, BS#2131) governs
+ * only the SSE side.
  *
- * WHY BS#2132's REORDER ALREADY COVERS THE COHORT THAT PROMPTED THIS.
- * `fetchRecentRows` now orders by `add_time DESC, id DESC`, so a months-old
- * historical row never enters the 200-row payload — 200 entries is roughly
- * 15 hours of airplay at ~325 entries/day. A row that never ships cannot be
- * mis-sorted by this field.
- *
- * THE RESIDUAL THAT REORDER DOES NOT COVER, and the case this decision is
- * actually answered against: a row inserted out of order but RECENT ENOUGH
- * to fall inside that window. Such a row is simultaneously (a) inside the
- * chronologically-ordered top-200, so the payload contains it, and (b) still
- * highest-id, so `chronOrderID = id` sorts it to the HEAD of the client's
- * re-sorted timeline — defeating BS#2132's reorder for this endpoint
- * specifically. It is also inside BS#2131's 24 h SSE age guard, so the same
- * row broadcasts on `liveFs`.
- *
- * THAT RESIDUAL IS REACHABLE IN ROUTINE OPERATION, NOT ONLY BY A PLANNED
- * IMPORT — which is what makes this decision load-bearing rather than
- * theoretical. The tubafrenzy webhook (`apps/backend/routes/internal.route.ts`)
- * writes `add_time` from `entry.startTime`, tubafrenzy's EVENT clock, for
- * rows that carry a non-zero one. So an ordinary late-logged delivery — a DJ
- * entering a track well after it played, a delivery the webhook retried —
- * lands with the highest `id` in the table and an `add_time` still inside the
- * ~15 h window. It survives BS#2132's filter and iOS sorts it to the head as
- * now-playing. This is true on `main` today, with no import running. The
- * divergence is bounded only by tubafrenzy delivery lag (minutes to days),
- * not by anything sub-second.
- *
- * #1543's tubafrenzy-turndown "re-run this job at last-write" plan is the
- * planned instance of the same shape, importing rows that aired HOURS rather
- * than months earlier. Answering against these cases rather than against the
- * since-cold April cohort is what makes "leave it id-derived" a decision
- * instead of a default: against April alone, changing it and leaving it look
- * equally safe, which is exactly what made this read as lower-stakes than it
- * is.
- *
- * See also #2143, which tracks the related hazard that a FUTURE `add_time`
- * pins this endpoint's window and freezes `X-Last-Modified` — the same
- * event-clock mechanism, in the opposite temporal direction.
- *
- * OPERATOR CONSTRAINT (the mitigation this decision buys instead of a code
- * change): any historical import, backfill, repair, or last-write re-run
- * that writes `flowsheet` MUST run outside this endpoint's live window — or
- * be paced so its rows are older than ~15 h by the time the 200-row window
- * would otherwise include them. `LIVE_FS_INSERT_MAX_AGE_HOURS`
- * (`metadata-broadcast.ts`, BS#2131) is the nearest existing knob for the
- * analogous SSE-side residual, but it does NOT govern this endpoint.
- * Nothing in this codebase enforces the constraint for
- * `/playlists/recentEntries`; a future implementer of the #1543 re-run must
- * honor it independently. If that proves hard to honor operationally, the
- * next step is to make `chronOrderID` `add_time`-derived here — a
- * coordinated iOS/Android change — not to relitigate this silently.
+ * See also #2143: a FUTURE `add_time` pins this endpoint's window and freezes
+ * `X-Last-Modified`.
  */
 function toBaseEntry(row: RecentRow): BaseEntry {
   return {

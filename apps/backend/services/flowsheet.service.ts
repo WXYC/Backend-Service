@@ -1022,48 +1022,47 @@ export const authorizeNamedShow = async (entry: NamedShowEntry, caller: ShowEdit
 };
 
 /**
- * Decides whether `caller` may add the entry to its show; 404 when there is no such show. The entry is `late` when the
- * show is not the one on the air: it has ended, or it was never closed and a newer show has started. A late entry is
- * placed among the show's own rows instead of being stamped now.
+ * Refuses the add when `caller` may not make it (404 when there is no such show), and returns whether the show has ended.
  */
 const assertMayAddToShow = async (
   executor: Pick<typeof db, 'select'>,
   { show_id, entry_type }: NamedShowEntry,
   caller: ShowEditCaller | null,
   options?: { lock?: boolean }
-): Promise<{ late: boolean; ended: boolean }> => {
+): Promise<boolean> => {
   const target = await loadShowEditTarget(executor, show_id, options);
   if (!target) {
     throw new WxycError(`Show ${show_id} not found`, 404);
   }
   assertMayEditShow(caller, target, entryEditScope(entry_type));
-  if (target.ended_at !== null) {
-    return { late: true, ended: true };
-  }
-  const [newest] = await executor.select({ id: shows.id }).from(shows).orderBy(desc(shows.id)).limit(1);
-  return { late: newest?.id !== show_id, ended: false };
+  return target.ended_at !== null;
 };
 
 /**
  * Adds an entry to the show a request names, open or ended (BS#2701). Authorizes and writes in one transaction that
  * holds the show row, which `endShow` takes twice: to claim the show, and again to write its closing markers. An add
- * therefore comes before both, between them, or after both, and never sees only some of the markers. `late` reports
- * whether the show was still on the air, and `created` is false only when a breakpoint's hour was already marked (see
- * `addHourlyBreakpoint`).
+ * therefore comes before both, between them, or after both, and never sees only some of the markers.
  *
- * The hours the show missed are filled here too, ahead of the entry, once the locked read says it is on the air. Never
- * for a late entry: the hours since that show ended belong to whoever is on the air. `filled` counts those markers.
+ * On the air, the hours the show missed are filled first (`filled` counts them) and `created` is false only when a
+ * breakpoint's hour was already marked. Otherwise the entry is `late`: it is placed among the show's own rows instead of
+ * being stamped now, and nothing is filled, because the hours since belong to whoever is on the air.
  */
 export const addEntryToNamedShow = async (
   entry: Omit<NewFSEntry, 'play_order'> & { show_id: number },
   caller: ShowEditCaller | null,
-  { show, ...fill }: { show: Show; now: Date; callerMarksCurrentHour: boolean }
+  { show, now, callerMarksCurrentHour }: { show: Show; now: Date; callerMarksCurrentHour: boolean }
 ): Promise<{ entry: FSEntry; created: boolean; late: boolean; filled: number }> =>
   db.transaction(async (trx) => {
-    const { late, ended } = await assertMayAddToShow(trx, entry, caller, { lock: true });
+    const ended = await assertMayAddToShow(trx, entry, caller, { lock: true });
+    // A show nobody closed is off the air too, once a newer one has started.
+    const late = ended || (await getLatestShow(trx))?.id !== entry.show_id;
     if (!late) {
-      const filled = await fillMissingHourlyBreakpoints(show, entry.dj_name ?? null, { ...fill, trx });
-      return entry.entry_type === 'breakpoint'
+      const filled = await fillMissingHourlyBreakpoints(show, entry.dj_name ?? null, {
+        now,
+        callerMarksCurrentHour,
+        trx,
+      });
+      return callerMarksCurrentHour
         ? { ...(await addHourlyBreakpoint(entry, trx)), late, filled }
         : { entry: await addTrack(entry, trx), created: true, late, filled };
     }
@@ -1083,7 +1082,7 @@ export const addEntryToNamedShow = async (
 const findClosingMarkers = async (
   trx: Pick<typeof db, 'select'>,
   show_id: number
-): Promise<{ show_end_id: number; show_end_at: string; isClosing: SQL } | undefined> => {
+): Promise<{ closed_at: string; isClosing: SQL } | undefined> => {
   const [end] = await trx
     .select({ id: flowsheet.id, at: sql<string>`${flowsheet.add_time}::text` })
     .from(flowsheet)
@@ -1092,8 +1091,7 @@ const findClosingMarkers = async (
     .limit(1);
   return (
     end && {
-      show_end_id: end.id,
-      show_end_at: end.at,
+      closed_at: end.at,
       isClosing: sql`(${flowsheet.id} = ${end.id} OR (${flowsheet.entry_type} = 'dj_leave' AND ${flowsheet.add_time} = ${end.at}::timestamptz))`,
     }
   );
@@ -1106,10 +1104,9 @@ const findClosingMarkers = async (
  * writing the markers: this sees all of them or none.
  *
  * It takes the last entry's own `add_time`. Its id is higher, so it sorts after that entry, and any number of late
- * entries share the instant and stay in the order they were added. The closing markers (`show_end`, and the co-host
- * `dj_leave` rows `endShow` stamps with the same instant) have lower ids, so they must be strictly later: when they are
- * not, which is what a takeover leaves, they move to one microsecond after it and `shows.end_time` follows. That
- * happens at most once per show, however many entries are added, so the end of the edit window does not creep.
+ * entries share the instant and stay in the order they were added. The closing markers have lower ids, so they must be
+ * strictly later: when they are not, which is what a takeover leaves, they move to one microsecond after it and
+ * `shows.end_time` follows. Later entries find them already there, so the end of the edit window does not creep.
  *
  * The show that came next bounds it. An add that raced a takeover can leave the old show's last entry after that show's
  * start, and following it there would put a late entry in the live show. Only a show that started once this one had
@@ -1132,7 +1129,7 @@ const insertLateEntry = async (
   const started = sql`(SELECT ${shows.start_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id})`;
   // The later of the two records of the end; either can be missing, and `greatest` skips a NULL.
   const endedAt = sql`greatest(
-    (SELECT ${shows.end_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id}), ${markers?.show_end_at ?? null}::timestamptz)`;
+    (SELECT ${shows.end_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id}), ${markers?.closed_at ?? null}::timestamptz)`;
   const nextStart = sql`(SELECT min(${shows.start_time}) FROM ${shows}
     WHERE ${shows.start_time} >= ${endedAt} AND ${shows.id} <> ${entry.show_id})`;
   const [place] = await trx
@@ -1151,19 +1148,17 @@ const insertLateEntry = async (
 
   if (markers) {
     const shift = Math.max(0, place.play_order + 1 - (place.closing_play_order ?? 0));
+    // The closing markers all carry `closed_at`, so one new instant serves them and the show.
+    const closesAt = sql`greatest(${markers.closed_at}::timestamptz, ${at} + interval '1 microsecond')`;
     await trx
       .update(flowsheet)
-      .set({
-        add_time: sql`greatest(${flowsheet.add_time}, ${at} + interval '1 microsecond')`,
-        play_order: sql`${flowsheet.play_order} + ${shift}::int`,
-      })
+      .set({ add_time: closesAt, play_order: sql`${flowsheet.play_order} + ${shift}::int` })
       .where(and(inShow, closing));
-    const markerTime = sql`(SELECT ${flowsheet.add_time} FROM ${flowsheet} WHERE ${flowsheet.id} = ${markers.show_end_id})`;
     // Also fills an `end_time` that was never written: the new row's higher id hides the marker that said it ended.
     await trx
       .update(shows)
-      .set({ end_time: markerTime })
-      .where(and(eq(shows.id, entry.show_id), or(isNull(shows.end_time), sql`${shows.end_time} < ${markerTime}`)));
+      .set({ end_time: closesAt })
+      .where(and(eq(shows.id, entry.show_id), or(isNull(shows.end_time), sql`${shows.end_time} < ${closesAt}`)));
   }
 
   const [inserted] = await trx
@@ -2059,8 +2054,12 @@ const createLeaveNotification = async (
   return notification[0];
 };
 
-export const getNShows = async (numberOfShows: number = 1, page: number = 0): Promise<Show[]> => {
-  return await db
+export const getNShows = async (
+  numberOfShows: number = 1,
+  page: number = 0,
+  executor: Pick<typeof db, 'select'> = db
+): Promise<Show[]> => {
+  return await executor
     .select()
     .from(shows)
     .orderBy(desc(shows.id))
@@ -2068,8 +2067,8 @@ export const getNShows = async (numberOfShows: number = 1, page: number = 0): Pr
     .limit(numberOfShows);
 };
 
-export const getLatestShow = async (): Promise<Show | undefined> => {
-  return (await getNShows(1))[0];
+export const getLatestShow = async (executor: Pick<typeof db, 'select'> = db): Promise<Show | undefined> => {
+  return (await getNShows(1, 0, executor))[0];
 };
 
 /**

@@ -892,7 +892,20 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
     else pushRefetchForCommittedFill();
   };
 
-  // Only a message-shaped breakpoint claims an hour; see `addHourlyBreakpoint` on the conflict it tolerates.
+  // A breakpoint claims an hour, and BS#2569's partial unique index makes
+  // at most one row per (show, hour). That hour may already be marked --
+  // most often by the fill above, in this very request -- and
+  // the two resolvers disagree by construction: the fill FLOORS, while
+  // `nearestStationHour` ROUNDS. So a track logged at 2:05 PM has the fill
+  // write the 2:00 PM marker, and a DJ pressing Breakpoint any time before
+  // 2:30 PM rounds onto the same hour. Through `addTrack` that raised 23505
+  // and reached the DJ as a bare 500 (a postgres error carries no `status`,
+  // so `errorHandler` cannot echo anything better) for an hour that was
+  // already marked. `addHourlyBreakpoint` tolerates the conflict and hands
+  // back the marker that stands, which is what the DJ asked for.
+  //
+  // Every other marker type keeps `addTrack`: none of them claims an hour,
+  // so none can collide with this index.
   const insertIntoOpenShow = async (fsEntry: NewFSEntry): Promise<{ entry: FSEntry; created: boolean }> =>
     callerMarksCurrentHour
       ? flowsheet_service.addHourlyBreakpoint(fsEntry)
@@ -997,21 +1010,6 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
       show_id: show.id,
       dj_name,
     };
-    // A breakpoint claims an hour, and BS#2569's partial unique index makes
-    // at most one row per (show, hour). That hour may already be marked --
-    // most often by the fill a few lines above, in this very request -- and
-    // the two resolvers disagree by construction: the fill FLOORS, while
-    // `nearestStationHour` ROUNDS. So a track logged at 2:05 PM has the fill
-    // write the 2:00 PM marker, and a DJ pressing Breakpoint any time before
-    // 2:30 PM rounds onto the same hour. Through `addTrack` that raised 23505
-    // and reached the DJ as a bare 500 (a postgres error carries no `status`,
-    // so `errorHandler` cannot echo anything better) for an hour that was
-    // already marked. `addHourlyBreakpoint` tolerates the conflict and hands
-    // back the marker that stands, which is what the DJ asked for.
-    //
-    // Every other marker type keeps `addTrack`: none of them claims an hour,
-    // so none can collide with this index.
-    //
     // Marker rows never reach the CDC bridges (BS#2621). One emit covers the
     // hourly fill's rows too — never a second `hourly-fill` on this branch.
     await insertAndRespond(fsEntry);
