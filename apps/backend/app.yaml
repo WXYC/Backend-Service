@@ -2189,9 +2189,10 @@ paths:
         '400':
           description: >-
             The body is malformed; no show is open and `show_id` was omitted; the caller is not on the open show the
-            entry would go to; or the entry is a breakpoint for an ended show. For a spotlight entry, malformed means an
-            unknown `spotlight_role`, an empty or over-128 `spotlight_name`, or any track field present. Clients should
-            branch on the status, not on the message text.
+            entry would go to; the entry is a breakpoint for an ended show; or the show has ended, the caller lacks
+            `flowsheet: manage`, and the entry is a `show_start`, `show_end`, `dj_join` or `dj_leave` marker (BS#2701).
+            For a spotlight entry, malformed means an unknown `spotlight_role`, an empty or over-128 `spotlight_name`,
+            or any track field present. Clients should branch on the status, not on the message text.
           content:
             application/json:
               schema:

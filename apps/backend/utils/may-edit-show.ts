@@ -41,11 +41,14 @@ export type ShowEditTarget = {
 /** What the caller wants to change. Only `entries` has a window after the show ends. */
 export type ShowEditScope = 'entries' | 'details' | 'markers';
 
-const MARKER_TYPES: ReadonlySet<FSEntry['entry_type']> = new Set(['show_start', 'show_end', 'dj_join', 'dj_leave']);
+const MARKER_TYPES: ReadonlySet<string> = new Set(['show_start', 'show_end', 'dj_join', 'dj_leave']);
 
-/** The scope a write to an existing flowsheet row falls under. */
-export const entryEditScope = (entry_type: FSEntry['entry_type']): ShowEditScope =>
-  MARKER_TYPES.has(entry_type) ? 'markers' : 'entries';
+/**
+ * The scope that adding, or writing to, a flowsheet row of this type falls under. An add's type comes from the request
+ * unvalidated, and the database driver writes `['show_end']` as `show_end`, so it is compared as the same string.
+ */
+export const entryEditScope = (entry_type: FSEntry['entry_type'] = 'track'): ShowEditScope =>
+  MARKER_TYPES.has(String(entry_type)) ? 'markers' : 'entries';
 
 export type ShowEditDecision =
   { allowed: true } | { allowed: false; status: 400 | 403; message: string; code?: 'closed_show' };
@@ -88,7 +91,7 @@ export const mayEditShow = (
         allowed: false,
         status: 400,
         message:
-          'Bad Request: this entry records when the show or a DJ on it started or ended, and cannot be changed now that the show is over',
+          'Bad Request: entries that record when a show or a DJ on it started or ended cannot be added or changed once the show is over',
       }
     : { allowed: true };
 };

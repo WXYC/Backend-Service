@@ -373,6 +373,50 @@ describe('finishing a show after it ends (BS#2701)', () => {
       expect(await rowsOf(oldShowId)).not.toEqual(before);
     });
 
+    // With and without a message: the two bodies are built into rows on different paths.
+    const added = MARKERS.flatMap((entry_type) => [
+      [entry_type, 'a message', { message: 'forged', entry_type }],
+      [entry_type, 'track fields', track('forged', { entry_type })],
+      // Nothing validates the type of the field, and the database driver writes this as the bare string.
+      [entry_type, 'its type in an array', { message: 'forged', entry_type: [entry_type] }],
+    ]);
+
+    test.each(added)('adding a %s with %s is a 400 for its own DJ, and writes nothing', async (_type, _with, body) => {
+      await takeOver();
+      const before = await rowsOf(oldShowId);
+
+      const res = await post(global.access_token, { ...body, show_id: oldShowId });
+
+      expect([res.status, res.body.code]).toEqual([400, undefined]);
+      expect(res.body.message).toContain('cannot be added or changed');
+      expect(await rowsOf(oldShowId)).toEqual(before);
+    });
+
+    test.each(added)('adding a %s with %s is still allowed for a manager', async (entry_type, _with, body) => {
+      await takeOver();
+
+      const res = await post(MANAGER, { ...body, show_id: oldShowId }).expect(201);
+
+      expect(res.body).toMatchObject({ entry_type, show_id: oldShowId });
+    });
+
+    test.each(MARKERS)('adding a %s to an open show is still allowed for its DJ', async (entry_type) => {
+      await openOldShow();
+
+      await post(global.access_token, { message: 'typed', entry_type, show_id: oldShowId }).expect(201);
+      await post(global.access_token, { message: 'typed', entry_type }).expect(201);
+    });
+
+    test.each([
+      ['a track', track('late song')],
+      ['a talkset', { message: 'Talkset', entry_type: 'talkset' }],
+      ['a message', { message: 'typed' }],
+    ])('adding %s is allowed for its own DJ', async (_what, body) => {
+      await takeOver();
+
+      await post(global.access_token, { ...body, show_id: oldShowId }).expect(201);
+    });
+
     test('a DJ who may not edit the show at all is told that instead', async () => {
       await takeOver();
 
@@ -718,6 +762,21 @@ describe('finishing a show after it ends (BS#2701)', () => {
           expect(new Set(rows.map((r) => r.play_order)).size).toBe(rows.length);
         }
       );
+    });
+
+    test('a marker is refused when the show ends after the add was first checked', async () => {
+      await openSolo();
+      const before = await rowsOf(oldShowId);
+      // The add still reads an open show, then waits for this row and reads it again once the end has committed.
+      const release = await hold(`UPDATE ${SCHEMA}.shows SET end_time = now() WHERE id = $1`, [oldShowId]);
+      const adding = post(global.access_token, { message: 'forged', entry_type: 'show_end', show_id: oldShowId }).then(
+        (res) => res
+      );
+      await untilBlocked(1);
+      await release();
+
+      expect((await adding).status).toBe(400);
+      expect(await rowsOf(oldShowId)).toEqual(before);
     });
 
     test('an add that names no show is refused as soon as the show is claimed, before any marker exists', async () => {
