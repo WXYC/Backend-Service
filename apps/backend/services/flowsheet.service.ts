@@ -941,8 +941,10 @@ const resolveShowEndedAt = async (
 
 /**
  * Reads what `mayEditShow` decides on, plus the show's current `specialty_id`, or `undefined` when no such show exists.
- * Callers read it inside the transaction of the write it authorizes. `lock` reads the show row FOR UPDATE, so a
- * sign-off cannot commit between the decision and the write.
+ * Callers read it inside the transaction of the write it authorizes. `lock` holds the show row, so a sign-off cannot
+ * commit between the decision and the write. It is FOR NO KEY UPDATE, which excludes `endShow`'s own updates of the row
+ * but not the foreign-key check of an insert into the show: FOR UPDATE would make a plain add wait here, and let it land
+ * after a sign-off it would otherwise have beaten.
  */
 export const loadShowEditTarget = async (
   executor: Pick<typeof db, 'select'>,
@@ -953,7 +955,7 @@ export const loadShowEditTarget = async (
     .select({ end_time: shows.end_time, specialty_id: shows.specialty_id })
     .from(shows)
     .where(eq(shows.id, show_id));
-  const [show] = lock ? await query.for('update') : await query;
+  const [show] = lock ? await query.for('no key update') : await query;
   if (!show) {
     return undefined;
   }
@@ -1041,8 +1043,10 @@ const assertMayAddToShow = async (
 
 /**
  * Adds an entry to the show a request names, open or ended (BS#2701). Authorizes and writes in one transaction that
- * holds the show row FOR UPDATE: `endShow` updates that row first, so an add either commits before the sign-off or
- * sees the show as ended and is placed as a late entry. `late` reports which happened, and `created` is false only when
+ * holds the show row (see `loadShowEditTarget`). `endShow` takes the same row twice, to claim the show and again to
+ * write its closing markers, so an add falls in one of three places: before the claim, as an entry of an open show;
+ * between the two, as a late entry of a show with no markers yet; or after both, as a late entry moved ahead of the
+ * markers. In the first two the markers are written later and count this row. `late` reports which happened, and `created` is false only when
  * a breakpoint's hour was already marked (see `addHourlyBreakpoint`).
  */
 export const addEntryToNamedShow = async (
@@ -1067,7 +1071,8 @@ export const addEntryToNamedShow = async (
 /**
  * Inserts an entry into a show that is no longer on the air, after the show's last entry and before the markers that
  * close it, in both orders the flowsheet is read in: `add_time, id` (the public feed) and `play_order, id` (one show).
- * The caller's transaction holds the show row FOR UPDATE, so late entries are placed one at a time.
+ * The caller's transaction holds the show row, so late entries are placed one at a time and never while `endShow` is
+ * writing the markers: this sees all of them or none.
  *
  * It takes the last entry's own `add_time`. Its id is higher, so it sorts after that entry, and any number of late
  * entries share the instant and stay in the order they were added. The closing markers (`show_end`, and the co-host
@@ -1869,20 +1874,13 @@ export const endShow = async (currentShow: Show, endedAt: Date = new Date()): Pr
     .from(show_djs)
     .where(and(eq(show_djs.show_id, currentShow.id), eq(show_djs.active, true)));
 
-  // Sequential, not `Promise.all`: each leave marker reads `nextPlayOrder`
-  // before inserting, so a fan-out gave every co-host the same value
-  // (BS#2236). end_time is already committed, so an add whose active-show
-  // check runs after this point is refused; one that passed the check just
-  // before can still race (the insert itself does not re-check end_time).
+  // Outside the marker transaction, so that a failure there still leaves nobody
+  // marked active on a show that has ended.
   for (const dj of remaining_djs as ShowDJ[]) {
     await db
       .update(show_djs)
       .set({ active: false })
       .where(and(eq(show_djs.show_id, currentShow.id), eq(show_djs.dj_id, dj.dj_id)));
-    if (dj.dj_id === primary_dj_id) {
-      continue;
-    }
-    await createLeaveNotification(dj.dj_id, currentShow.id, endedAt);
   }
 
   // Resolved through the SHARED chain (`dj_name_override` -> the linked
@@ -1901,31 +1899,66 @@ export const endShow = async (currentShow: Show, endedAt: Date = new Date()): Pr
   // Still PII-safe by construction: `auth_user.name` is not an input to the
   // chain (see `resolveShowDjName`).
   const display_dj_name = await resolveDjNameForShow(currentShow);
-  const endedAtLocal = endedAt.toLocaleString('en-US', { timeZone: 'America/New_York' });
-  // Symmetric to startShow: keep the row, degrade the wording to bare
-  // "End of show: ${time}" when the name is unresolvable (epic #1288).
-  const message = display_dj_name
-    ? `End of Show: ${display_dj_name} left the set at ${endedAtLocal}`
-    : `End of show: ${endedAtLocal}`;
 
-  await db.insert(flowsheet).values({
-    show_id: currentShow.id,
-    entry_type: 'show_end',
-    dj_name: display_dj_name,
-    // Explicit, not the `defaultNow()`. See EndShowOptions: this column is the
-    // public flowsheet's global sort key.
-    add_time: endedAt,
-    play_order: await nextPlayOrder(currentShow.id),
-    message,
+  // All the closing markers in one transaction that holds the show row, which
+  // is what `addEntryToNamedShow` locks (BS#2701). An add that names this show
+  // therefore runs before every marker, and they count its row, or after all of
+  // them, and it is placed ahead of them. Written one statement at a time, a
+  // co-host's `dj_leave` could be mistaken for an ordinary entry, and the add
+  // could share the `show_end`'s `play_order`. The claim above stays outside:
+  // in here it would be invisible until the commit, and a plain
+  // `POST /flowsheet` would pass its open-show check for that whole time.
+  return db.transaction(async (trx) => {
+    // Takes the row lock, and settles when the show ended. An add that held the
+    // row just before the claim is later than an `endedAt` computed before it
+    // committed, and must not sort after the sign-off. Rounded up to the
+    // millisecond for the reason `resolveShowEndInstant` gives.
+    const [locked] = await trx
+      .update(shows)
+      .set({
+        end_time: sql`greatest(${shows.end_time}, (SELECT date_trunc('milliseconds', max(${flowsheet.add_time}) + interval '999 microseconds') FROM ${flowsheet} WHERE ${flowsheet.show_id} = ${currentShow.id}))`,
+      })
+      .where(eq(shows.id, currentShow.id))
+      .returning();
+    const closedShow = locked ?? finalizedShow;
+    const closedAt = locked?.end_time ?? endedAt;
+
+    // Sequential, not `Promise.all`: each marker reads `nextPlayOrder` before
+    // inserting, so a fan-out gave every co-host the same value (BS#2236). A
+    // plain add that passed its open-show check before the claim can still land
+    // among these: its insert neither re-checks end_time nor takes the row.
+    for (const dj of remaining_djs as ShowDJ[]) {
+      if (dj.dj_id !== primary_dj_id) {
+        await createLeaveNotification(dj.dj_id, currentShow.id, closedAt, trx);
+      }
+    }
+
+    const closedAtLocal = closedAt.toLocaleString('en-US', { timeZone: 'America/New_York' });
+    // Symmetric to startShow: keep the row, degrade the wording to bare
+    // "End of show: ${time}" when the name is unresolvable (epic #1288).
+    const message = display_dj_name
+      ? `End of Show: ${display_dj_name} left the set at ${closedAtLocal}`
+      : `End of show: ${closedAtLocal}`;
+
+    await trx.insert(flowsheet).values({
+      show_id: currentShow.id,
+      entry_type: 'show_end',
+      dj_name: display_dj_name,
+      // Explicit, not the `defaultNow()`. See EndShowOptions: this column is the
+      // public flowsheet's global sort key.
+      add_time: closedAt,
+      play_order: await nextPlayOrder(currentShow.id, trx),
+      message,
+    });
+
+    // Return the row the UPDATE above wrote — never a re-read. The previous
+    // `return (await getLatestShow())!` raced a concurrent POST /flowsheet/join:
+    // a show N+1 created between the UPDATE and the re-read is what got
+    // returned, and the mirror middleware then signed off the WRONG, still-live
+    // show in tubafrenzy while show N's signoff was silently dropped (BS#1119
+    // follow-up review).
+    return closedShow;
   });
-
-  // Return the row the UPDATE above finalized — never a re-read. The previous
-  // `return (await getLatestShow())!` raced a concurrent POST /flowsheet/join:
-  // a show N+1 created between the UPDATE and the re-read is what got
-  // returned, and the mirror middleware then signed off the WRONG, still-live
-  // show in tubafrenzy while show N's signoff was silently dropped (BS#1119
-  // follow-up review).
-  return finalizedShow;
 };
 
 export const leaveShow = async (dj_id: string, currentShow: Show): Promise<ShowDJ> => {
@@ -1949,8 +1982,13 @@ export const leaveShow = async (dj_id: string, currentShow: Show): Promise<ShowD
   return update_result;
 };
 
-const createLeaveNotification = async (dj_id: string, show_id: number, addTime?: Date): Promise<FSEntry | null> => {
-  const dj = (await db.select().from(user).where(eq(user.id, dj_id)).limit(1))[0];
+const createLeaveNotification = async (
+  dj_id: string,
+  show_id: number,
+  addTime?: Date,
+  executor: Pick<typeof db, 'select' | 'insert'> = db
+): Promise<FSEntry | null> => {
+  const dj = (await executor.select().from(user).where(eq(user.id, dj_id)).limit(1))[0];
 
   const display_dj_name = resolveDjDisplayName(dj?.djName ?? null);
 
@@ -1965,7 +2003,7 @@ const createLeaveNotification = async (dj_id: string, show_id: number, addTime?:
     return null;
   }
 
-  const notification = await db
+  const notification = await executor
     .insert(flowsheet)
     .values({
       show_id: show_id,
@@ -1976,7 +2014,7 @@ const createLeaveNotification = async (dj_id: string, show_id: number, addTime?:
       // marker lands with the show it belongs to rather than at the top of
       // today's flowsheet (see EndShowOptions).
       ...(addTime ? { add_time: addTime } : {}),
-      play_order: await nextPlayOrder(show_id),
+      play_order: await nextPlayOrder(show_id, executor),
       message: `${display_dj_name} left the set!`,
     })
     .returning();
