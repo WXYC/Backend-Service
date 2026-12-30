@@ -98,7 +98,7 @@ describe('orderBatchEntities', () => {
 });
 
 describe('UNRECOVERABLE_DEPENDENTS', () => {
-  it('names the six derived tables and album_review_submissions, and nothing else', () => {
+  it('names the eight derived tables and album_review_submissions, and nothing else', () => {
     expect(UNRECOVERABLE_DEPENDENTS).toEqual([
       'album_metadata',
       'library_identity',
@@ -107,6 +107,8 @@ describe('UNRECOVERABLE_DEPENDENTS', () => {
       'album_review_submissions',
       'library_track_index',
       'library_track_data',
+      'library_song_title_record',
+      'library_search_text',
     ]);
   });
 });

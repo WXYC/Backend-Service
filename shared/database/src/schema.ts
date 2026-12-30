@@ -927,6 +927,70 @@ export const library_track_data = wxyc_schema.table(
   ]
 );
 
+/**
+ * BS#3989. The song titles of each record, one row per record and distinct
+ * accent-folded title (`foldedText`), for correcting a mistyped song title. Only
+ * titles holding a letter or digit, from `library_track_data.tracks`. Written by
+ * `jobs/library-track-index` while `LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED` is on;
+ * nothing else reads it yet.
+ */
+export const library_song_title_record = wxyc_schema.table(
+  'library_song_title_record',
+  {
+    library_id: integer('library_id')
+      .notNull()
+      .references(() => library.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.library_id, table.title] }),
+    index('library_song_title_record_title_idx').on(table.title),
+  ]
+);
+
+/**
+ * BS#3989. The distinct titles of `library_song_title_record`, each with the
+ * number of records holding it. The GIN trigram index serves `title % <typed>`.
+ * Written by the same job under the same switch.
+ */
+export const library_song_title = wxyc_schema.table(
+  'library_song_title',
+  {
+    title: text('title').primaryKey(),
+    records: integer('records').notNull(),
+  },
+  (table) => [index('library_song_title_title_trgm_idx').using('gin', sql`${table.title} gin_trgm_ops`)]
+);
+
+/**
+ * BS#3989. The distinct words of `library_track_index.search_doc`, each with the
+ * number of records holding it: words of two or more characters, letters and
+ * digits only, not all digits. Read by primary key only. Written by the same job
+ * under the same switch.
+ */
+export const library_song_word = wxyc_schema.table('library_song_word', {
+  word: text('word').primaryKey(),
+  records: integer('records').notNull(),
+});
+
+/**
+ * BS#3989. Names and songs in one document, one row per `library` record with or
+ * without tracks: the accent-folded `artist_name`, `album_title` and
+ * `alternate_artist_name` (`simple` config), then the record's
+ * `library_track_index.search_doc`. Unweighted, and positions run across the two
+ * halves. Written by the same job under the same switch.
+ */
+export const library_search_text = wxyc_schema.table(
+  'library_search_text',
+  {
+    library_id: integer('library_id')
+      .primaryKey()
+      .references(() => library.id, { onDelete: 'cascade' }),
+    search_doc: tsvector('search_doc').notNull(),
+  },
+  (table) => [index('library_search_text_search_doc_idx').using('gin', sql`${table.search_doc}`)]
+);
+
 export type NewCompilationTrackArtist = InferInsertModel<typeof compilation_track_artist>;
 export type CompilationTrackArtist = InferSelectModel<typeof compilation_track_artist>;
 export const compilation_track_artist = wxyc_schema.table(

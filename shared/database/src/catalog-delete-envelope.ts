@@ -108,6 +108,8 @@ export const UNRECOVERABLE_DEPENDENTS = [
   'album_review_submissions',
   'library_track_index',
   'library_track_data',
+  'library_song_title_record',
+  'library_search_text',
 ] as const;
 
 /**

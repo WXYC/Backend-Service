@@ -51,6 +51,8 @@ describe('catalog search schema (BS#3740)', () => {
     ['library_label_trgm_idx', 'library', 'USING gin (label gin_trgm_ops)'],
     ['library_alternate_artist_name_trgm_idx', 'library', 'USING gin (alternate_artist_name gin_trgm_ops)'],
     ['library_track_index_search_doc_idx', 'library_track_index', 'USING gin (search_doc)'],
+    ['library_song_title_title_trgm_idx', 'library_song_title', 'USING gin (title gin_trgm_ops)'],
+    ['library_search_text_search_doc_idx', 'library_search_text', 'USING gin (search_doc)'],
   ])('%s is a valid index defined exactly as %s %s', async (indexName, table, usingClause) => {
     const rows = await sql.unsafe(
       `SELECT am.amname, i.indisvalid, pg_get_indexdef(c.oid) AS def
@@ -137,6 +139,31 @@ describe('catalog search schema (BS#3740)', () => {
     const [{ n }] = await sql.unsafe(
       `SELECT (SELECT count(*) FROM "${SCHEMA}".library_track_index WHERE library_id = $1)::int
             + (SELECT count(*) FROM "${SCHEMA}".library_track_data WHERE library_id = $1)::int AS n`,
+      [id]
+    );
+    expect(n).toBe(0);
+  });
+
+  test('deleting a library row cascades to library_song_title_record and library_search_text', async () => {
+    const [{ id }] = await sql.unsafe(
+      `INSERT INTO "${SCHEMA}".library (artist_id, genre_id, format_id, album_title, code_number, artist_name)
+       VALUES (1, 11, 1, 'bs3989-cascade-probe', 9997, 'Cat Power')
+       RETURNING id`
+    );
+    libraryIds.push(id);
+    await sql.unsafe(
+      `INSERT INTO "${SCHEMA}".library_song_title_record (library_id, title) VALUES ($1, 'cross bones style')`,
+      [id]
+    );
+    await sql.unsafe(`INSERT INTO "${SCHEMA}".library_search_text (library_id, search_doc) VALUES ($1, ''::tsvector)`, [
+      id,
+    ]);
+
+    await sql.unsafe(`DELETE FROM "${SCHEMA}".library WHERE id = $1`, [id]);
+
+    const [{ n }] = await sql.unsafe(
+      `SELECT (SELECT count(*) FROM "${SCHEMA}".library_song_title_record WHERE library_id = $1)::int
+            + (SELECT count(*) FROM "${SCHEMA}".library_search_text WHERE library_id = $1)::int AS n`,
       [id]
     );
     expect(n).toBe(0);

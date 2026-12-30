@@ -744,8 +744,9 @@ describe('DELETE /library/:id (BS#2112)', () => {
    * `captureCatalogDeleteSnapshot`'s `via` shape actually resolves through
    * the parent hop rather than silently capturing nothing. `album_metadata`,
    * `library_identity` + `library_identity_source`,
-   * `uncovered_release_search_markers`, `library_track_index` and
-   * `library_track_data` are deliberately absent (derived
+   * `uncovered_release_search_markers`, `library_track_index`,
+   * `library_track_data`, `library_song_title_record` and
+   * `library_search_text` are deliberately absent (derived
    * data, re-obtained on restore rather than stored forever — see the
    * schema.ts docstring).
    */

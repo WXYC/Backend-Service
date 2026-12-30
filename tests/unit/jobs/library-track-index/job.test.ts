@@ -1899,6 +1899,138 @@ describe('library-track-index track sources', () => {
   });
 });
 
+describe('library-track-index typo lists', () => {
+  const TYPO_TABLES = /library_song_title|library_song_word|library_search_text/;
+  /** Every statement the run put to the database that names one of the four lists. */
+  const typoStatements = () =>
+    [db.execute, db.insert, db.update, db.delete, db.select]
+      .flatMap((call) => (call as jest.Mock).mock.calls)
+      .map(([statement]) => JSON.stringify(statement))
+      .filter((text) => TYPO_TABLES.test(text));
+  const writing = () => typoStatements().filter((text) => /INSERT|DELETE|UPDATE|ANALYZE/.test(text));
+
+  const setSwitch = (value: string | undefined) => {
+    if (value === undefined) {
+      delete process.env.LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED;
+    } else {
+      process.env.LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED = value;
+    }
+  };
+
+  /** What each list statement answers with. */
+  let found = { added: 0, removed: 0, changed: 0 };
+
+  beforeEach(() => {
+    table = rows(3);
+    pins = { 5000: album(), 5001: album(), 5002: album() };
+    found = { added: 0, removed: 0, changed: 0 };
+    (db.execute as jest.Mock).mockImplementation(() => Promise.resolve([found]));
+    setSwitch('true');
+  });
+
+  it.each(
+    [undefined, '', 'false', 'TRUE', '1'].flatMap((value): [string | undefined, string[]][] => [
+      [value, []],
+      [value, ['--dry-run']],
+    ])
+  )('names none of the four tables when the switch is %j, with arguments %j', async (value, args) => {
+    setSwitch(value);
+
+    await run(args);
+
+    expect(typoStatements()).toEqual([]);
+    expect(line('finished')).not.toHaveProperty('typo_lists');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('brings each of the four tables in line after the writes, one statement each', async () => {
+    let storedWhenFirstListed: number | undefined;
+    (db.execute as jest.Mock).mockImplementation((statement) => {
+      if (TYPO_TABLES.test(JSON.stringify(statement))) {
+        storedWhenFirstListed ??= stored.library_track_data.size;
+      }
+      return Promise.resolve([found]);
+    });
+
+    await run();
+
+    expect(storedWhenFirstListed).toBe(3);
+    expect(typoStatements()).toHaveLength(4);
+    expect(line('finished')).toMatchObject({
+      typo_lists: {
+        library_song_title_record: found,
+        library_song_title: found,
+        library_song_word: found,
+        library_search_text: found,
+      },
+    });
+  });
+
+  it.each([
+    ['a row was added', { added: 1, removed: 0, changed: 0 }, 4],
+    ['a row was removed', { added: 0, removed: 1, changed: 0 }, 4],
+    ['a row was changed', { added: 0, removed: 0, changed: 1 }, 4],
+    ['nothing differed', { added: 0, removed: 0, changed: 0 }, 0],
+  ])('analyzes the lists when %s', async (_name, counts, analyzed) => {
+    found = counts;
+
+    await run();
+
+    const analyze = typoStatements().filter((text) => text.includes('ANALYZE'));
+    expect(analyze).toHaveLength(analyzed > 0 ? 1 : 0);
+  });
+
+  it('only counts on a dry run, per table', async () => {
+    found = { added: 5, removed: 2, changed: 1 };
+
+    await run(['--dry-run']);
+
+    expect(typoStatements()).toHaveLength(4);
+    expect(writing()).toEqual([]);
+    expect(line('finished')).toMatchObject({ typo_lists: { library_search_text: found } });
+  });
+
+  it('touches none of the four tables when the pass floor refuses the run', async () => {
+    pins = { 5000: album({ tracks: [] }), 5001: album(), 5002: album() };
+
+    await run();
+
+    expect(typoStatements()).toEqual([]);
+    expect(line('failed')?.message).toMatch(/pass floor/);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('still brings them in line when the count floor holds deletes and the run exits 1', async () => {
+    await run();
+    jest.clearAllMocks();
+    delete pins[5000];
+
+    await run();
+
+    expect(typoStatements()).toHaveLength(4);
+    expect(line('failed')?.message).toMatch(/count floor/);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('exits 1 when a list statement fails, and still analyzes the lists already changed', async () => {
+    found = { added: 1, removed: 0, changed: 0 };
+    let listed = 0;
+    (db.execute as jest.Mock).mockImplementation((statement) => {
+      const text = JSON.stringify(statement);
+      if (TYPO_TABLES.test(text) && !text.includes('ANALYZE') && ++listed === 3) {
+        return Promise.reject(new Error('disk full'));
+      }
+      return Promise.resolve([found]);
+    });
+
+    await run();
+
+    expect(line('failed')?.message).toMatch(/disk full/);
+    expect(typoStatements().filter((text) => text.includes('ANALYZE'))).toHaveLength(1);
+    expect(process.exitCode).toBe(1);
+  });
+});
+
 describe('library-track-index gates', () => {
   it.each<[string | undefined, string[]]>(
     [undefined, '', 'false', 'TRUE', '1'].flatMap((value): [string | undefined, string[]][] => [

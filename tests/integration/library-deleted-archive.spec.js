@@ -157,6 +157,8 @@ describe('GET /library/deleted (BS#2561)', () => {
         'album_review_submissions',
         'library_track_index',
         'library_track_data',
+        'library_song_title_record',
+        'library_search_text',
       ])
     );
     // A `library` batch has a replay plan (BS#2616) -- the restore endpoint

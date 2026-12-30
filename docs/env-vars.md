@@ -342,6 +342,7 @@ No `DRY_RUN` / no-match-TTL knob: the candidate query's own `last_discogs_rechec
 ### Library track index (`jobs/library-track-index`, BS#3752, BS#3753)
 
 - `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` (default `false`) — Strict `=== 'true'` gate on the whole job: the nightly cron run and `--dry-run` alike. Unset or any other value: the job logs `disabled` and exits 0 without reading the database or LML, so the armed crontab line writes and deletes nothing. The job also needs `LIBRARY_METADATA_URL` and `LML_API_KEY`. **On in production since 2026-12-28** (BS#3761).
+- `LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED` (default `false`) — Strict `=== 'true'` gate, inside the one above, on the job's upkeep of the lists for correcting a mistyped song title (`library_song_title_record`, `library_song_title`, `library_song_word`, `library_search_text`; BS#3989). Unset or any other value, the job never names those tables. On, the write run brings them in line with the stored rows and `--dry-run` counts what would change.
 
 ### Library canonical-entity backfill (`jobs/library-canonical-entity-backfill`)
 
