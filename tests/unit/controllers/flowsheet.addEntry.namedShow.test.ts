@@ -1,0 +1,126 @@
+/**
+ * `POST /flowsheet` with `show_id` (BS#2701), at the controller: which path a request takes, what is skipped for a late
+ * entry, and the one push it sends. Authorization and placement run against real Postgres in
+ * tests/integration/flowsheet-late-show-edits.spec.js.
+ */
+import { jest } from '@jest/globals';
+import type { Request, Response } from 'express';
+
+const show = { id: 5, end_time: null };
+const row = { id: 9, show_id: 5, entry_type: 'track' };
+const service = {
+  getLatestShow: jest.fn<() => Promise<unknown>>(),
+  authorizeNamedShow: jest.fn<(...a: unknown[]) => Promise<unknown>>(),
+  addEntryToNamedShow: jest.fn<(...a: unknown[]) => Promise<unknown>>(),
+  addTrack: jest.fn<(...a: unknown[]) => Promise<unknown>>(),
+  addHourlyBreakpoint: jest.fn<(...a: unknown[]) => Promise<unknown>>(),
+  fillMissingHourlyBreakpoints: jest.fn<(...a: unknown[]) => Promise<number>>(),
+  resolveDjNameForShow: jest.fn<(...a: unknown[]) => Promise<string>>(),
+  findLibraryReleasesByText: jest.fn<(...a: unknown[]) => Promise<unknown[]>>(),
+};
+jest.mock('../../../apps/backend/services/flowsheet.service', () => service);
+const mockBroadcast = jest.fn();
+jest.mock('../../../apps/backend/utils/serverEvents', () => ({
+  serverEventsMgr: { broadcast: mockBroadcast },
+  Topics: { liveFs: 'live-fs-topic' },
+  FsEvents: { refetch: 'refetch' },
+}));
+
+import { addEntry } from '../../../apps/backend/controllers/flowsheet.controller';
+import WxycError from '../../../apps/backend/utils/error';
+
+const TRACK = { artist_name: 'Juana Molina', album_title: 'DOGA', track_title: 'la paradoja', record_label: 'Sonamos' };
+const BREAKPOINT = { message: '2:00 PM Breakpoint', entry_type: 'breakpoint' };
+
+const send = async (body: object) => {
+  const res = { locals: {}, status: jest.fn().mockReturnThis(), json: jest.fn(), send: jest.fn() };
+  const req = { auth: { id: 'dj-a' }, body } as unknown as Request;
+  await addEntry(req, res as unknown as Response, jest.fn());
+  return res;
+};
+const sources = () =>
+  mockBroadcast.mock.calls.map(([, event]) => (event as { payload: { source: string } }).payload.source);
+
+describe('addEntry with show_id (BS#2701)', () => {
+  beforeEach(() => {
+    jest.resetAllMocks();
+    service.getLatestShow.mockResolvedValue(show);
+    service.authorizeNamedShow.mockResolvedValue({ show, late: false });
+    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late: false });
+    service.addTrack.mockResolvedValue(row);
+    service.addHourlyBreakpoint.mockResolvedValue({ entry: row, created: true });
+    service.fillMissingHourlyBreakpoints.mockResolvedValue(0);
+    service.resolveDjNameForShow.mockResolvedValue('dj a');
+    service.findLibraryReleasesByText.mockResolvedValue([]);
+  });
+
+  const unwritten = () => {
+    expect(service.fillMissingHourlyBreakpoints).not.toHaveBeenCalled();
+    expect(service.addTrack).not.toHaveBeenCalled();
+    expect(service.addEntryToNamedShow).not.toHaveBeenCalled();
+  };
+
+  test.each([
+    ['a track', TRACK, 'addTrack'],
+    ['a breakpoint', BREAKPOINT, 'addHourlyBreakpoint'],
+  ] as const)('omitted, %s goes to the open show through the plain insert', async (_name, body, insert) => {
+    await send(body);
+
+    expect(service[insert]).toHaveBeenCalledWith(expect.objectContaining({ show_id: 5 }));
+    expect(service.authorizeNamedShow).not.toHaveBeenCalled();
+    expect(service.addEntryToNamedShow).not.toHaveBeenCalled();
+  });
+
+  test('named, it is written by the gated insert as the caller, into the named show', async () => {
+    const res = await send({ ...TRACK, show_id: 5 });
+
+    const caller = { id: 'dj-a', canManageFlowsheet: false };
+    expect(service.authorizeNamedShow).toHaveBeenCalledWith(5, caller);
+    expect(service.addEntryToNamedShow).toHaveBeenCalledWith(
+      expect.objectContaining({ show_id: 5, track_title: 'la paradoja' }),
+      caller
+    );
+    expect(service.getLatestShow).not.toHaveBeenCalled();
+    expect(service.addTrack).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(201);
+  });
+
+  test.each([
+    ['late: no hourly fill, and one late-add refetch', true, 0, ['late-add']],
+    ['on the open show: the usual fill, and no refetch for a track', false, 1, []],
+  ])('%s', async (_name, late, fills, pushed) => {
+    service.authorizeNamedShow.mockResolvedValue({ show, late });
+    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late });
+
+    await send({ ...TRACK, show_id: 5 });
+
+    expect(service.fillMissingHourlyBreakpoints).toHaveBeenCalledTimes(fills);
+    expect(sources()).toEqual(pushed);
+  });
+
+  test('a show that ends between the check and the write is reported by the write', async () => {
+    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late: true });
+
+    await send({ ...TRACK, show_id: 5 });
+
+    expect(sources()).toEqual(['late-add']);
+  });
+
+  test('a refusal comes before the hourly fill and any write', async () => {
+    service.authorizeNamedShow.mockRejectedValue(new WxycError('no', 403, { code: 'closed_show' }));
+
+    await expect(send({ ...TRACK, show_id: 5 })).rejects.toMatchObject({ statusCode: 403, code: 'closed_show' });
+
+    unwritten();
+  });
+
+  test.each([[null], ['5'], [0], [2 ** 31]])(
+    'show_id %p is a 400 and never falls back to the open show',
+    async (id) => {
+      await expect(send({ ...TRACK, show_id: id })).rejects.toMatchObject({ statusCode: 400 });
+
+      unwritten();
+      expect(service.getLatestShow).not.toHaveBeenCalled();
+    }
+  );
+});

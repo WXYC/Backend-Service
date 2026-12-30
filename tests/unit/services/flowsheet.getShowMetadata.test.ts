@@ -30,7 +30,7 @@ describe('getShowMetadata', () => {
 
   it('returns show metadata with DJs and specialty name when the show exists', async () => {
     const showSelect = createMockQueryChain();
-    showSelect.where.mockResolvedValue([{ id: 42, specialty_id: 7, show_name: 'Test Show' }]);
+    showSelect.where.mockResolvedValue([{ id: 42, specialty_id: 7, show_name: 'Test Show', end_time: new Date() }]);
     db.select.mockReturnValueOnce(showSelect);
 
     // getDJsInShow(show_id, false): show_djs select, then user select
@@ -95,7 +95,7 @@ describe('getShowMetadata', () => {
     ['no membership rows', [], [], []],
   ])('emits active for %s', async (_label, memberships, users, expected) => {
     const showSelect = createMockQueryChain();
-    showSelect.where.mockResolvedValue([{ id: 42, specialty_id: null, show_name: 'S' }] as never);
+    showSelect.where.mockResolvedValue([{ id: 42, specialty_id: null, show_name: 'S', end_time: new Date() }] as never);
     db.select.mockReturnValueOnce(showSelect);
     const showDjsSelect = createMockQueryChain();
     showDjsSelect.where.mockResolvedValue(memberships as never);
@@ -109,5 +109,31 @@ describe('getShowMetadata', () => {
     const result = await getShowMetadata(42);
 
     expect(result?.show_djs).toEqual(expected);
+  });
+
+  // BS#2701: the instant the write gate enforces. `newest` is read only while end_time is NULL.
+  it.each([
+    ['an open show', null, { entry_type: 'track', add_time: new Date('2026-10-01T20:00:00Z') }, null],
+    ['an open show with no rows', null, undefined, null],
+    ['an ended show, however old', new Date('2006-10-01T20:00:00Z'), undefined, new Date('2006-10-02T20:00:00Z')],
+    [
+      'a show whose show_end marker is its newest row and whose end_time was never written',
+      null,
+      { entry_type: 'show_end', add_time: new Date('2026-10-01T20:00:00Z') },
+      new Date('2026-10-02T20:00:00Z'),
+    ],
+  ])('emits editable_until for %s', async (_label, end_time, newest, expected) => {
+    const showSelect = createMockQueryChain();
+    showSelect.where.mockResolvedValue([{ id: 42, specialty_id: null, end_time }] as never);
+    const showDjsSelect = createMockQueryChain();
+    showDjsSelect.where.mockResolvedValue([] as never);
+    const newestSelect = createMockQueryChain();
+    newestSelect.limit.mockResolvedValue((newest ? [newest] : []) as never);
+    db.select.mockReturnValueOnce(showSelect).mockReturnValueOnce(showDjsSelect);
+    if (end_time === null) {
+      db.select.mockReturnValueOnce(newestSelect);
+    }
+
+    expect((await getShowMetadata(42))?.editable_until).toEqual(expected);
   });
 });

@@ -24,11 +24,8 @@
  * `flowsheet.service.ts`'s `getEntriesByPage` moved off the same convention
  * for the same reason (BS#2133) — both now sort `add_time DESC, id DESC`.
  *
- * This does not change `chronOrderID` (see `toBaseEntry` below). BS#2132
- * deferred that call to the parent issue; BS#2118 has since MADE it —
- * `chronOrderID` stays id-derived, and the decision record above
- * `toBaseEntry` carries the reasoning plus the operator constraint it
- * assumes in exchange. It is no longer an open question.
+ * `chronOrderID` follows the same order (BS#2701): see the decision record
+ * above `toBaseEntry`.
  *
  * entry_type -> tubafrenzy wire vocabulary mapping (see PR description for
  * the full rationale): 'track' -> playcut; 'talkset' | 'dj_join' |
@@ -323,6 +320,8 @@ type RecentRow = {
   // with rotation_id NULL can still match an active rotation via the
   // post-slice fallback lane. See resolveFallbackRotation.
   rotation_bin: string | null;
+  // Wire sort key, assigned over the whole window by `fetchRecentRows`.
+  chronOrderID: number;
 };
 
 /** tubafrenzy wire-vocabulary bucket a flowsheet.entry_type maps to. `null` means omit (showDelimiter). */
@@ -375,6 +374,18 @@ function computeHourMs(row: RecentRow): number {
 /**
  * `chronOrderID` decision record (BS#2118 site 3) — the decision BS#2132
  * deferred to the parent issue.
+ *
+ * AMENDED BY BS#2701. A DJ may now add an entry to a show for 24 hours after
+ * it ends, so the residual described below (a recent row with the highest id)
+ * became an everyday one, and the operator constraint cannot cover it. The
+ * three keys are still row ids, so every client keeps working unchanged, but
+ * `withChronOrderIds` deals the window's ids out in play order instead of
+ * giving each row its own. They are identical unless a row in the window is
+ * out of order; then the rows it displaced shift by one id each. Clients
+ * identify a row by `id`, never by this key, so a shift only re-sorts. The
+ * constraint at the bottom still holds for how many rows an import may push
+ * through the window, no longer for where they sort. What follows is the
+ * record as BS#2118 left it.
  *
  * DECISION: LEFT `id`-DERIVED. `chronOrderID: row.id` below, and its two
  * siblings at the v=2 grouped `GroupedPlaycut.chronOrderID` and the v=1 flat
@@ -451,17 +462,16 @@ function toBaseEntry(row: RecentRow): BaseEntry {
     id: row.id,
     // flowsheet.id is globally monotonic across shows (see
     // flowsheet.service.ts's getEntriesByRange / getEntriesByShow comments),
-    // making it the natural analog of tubafrenzy's chronOrderID — a stable,
-    // strictly-increasing INSERTION-order key. It is NOT a chronological
-    // key: a historical insert takes the highest id while carrying an old
-    // `add_time` (BS#2118). Not a reconstruction of tubafrenzy's own
+    // making it the natural analog of tubafrenzy's chronOrderID. A row's own
+    // id is an INSERTION-order key, not a chronological one: a late entry
+    // takes the highest id while carrying an old `add_time` (BS#2118), so the
+    // window's ids are dealt out in play order (BS#2701). Not a reconstruction of tubafrenzy's own
     // GLOBAL_ORDER_ID numbering (show*1000+seq), which no longer exists once
     // tubafrenzy is decommissioned; consumers only rely on chronOrderID for
     // ordering/dedup, not on its numeric scheme.
     //
-    // Stays id-derived deliberately — see the decision record above this
-    // function for the reasoning and the operator constraint it assumes.
-    chronOrderID: row.id,
+    // See the decision record above this function.
+    chronOrderID: row.chronOrderID,
     hour: computeHourMs(row),
     timeCreated: row.add_time.getTime(),
   };
@@ -498,7 +508,7 @@ function toBaseEntry(row: RecentRow): BaseEntry {
  * id-only order, distinct from the webhook case above.
  */
 async function fetchRecentRows(limit: number): Promise<RecentRow[]> {
-  return db
+  const rows = await db
     .select({
       id: flowsheet.id,
       entry_type: flowsheet.entry_type,
@@ -533,6 +543,20 @@ async function fetchRecentRows(limit: number): Promise<RecentRow[]> {
     .leftJoin(rotation, eq(rotation.id, flowsheet.rotation_id))
     .orderBy(desc(flowsheet.add_time), desc(flowsheet.id))
     .limit(limit);
+  return withChronOrderIds(rows);
+}
+
+/**
+ * Assigns each row its wire sort key: the window's own ids, dealt out newest play first. While ids and play times
+ * agree, which is every window without a late entry in it, that is each row's own id. See the decision record above
+ * `toBaseEntry`.
+ */
+function withChronOrderIds(rows: Omit<RecentRow, 'chronOrderID'>[]): RecentRow[] {
+  const ids = rows.map((row) => row.id).sort((a, b) => b - a);
+  // Stable, so rows that differ only by microseconds, which a `Date` drops, keep the order the database gave them.
+  const newestFirst = [...rows].sort((a, b) => b.add_time.getTime() - a.add_time.getTime());
+  const keys = new Map(newestFirst.map((row, index) => [row.id, ids[index]]));
+  return rows.map((row) => ({ ...row, chronOrderID: keys.get(row.id) ?? row.id }));
 }
 
 // --- Public API ---
@@ -617,7 +641,7 @@ export async function getRecentEntries(n: number): Promise<GroupedResponse> {
     const rotationBin = row.rotation_bin ?? fallbackRotationMap.get(row.id) ?? null;
     const grouped: GroupedPlaycut = {
       id: row.id,
-      chronOrderID: row.id,
+      chronOrderID: row.chronOrderID,
       hour: computeHourMs(row),
       timeCreated: row.add_time.getTime(),
       songTitle: row.track_title ?? '',
@@ -716,7 +740,7 @@ function classifyFlatEntryType(entryType: string): FlatBucket {
 function toFlatEntry(row: RecentRow, fallbackRotationMap: Map<number, string>): FlatEntry {
   const base = {
     id: row.id,
-    chronOrderID: row.id,
+    chronOrderID: row.chronOrderID,
     hour: computeHourMs(row),
     timeCreated: row.add_time.getTime(),
   };

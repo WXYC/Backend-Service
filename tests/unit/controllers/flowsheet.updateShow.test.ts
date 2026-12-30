@@ -158,7 +158,7 @@ describe('PATCH /flowsheet/shows/:id (BS#3456)', () => {
     [
       'lets a manager edit an ended show',
       { show_name: 'Fixed' },
-      [...ENDED_SHOW, rangeRow({ show_name: 'Fixed', end_time: START })],
+      [...ENDED_SHOW, [], rangeRow({ show_name: 'Fixed', end_time: START })],
       true,
       { show_name: 'Fixed' },
       { show_name: 'Fixed' },
@@ -204,11 +204,17 @@ describe('PATCH /flowsheet/shows/:id (BS#3456)', () => {
     [
       'a non-manager on a show whose newest row is show_end and whose end_time is still null',
       { show_name: 'Mine' },
-      [[{ end_time: null, specialty_id: null }], [{ entry_type: 'show_end' }]],
+      [[{ end_time: null, specialty_id: null }], [{ entry_type: 'show_end', add_time: START }]],
       403,
       'closed_show',
     ],
-    ['a non-manager on an ended show', { show_name: 'Mine' }, [...ENDED_SHOW], 403, 'closed_show'],
+    [
+      'a DJ who was on a show that just ended, though its entries stay open to them (BS#2701)',
+      { show_name: 'Mine' },
+      [[{ end_time: new Date(), specialty_id: null }], [{ dj_id: DJ }], [{ id: DJ }]],
+      403,
+      'closed_show',
+    ],
     ['an unknown show', { show_name: 'Mine' }, [[]], 404, undefined],
     ['a show id that is not a positive integer', { show_name: 'Mine' }, [], 400, undefined],
   ];

@@ -358,6 +358,23 @@ describe('filterMetadataInsert (BS#1888)', () => {
   });
 });
 
+describe('filterMetadataInsert for a row placed in the past (BS#2701)', () => {
+  // `updated_at` is the insert's own now(); a live row's add_time defaults to the same value.
+  const inserted = '2026-10-02T02:00:00.123456+00:00';
+  const at = (add_time: unknown, updated_at: unknown) =>
+    filterMetadataInsert({ ...flowsheetInsert({ add_time, updated_at }), timestamp: Date.parse(inserted) });
+
+  it.each([
+    ['a live add', inserted, inserted, true],
+    ['the same instant in another offset', '2026-10-01T22:00:00.123456-04:00', inserted, true],
+    ['a late entry placed minutes back', '2026-10-02T01:55:00+00:00', inserted, false],
+    ['a row with no updated_at', '2026-10-02T01:55:00+00:00', undefined, true],
+    ['a row with an unreadable add_time', 'not-a-time', inserted, true],
+  ])('%s', (_name, add_time, updated_at, broadcasts) => {
+    expect(at(add_time, updated_at) !== null).toBe(broadcasts);
+  });
+});
+
 describe('filterMetadataInsert add_time age guard (BS#2131, parent #2118 site 4)', () => {
   // #2118 site 4: flowsheet.id is not a chronological key, so a bulk
   // historical/backfill INSERT lands at the head of the serial PK but not

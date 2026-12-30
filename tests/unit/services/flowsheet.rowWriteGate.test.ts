@@ -3,8 +3,7 @@
  * `apps/backend/services/flowsheet.service.ts`. The gate is private, so it is driven through `removeTrack` with a
  * non-null caller (a null caller is the AUTH_BYPASS short-circuit and skips the gate). The transaction's reads are
  * answered in the order the service issues them: the row's show_id, the show's end_time, the show's newest row (only
- * while end_time is NULL), the show's active show_djs rows, then the DJs' user rows (both only while the show is on
- * the air). The decision itself is tabled in tests/unit/utils/may-edit-show.test.ts (BS#3455).
+ * while end_time is NULL), the show's show_djs rows, then the DJs' user rows. The decision itself is tabled in tests/unit/utils/may-edit-show.test.ts (BS#3455).
  */
 import { jest } from '@jest/globals';
 import { db } from '@wxyc/database';
@@ -14,6 +13,9 @@ import type { ShowEditCaller } from '../../../apps/backend/utils/may-edit-show';
 const CALLER: ShowEditCaller = { id: 'dj-caller', canManageFlowsheet: false };
 const MANAGER: ShowEditCaller = { id: 'md-caller', canManageFlowsheet: true };
 const NOT_SHOW_END = [{ entry_type: 'track' }];
+const HOUR_MS = 60 * 60 * 1000;
+const endedHoursAgo = (hours: number) => [{ end_time: new Date(Date.now() - hours * HOUR_MS) }];
+const members = (...ids: string[]) => [ids.map((dj_id) => ({ dj_id })), ids.map((id) => ({ id }))];
 
 const makeTrx = (reads: unknown[][]) => {
   const queue = [...reads];
@@ -48,10 +50,27 @@ describe('assertCallerMayWriteRow via removeTrack (BS#3438)', () => {
       undefined,
       MANAGER,
     ],
-    ['an ended show', [[{ show_id: 5 }], [{ end_time: new Date() }]], 403, 'closed_show'],
     [
-      'a show with NULL end_time whose newest row is show_end',
-      [[{ show_id: 5 }], [{ end_time: null }], [{ entry_type: 'show_end' }]],
+      'a show that ended over 24 hours ago, for a DJ who was on it (BS#2701)',
+      [[{ show_id: 5 }], endedHoursAgo(25), ...members(CALLER.id)],
+      403,
+      'closed_show',
+    ],
+    [
+      'a show that just ended, for a DJ who was never on it',
+      [[{ show_id: 5 }], endedHoursAgo(0), ...members('other')],
+      403,
+      'closed_show',
+    ],
+    ['an ended show with no DJs recorded', [[{ show_id: 5 }], endedHoursAgo(0), []], 403, 'closed_show'],
+    [
+      'a show with NULL end_time whose newest row is an old show_end',
+      [
+        [{ show_id: 5 }],
+        [{ end_time: null }],
+        [{ entry_type: 'show_end', add_time: new Date(Date.now() - 25 * HOUR_MS) }],
+        ...members(CALLER.id),
+      ],
       403,
       'closed_show',
     ],
@@ -87,6 +106,21 @@ describe('assertCallerMayWriteRow via removeTrack (BS#3438)', () => {
       [[{ show_id: 5 }], [{ end_time: null }], NOT_SHOW_END, [{ dj_id: CALLER.id }], [{ id: CALLER.id }]],
     ],
     [
+      'a show that ended 23 hours ago, for a DJ who was on it (BS#2701)',
+      CALLER,
+      [[{ show_id: 5 }], endedHoursAgo(23), ...members('other', CALLER.id)],
+    ],
+    [
+      'a show with NULL end_time whose newest row is a recent show_end, for a DJ who was on it (BS#2701)',
+      CALLER,
+      [
+        [{ show_id: 5 }],
+        [{ end_time: null }],
+        [{ entry_type: 'show_end', add_time: new Date() }],
+        ...members(CALLER.id),
+      ],
+    ],
+    [
       'an open show the caller is not a member of, for a caller who can manage the flowsheet (BS#3678)',
       MANAGER,
       [[{ show_id: 5 }], [{ end_time: null }], NOT_SHOW_END, [{ dj_id: 'other' }], [{ id: 'other' }]],
@@ -99,7 +133,7 @@ describe('assertCallerMayWriteRow via removeTrack (BS#3438)', () => {
     [
       'a dropped-show_end show, for a caller who can manage the flowsheet',
       MANAGER,
-      [[{ show_id: 5 }], [{ end_time: null }], [{ entry_type: 'show_end' }]],
+      [[{ show_id: 5 }], [{ end_time: null }], [{ entry_type: 'show_end', add_time: new Date(0) }]],
     ],
   ])('accepts a row on %s', async (_name, caller, reads) => {
     const trx = makeTrx(reads);

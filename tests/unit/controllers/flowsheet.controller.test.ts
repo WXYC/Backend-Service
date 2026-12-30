@@ -1981,7 +1981,6 @@ describe('flowsheet.controller', () => {
           metadata_status: 'enriched_match',
           legacy_entry_id: 9999999,
           legacy_release_id: 8888,
-          show_id: 999,
           play_order: 0,
           linkage_source: 'manual',
           linkage_confidence: 0.99,

@@ -30,7 +30,7 @@ import { recordGoLiveHandoff } from '../services/flowsheet/go-live-handoff-signa
 import { rowWriteCaller } from '../middleware/checkShowMember.js';
 import WxycError from '../utils/error.js';
 import { INT4_MAX } from '../utils/constants.js';
-import { parseBoundedInt } from '../utils/query-params.js';
+import { parseBoundedInt, parseInt4BodyId } from '../utils/query-params.js';
 import { codePointLength, normalizeOptionalText, validateEnumField } from '../utils/text-fields.js';
 import { BREAKPOINT_SUFFIX, nearestStationHour } from '../utils/breakpoint-generator.js';
 import { FsEvents, Topics, serverEventsMgr } from '../utils/serverEvents.js';
@@ -587,6 +587,8 @@ function inferMessageEntryType(message: string | undefined): NewFSEntry['entry_t
 }
 
 export type FSEntryRequestBody = {
+  // The show to add to, open or ended (BS#2701). Omitted: the show that is open now. Validated before use.
+  show_id?: unknown;
   artist_name: string;
   album_title: string;
   track_title: string;
@@ -781,6 +783,15 @@ async function annotateTextLinkage(fsEntry: NewFSEntry, show_id: number): Promis
   }
 }
 
+/** The show an add goes to when the request names none. */
+const openShowOrRefuse = async (): Promise<Show> => {
+  const latestShow = await flowsheet_service.getLatestShow();
+  if (latestShow?.end_time !== null) {
+    throw new WxycError('Bad Request, There are no active shows', 400);
+  }
+  return latestShow;
+};
+
 // either an id is provided (meaning it came from the user's bin or was fuzzy found)
 // or it's not provided, in which case the typed fields are inserted as sent,
 // linked only when their text names one release (BS#3066)
@@ -793,15 +804,17 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
     spotlight = { role: validateSpotlightRole(body.spotlight_role), name: validateSpotlightName(body.spotlight_name) };
     assertNoTrackFields(body);
   }
-  const latestShow = await flowsheet_service.getLatestShow();
-  if (latestShow?.end_time !== null) {
-    throw new WxycError('Bad Request, There are no active shows', 400);
-  }
+  // BS#2701: the caller may name the show. Refusals come before any write, the hourly fill included.
+  const namedShowId = parseInt4BodyId(body.show_id, 'show_id');
+  const named = namedShowId === undefined ? undefined : { show_id: namedShowId, caller: rowWriteCaller(req, res) };
+  const { show, late } = named
+    ? await flowsheet_service.authorizeNamedShow(named.show_id, named.caller)
+    : { show: await openShowOrRefuse(), late: false };
 
   // Resolved once per request and denormalized onto every new flowsheet row
   // (step 5b.2). Mirrors the search service's DJ_NAME_EXPR so the search hot
   // path can read flowsheet.dj_name directly without joining shows -> auth_user.
-  const dj_name = await flowsheet_service.resolveDjNameForShow(latestShow);
+  const dj_name = await flowsheet_service.resolveDjNameForShow(show);
 
   // Resolved once, ahead of the fill, because the fill has to know whether this
   // request is itself claiming an hour — see the `callerMarksCurrentHour`
@@ -827,10 +840,10 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
   // cannot turn a DB blip on an annotation into a DJ who can't log a play.
   // The count feeds the track path's refetch below (BS#2621); the swallow
   // path reports 0, so a failed fill never broadcasts.
-  const filledBreakpoints = await flowsheet_service.fillMissingHourlyBreakpoints(latestShow, dj_name, {
-    now,
-    callerMarksCurrentHour,
-  });
+  // Never for a late entry (BS#2701): the hours since that show ended belong to whoever is on the air.
+  const filledBreakpoints = late
+    ? 0
+    : await flowsheet_service.fillMissingHourlyBreakpoints(show, dj_name, { now, callerMarksCurrentHour });
 
   /**
    * Push for the markers the fill committed, and only those (BS#2621). The
@@ -874,6 +887,36 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
     else pushRefetchForCommittedFill();
   };
 
+  // Only a message-shaped breakpoint claims an hour; see `addHourlyBreakpoint` on the conflict it tolerates.
+  const insertIntoOpenShow = async (fsEntry: NewFSEntry): Promise<{ entry: FSEntry; created: boolean }> =>
+    callerMarksCurrentHour
+      ? flowsheet_service.addHourlyBreakpoint(fsEntry)
+      : { entry: await flowsheet_service.addTrack(fsEntry), created: true };
+
+  /**
+   * Writes the row, tells live clients, and answers. An unnamed add keeps the plain insert it always had; a named one
+   * is authorized again inside its own transaction, which also settles whether it is late: the show may have ended
+   * since the check above.
+   *
+   * A late row gets a refetch whatever its type. It belongs in the middle of the feed, and the CDC insert bridge does
+   * not announce it (`isPlacedInThePast`), because clients put an announced row at the top as the newest song.
+   */
+  const insertAndRespond = async (fsEntry: NewFSEntry): Promise<void> => {
+    const result = named
+      ? await flowsheet_service.addEntryToNamedShow({ ...fsEntry, show_id: named.show_id }, named.caller)
+      : { ...(await insertIntoOpenShow(fsEntry)), late: false };
+    if (result.late) {
+      broadcastFlowsheetRefetch('late-add');
+    } else if (result.created) {
+      pushRefetchForCommittedRow(result.entry);
+    } else {
+      // A suppressed insert committed nothing, but the fill's own markers, written earlier in this same request, still
+      // need their push.
+      pushRefetchForCommittedFill();
+    }
+    await sendProjectedEntry(res, 201, result.entry);
+  };
+
   /**
    * `buildSnapshotFieldsEntry` raises the missing-field 400 from inside, at
    * both of its call sites below. Route both through the refusal push rather
@@ -881,7 +924,7 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
    */
   const buildSnapshotEntryOrRefuse = (): NewFSEntry => {
     try {
-      return buildSnapshotFieldsEntry(body, latestShow.id, dj_name);
+      return buildSnapshotFieldsEntry(body, show.id, dj_name);
     } catch (err) {
       pushRefetchForCommittedFill();
       throw err;
@@ -891,7 +934,7 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
   if (spotlight) {
     // Its own row type, never routed through `inferMessageEntryType`; the server composes `message` and a client-sent
     // one is ignored. Any DJ on the open show may write one, specialty or freeform.
-    const completedEntry = await flowsheet_service.addTrack({
+    await insertAndRespond({
       artist_name: '',
       album_title: '',
       track_title: '',
@@ -899,11 +942,9 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
       spotlight_role: spotlight.role,
       spotlight_name: spotlight.name,
       message: composeSpotlightMessage(spotlight.role, spotlight.name),
-      show_id: latestShow.id,
+      show_id: show.id,
       dj_name,
     });
-    pushRefetchForCommittedRow(completedEntry);
-    await sendProjectedEntry(res, 201, completedEntry);
     return;
   }
 
@@ -943,7 +984,7 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
       // stand for an hour, and a reader that keys on `radio_hour` must see
       // that spelled out rather than inferred from an absent key.
       radio_hour: callerMarksCurrentHour ? nearestStationHour(now) : null,
-      show_id: latestShow.id,
+      show_id: show.id,
       dj_name,
     };
     // A breakpoint claims an hour, and BS#2569's partial unique index makes
@@ -960,19 +1001,10 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
     //
     // Every other marker type keeps `addTrack`: none of them claims an hour,
     // so none can collide with this index.
-    const { entry: completedEntry, created } = callerMarksCurrentHour
-      ? await flowsheet_service.addHourlyBreakpoint(fsEntry)
-      : { entry: await flowsheet_service.addTrack(fsEntry), created: true };
+    //
     // Marker rows never reach the CDC bridges (BS#2621). One emit covers the
     // hourly fill's rows too — never a second `hourly-fill` on this branch.
-    //
-    // A suppressed insert committed nothing, so it gets no `marker-add` --
-    // but the fill's own markers, written earlier in this same request, still
-    // need their push, and `pushRefetchForCommittedFill` is the one that
-    // carries them. Still at most one refetch out of the request either way.
-    if (created) pushRefetchForCommittedRow(completedEntry);
-    else pushRefetchForCommittedFill();
-    await sendProjectedEntry(res, 201, completedEntry);
+    await insertAndRespond(fsEntry);
     return;
   }
 
@@ -1013,15 +1045,13 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
       // artist_name / track_title and throws on the reject path (BS#1680
       // review: the Sentry warning must not fire when the entry was rejected,
       // not recorded).
-      const fsEntry = await annotateTextLinkage(buildSnapshotEntryOrRefuse(), latestShow.id);
+      const fsEntry = await annotateTextLinkage(buildSnapshotEntryOrRefuse(), show.id);
       getErrorReporter().captureMessage('Flowsheet album_id not found in library — degrading to snapshot fields', {
         level: 'warning',
         tags: { tool: 'flowsheet' },
-        extra: { album_id: body.album_id, show_id: latestShow.id },
+        extra: { album_id: body.album_id, show_id: show.id },
       });
-      const completedEntry: FSEntry = await flowsheet_service.addTrack(fsEntry);
-      pushRefetchForCommittedRow(completedEntry);
-      await sendProjectedEntry(res, 201, completedEntry);
+      await insertAndRespond(fsEntry);
       return;
     }
 
@@ -1037,26 +1067,22 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
       rotation_id: body.rotation_id,
       request_flag: body.request_flag,
       segue: body.segue ?? false,
-      show_id: latestShow.id,
+      show_id: show.id,
       dj_name,
       linkage_source: 'dj_bin_pick',
       linkage_confidence: null,
       linked_at: new Date(),
     };
 
-    const completedEntry: FSEntry = await flowsheet_service.addTrack(fsEntry);
-    pushRefetchForCommittedRow(completedEntry);
-    await sendProjectedEntry(res, 201, completedEntry);
+    await insertAndRespond(fsEntry);
   } else {
     // No album_id (explicit null from the dj-site rotation snapshot, BS#933,
     // or simply omitted): insert the request's own snapshot fields, linked
     // only if `annotateTextLinkage` finds one release by text (BS#3066).
     // Shares `buildSnapshotFieldsEntry` with the lookup-miss fallback above
     // (BS#1680) so both routes into this shape stay identical.
-    const fsEntry = await annotateTextLinkage(buildSnapshotEntryOrRefuse(), latestShow.id);
-    const completedEntry: FSEntry = await flowsheet_service.addTrack(fsEntry);
-    pushRefetchForCommittedRow(completedEntry);
-    await sendProjectedEntry(res, 201, completedEntry);
+    const fsEntry = await annotateTextLinkage(buildSnapshotEntryOrRefuse(), show.id);
+    await insertAndRespond(fsEntry);
   }
 };
 
@@ -1956,6 +1982,8 @@ export interface ShowMetadata extends Show {
   specialty_show_name: string;
   specialty: SpecialtyShowRef | null;
   show_djs: { id: string | null; dj_name: string | null; active: boolean }[];
+  /** When `show_djs` stop being able to change this show's entries (BS#2701): null while it is open, never null after. */
+  editable_until: Date | null;
 }
 
 export const getShowInfo: RequestHandler<object, unknown, object, { show_id: string }> = async (req, res) => {

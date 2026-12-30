@@ -9,7 +9,7 @@ const callerId = (req: Pick<Request, 'auth'>, res: Pick<Response, 'locals'>) =>
   req.auth?.id || req.auth?.sub || res.locals.decodedJWT?.id || res.locals.decodedJWT?.userId;
 
 /**
- * The caller for the row-scoped write gate (BS#3438, BS#3455): the DJ id (empty when none resolves, which matches no
+ * The caller for the show-scoped write gates (BS#3438, BS#3455, BS#2701): the DJ id (empty when none resolves, which matches no
  * member) and whether the role holds `flowsheet: manage`, the grant `requirePermissions` checks. Null under the same
  * development-only AUTH_BYPASS the middleware honors below.
  */
@@ -48,3 +48,13 @@ export const showMemberMiddleware: RequestHandler = async (req, res, next) => {
     next(e);
   }
 };
+
+/**
+ * The gate for `POST /flowsheet` (BS#2701). A body that names no show adds to the open one, so the caller must be on
+ * it, managers included. A body that names one with `show_id` is authorized against that show by the controller, which
+ * reaches ended shows this middleware knows nothing about.
+ */
+export const openShowMemberUnlessNamed: RequestHandler = (req, res, next) =>
+  (req.body as { show_id?: unknown } | undefined)?.show_id === undefined
+    ? showMemberMiddleware(req, res, next)
+    : next();
