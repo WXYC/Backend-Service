@@ -267,6 +267,53 @@ describe('fillMissingHourlyBreakpoints', () => {
     );
   });
 
+  // BS#2701: an add that names its show fills inside its own transaction.
+  describe('inside a transaction', () => {
+    const lastMarked = [{ radio_hour: new Date('2026-09-16T22:00:00.000Z'), add_time: null }];
+    const now = new Date('2026-09-16T23:05:00.000Z');
+    const savepoint = (insertChain: ReturnType<typeof createMockQueryChain>) => {
+      const watermarkChain = createMockQueryChain();
+      watermarkChain.limit.mockResolvedValueOnce(lastMarked as never);
+      return {
+        select: jest.fn().mockReturnValueOnce(watermarkChain).mockReturnValueOnce(playOrderChain(4)),
+        insert: jest.fn().mockReturnValueOnce(insertChain),
+      };
+    };
+    const trxWith = (sp: object, settled: (result: Promise<unknown>) => void = () => {}) => ({
+      transaction: jest.fn((run: (sp: object) => Promise<unknown>) => {
+        const result = run(sp);
+        settled(result);
+        return result;
+      }),
+    });
+
+    it('reads and writes on a savepoint, never on the pool', async () => {
+      const sp = savepoint(insertChainLanding(1));
+      const trx = trxWith(sp);
+
+      await expect(fillMissingHourlyBreakpoints(show, 'DJ Stardust', { now, trx: trx as never })).resolves.toBe(1);
+
+      expect(trx.transaction).toHaveBeenCalledTimes(1);
+      expect(sp.insert).toHaveBeenCalledTimes(1);
+      expect(db.select).not.toHaveBeenCalled();
+      expect(db.insert).not.toHaveBeenCalled();
+    });
+
+    it('lets a failure reach the savepoint, so it rolls back, and still resolves 0', async () => {
+      const insertChain = createMockQueryChain();
+      insertChain.returning.mockImplementationOnce(() => Promise.reject(new Error('insert failed')));
+      let savepointResult: Promise<unknown> | undefined;
+      const trx = trxWith(savepoint(insertChain), (result) => {
+        savepointResult = result;
+      });
+
+      await expect(fillMissingHourlyBreakpoints(show, 'DJ Stardust', { now, trx: trx as never })).resolves.toBe(0);
+
+      await expect(savepointResult).rejects.toThrow('insert failed');
+      expect(mockCaptureException).toHaveBeenCalled();
+    });
+  });
+
   it('warns and clamps to the cap on a watermark stale by days', async () => {
     // The 2026-05-19 signature (WXYC/tubafrenzy#552). The cap keeps it
     // bounded; the warning is what makes it visible before a DJ has to report

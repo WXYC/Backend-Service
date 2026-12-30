@@ -1007,31 +1007,25 @@ const assertCallerMayWriteRow = async (
 /** What decides whether an entry may be added to the show it names. A row without an `entry_type` is a track. */
 type NamedShowEntry = { show_id: number; entry_type?: FSEntry['entry_type'] };
 
-/** A show `POST /flowsheet` may add to because the request named it, and how the entry will be placed in it. */
-export type NamedShow = {
-  show: Show;
-  /**
-   * The show is not the one on the air: it has ended, or it was never closed and a newer show has started. An entry
-   * for it is placed among the show's own rows instead of being stamped now.
-   */
-  late: boolean;
-};
-
 /**
  * Authorizes adding an entry to the show a request names (BS#2701), before anything is written. 404 when there is no
- * such show; otherwise `mayEditShow` decides. `addEntryToNamedShow` decides again inside the write's transaction, so
- * this read only picks the path and spares a refused caller the work of building the row.
+ * such show; otherwise `mayEditShow` decides. This only spares a refused caller the work of building the row: the show
+ * may end at any moment after it, so whether it is still on the air is for `addEntryToNamedShow` alone to say.
  */
-export const authorizeNamedShow = async (entry: NamedShowEntry, caller: ShowEditCaller | null): Promise<NamedShow> => {
+export const authorizeNamedShow = async (entry: NamedShowEntry, caller: ShowEditCaller | null): Promise<Show> => {
   const { show_id } = entry;
-  const [show, { late }] = await Promise.all([getShowById(show_id), assertMayAddToShow(db, entry, caller)]);
+  const [show] = await Promise.all([getShowById(show_id), assertMayAddToShow(db, entry, caller)]);
   if (!show) {
     throw new WxycError(`Show ${show_id} not found`, 404);
   }
-  return { show, late };
+  return show;
 };
 
-/** Decides whether `caller` may add the entry to its show, and whether the entry would be late. 404 when there is no such show. */
+/**
+ * Decides whether `caller` may add the entry to its show; 404 when there is no such show. The entry is `late` when the
+ * show is not the one on the air: it has ended, or it was never closed and a newer show has started. A late entry is
+ * placed among the show's own rows instead of being stamped now.
+ */
 const assertMayAddToShow = async (
   executor: Pick<typeof db, 'select'>,
   { show_id, entry_type }: NamedShowEntry,
@@ -1056,24 +1050,29 @@ const assertMayAddToShow = async (
  * therefore comes before both, between them, or after both, and never sees only some of the markers. `late` reports
  * whether the show was still on the air, and `created` is false only when a breakpoint's hour was already marked (see
  * `addHourlyBreakpoint`).
+ *
+ * The hours the show missed are filled here too, ahead of the entry, once the locked read says it is on the air. Never
+ * for a late entry: the hours since that show ended belong to whoever is on the air. `filled` counts those markers.
  */
 export const addEntryToNamedShow = async (
   entry: Omit<NewFSEntry, 'play_order'> & { show_id: number },
-  caller: ShowEditCaller | null
-): Promise<{ entry: FSEntry; created: boolean; late: boolean }> =>
+  caller: ShowEditCaller | null,
+  { show, ...fill }: { show: Show; now: Date; callerMarksCurrentHour: boolean }
+): Promise<{ entry: FSEntry; created: boolean; late: boolean; filled: number }> =>
   db.transaction(async (trx) => {
     const { late, ended } = await assertMayAddToShow(trx, entry, caller, { lock: true });
     if (!late) {
+      const filled = await fillMissingHourlyBreakpoints(show, entry.dj_name ?? null, { ...fill, trx });
       return entry.entry_type === 'breakpoint'
-        ? { ...(await addHourlyBreakpoint(entry, trx)), late }
-        : { entry: await addTrack(entry, trx), created: true, late };
+        ? { ...(await addHourlyBreakpoint(entry, trx)), late, filled }
+        : { entry: await addTrack(entry, trx), created: true, late, filled };
     }
     // The body has no field for the hour a breakpoint marks, and the current one is not this show's. Recovering a
-    // missed marker is BS#2568.
-    if (entry.entry_type === 'breakpoint') {
+    // missed marker is BS#2568. Compared as a string for the reason `entryEditScope` gives.
+    if (String(entry.entry_type) === 'breakpoint') {
       throw new WxycError('Bad Request: a breakpoint cannot be added to a show that is not on the air', 400);
     }
-    return { entry: await insertLateEntry(trx, entry, ended), created: true, late };
+    return { entry: await insertLateEntry(trx, entry, ended), created: true, late, filled: 0 };
   });
 
 /**
@@ -1289,8 +1288,8 @@ export const removeTrack = async (entry_id: number, caller: ShowEditCaller | nul
  * hours the show already has. That is the same accepted exposure BS#2118 names,
  * bounded the same way: historical imports run outside a live window.
  */
-export const getBreakpointWatermark = async (show: Show): Promise<Date> => {
-  const rows = await db
+export const getBreakpointWatermark = async (show: Show, executor: Pick<typeof db, 'select'> = db): Promise<Date> => {
+  const rows = await executor
     .select({ radio_hour: flowsheet.radio_hour, add_time: flowsheet.add_time })
     .from(flowsheet)
     .where(and(eq(flowsheet.show_id, show.id), eq(flowsheet.entry_type, 'breakpoint')))
@@ -1381,14 +1380,22 @@ const LONG_CATCH_UP_WARN_THRESHOLD = 3;
  * broadcast (BS#2621). The swallow-failures contract above is unchanged: the
  * catch path resolves 0 — a failed fill wrote nothing for clients to fetch —
  * and callers still must not treat the fill as a precondition.
+ *
+ * `trx` runs the fill inside the caller's transaction (BS#2701), on a savepoint: a failed statement aborts the
+ * transaction it runs in even when the error is caught, and would take the DJ's entry down with it. The count is then
+ * of markers that commit only if that transaction does.
  */
 export const fillMissingHourlyBreakpoints = async (
   show: Show,
   dj_name: string | null,
-  { now = new Date(), callerMarksCurrentHour = false }: { now?: Date; callerMarksCurrentHour?: boolean } = {}
+  {
+    now = new Date(),
+    callerMarksCurrentHour = false,
+    trx,
+  }: { now?: Date; callerMarksCurrentHour?: boolean; trx?: Pick<typeof db, 'transaction'> } = {}
 ): Promise<number> => {
-  try {
-    const watermark = await getBreakpointWatermark(show);
+  const fill = async (executor: Pick<typeof db, 'select' | 'insert'>): Promise<number> => {
+    const watermark = await getBreakpointWatermark(show, executor);
     const ceiling = callerMarksCurrentHour ? new Date(nearestStationHour(now).getTime() - 1) : now;
     const missing = generateMissingBreakpoints(watermark, ceiling);
 
@@ -1410,7 +1417,7 @@ export const fillMissingHourlyBreakpoints = async (
     // `play_order` collides freely within a show by design (no per-show UNIQUE
     // — see schema.ts), and reads tie-break on `flowsheet.id`, so walking one
     // base is no more collision-prone than re-reading MAX per row would be.
-    const basePlayOrder = await nextPlayOrder(show.id);
+    const basePlayOrder = await nextPlayOrder(show.id, executor);
     // BS#2569: the watermark is re-derived per request, so a *stale* one is
     // impossible but a *concurrent* one is not -- two requests on the same
     // show can both read the last breakpoint before either has inserted, and
@@ -1424,7 +1431,7 @@ export const fillMissingHourlyBreakpoints = async (
     // The count is what RETURNING hands back, not `missing.length`: the
     // caller broadcasts a refetch for "the markers the fill committed"
     // (BS#2621), and a row dropped by the conflict was not committed.
-    const inserted = await db
+    const inserted = await executor
       .insert(flowsheet)
       .values(
         missing.map(({ radio_hour, message }, index) => ({
@@ -1442,6 +1449,10 @@ export const fillMissingHourlyBreakpoints = async (
       .onConflictDoNothing()
       .returning({ id: flowsheet.id });
     return inserted.length;
+  };
+
+  try {
+    return trx ? await trx.transaction(fill) : await fill(db);
   } catch (err) {
     getErrorReporter().captureException(err, {
       tags: { subsystem: 'auto-hour-breakpoints' },
