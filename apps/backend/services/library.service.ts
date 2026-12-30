@@ -3627,7 +3627,9 @@ export function trigramGuessRanks(query: string, n: number, filter: SQL): SQL {
  * @param filter What a record and the `rotation` row it shows must meet (see {@link CatalogFallback}).
  */
 export async function catalogRowsInOrder(ids: number[], filter?: SQL): Promise<TaggedLibraryViewEntry[]> {
-  if (ids.length === 0) return [];
+  if (ids.length === 0) {
+    return [];
+  }
   const list = sql.join(
     ids.map((id) => sql`${id}`),
     sql`, `

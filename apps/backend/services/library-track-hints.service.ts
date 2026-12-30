@@ -115,7 +115,9 @@ export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, 
  * @returns Hints by record id, with no entry for a record that has none.
  */
 export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<Map<number, TrackMatchHint[]>> {
-  if (ids.length === 0 || terms.length === 0) return new Map();
+  if (ids.length === 0 || terms.length === 0) {
+    return new Map();
+  }
 
   const holds = ({ query }: HintTerm) => sql`doc @@ ${query}`;
   const held = sql.join(
@@ -219,7 +221,9 @@ export async function readCorrectedSongHints(
   },
   from: Pick<typeof db, 'execute'> = db
 ): Promise<Map<number, TrackMatchHint[]>> {
-  if (wordIds.length === 0 && titleIds.length === 0) return new Map();
+  if (wordIds.length === 0 && titleIds.length === 0) {
+    return new Map();
+  }
 
   const groups = alternatives.map((group) => group.split(' | ').map((word) => word.replace(/:\*$/, '')));
   const query = alternatives.map((group) => `(${group})`).join(' & ');

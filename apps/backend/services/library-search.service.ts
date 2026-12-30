@@ -788,7 +788,9 @@ async function withFallbacks<T extends SortableRow>(
   }
   // One event a run, on the first page only, sent once it is known whether the songs could be read.
   const countSongTitle = (hintsOutcome: 'ok' | 'error') => {
-    if (!songTitle || params.page !== 0) return;
+    if (!songTitle || params.page !== 0) {
+      return;
+    }
     const ran = songTitle === 'failed' ? undefined : songTitle;
     captureSearchEvent('catalog_search_song_title_typo', {
       endpoint: format.endpoint,
