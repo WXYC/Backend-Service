@@ -88,6 +88,7 @@ describe('shared catalog matcher song-title typo correction', () => {
   let nothing;
   let filtered;
   let real;
+  let timedOut;
   let off;
 
   const run = (input, env) =>
@@ -175,6 +176,16 @@ describe('shared catalog matcher song-title typo correction', () => {
     ({ leaked } = answered);
     off = run({ queries }, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
 
+    // The title list, locked, holds the step's statement until its time limit. The connection's own limit is far longer.
+    const guesses = { queries: [{ q: 'cross bones stile' }, { q: 'back babby' }] };
+    await sql.begin(async (tx) => {
+      await tx.unsafe(`LOCK TABLE "${SCHEMA}".library_song_title IN ACCESS EXCLUSIVE MODE`);
+      const started = Date.now();
+      const locked = run(guesses, { DB_STATEMENT_TIMEOUT_MS: '60000' });
+      timedOut = { answers: locked.answers, elapsed: Date.now() - started };
+    });
+    timedOut.off = run(guesses, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
+
     // A word list large enough that a plan reading it whole would show, with some of the typed words common.
     await sql.unsafe(`
       INSERT INTO "${SCHEMA}".library_song_word (word, records)
@@ -249,6 +260,12 @@ describe('shared catalog matcher song-title typo correction', () => {
     expect(rowOf(answer, 'decoy').hints).toBeNull();
   });
 
+  test('a step past its time limit leaves the answer the flag-off one', () => {
+    expect(timedOut.answers).toEqual(timedOut.off);
+    expect(keys(timedOut.answers[0])).toEqual(['decoy']);
+    expect(timedOut.elapsed).toBeLessThan(30000);
+  });
+
   test.each(TYPOS.map(([typed], index) => [typed, index]))('with the flag off %j names no song', (_typed, index) => {
     expect(off[index].rows.filter((row) => row.hints)).toEqual([]);
   });
@@ -269,9 +286,10 @@ describe('shared catalog matcher song-title typo correction', () => {
     expect(wordBranch('blue nlie').some((line) => !line.includes('never executed'))).toBe(true);
   });
 
-  test('the title threshold stays with its transaction', () => {
+  test('the title threshold and the time limit stay with their transactions', () => {
     expect(leaked.connections).toBe(10);
     expect(leaked.thresholds).toEqual(['0.3']);
+    expect(leaked.timeouts).toEqual(['5s']);
     expect(leaked.after).toEqual(leaked.before);
     expect(leaked.before).toContain(ids.decoy);
   });
