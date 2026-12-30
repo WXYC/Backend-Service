@@ -1,21 +1,25 @@
 /**
  * Child-process driver for `tests/integration/library-query-song-title-typo.spec.js`, against the spec's database.
  *
- * Usage: `tsx run-song-title-typo-search.ts <JSON { tracks, queries, explain, leak }>`, each part optional and run in
- * this order:
+ * Usage: `tsx run-song-title-typo-search.ts <JSON { tracks, queries, explain, leak, closeness }>`, each part optional and run
+ * in this order:
  * - `tracks`: rows for `writeTrackRows`, after which the four typo lists are brought in line, both by
  *   `jobs/library-track-index`'s own code.
  * - `queries`: `searchLibrary` params, or with `view: true` the `q`, `limit` and `on_streaming` of
- *   `searchLibraryViewRows`, `GET /library/`'s search. Each answers `{ closest, rows: [{ id, hints }] }`.
+ *   `searchLibraryViewRows`, `GET /library/`'s search. Each answers `{ closest, total, rows: [{ id, hints }] }`, with no
+ *   `total` for the view search.
  * - `explain`: typed texts, each answered with the lines of `EXPLAIN (ANALYZE)` of the ranking statement.
  * - `leak`: a typed text. Answers the name guess's ids before and after the step ran for it on every pooled
  *   connection, and each connection's similarity threshold and statement timeout afterwards.
  *
- * Prints one `SEARCH_RESULT:{ answers, plans, leaked }` line.
+ * - `closeness`: arguments of `rankByCloseness`, `songs` as entries. Each answers the ids in the order returned.
+ *
+ * Prints one `SEARCH_RESULT:{ answers, plans, leaked, ranked }` line.
  */
 
 import { closeDatabaseConnection, db } from '@wxyc/database';
 import { sql } from 'drizzle-orm';
+import type { TrackMatchHint } from '@wxyc/shared/dtos';
 import { reconcileTypoLists } from '../../jobs/library-track-index/typo-lists.js';
 import { writeTrackRows, type TrackRow } from '../../jobs/library-track-index/query.js';
 import { searchLibrary, searchLibraryViewRows } from '../../apps/backend/services/library-search.service.js';
@@ -30,13 +34,15 @@ import { runDriver } from './run-driver.js';
 type Query = Partial<Parameters<typeof searchLibrary>[0]> & { q: string; view?: boolean };
 /** What both searches' rows have. */
 type Row = Pick<Awaited<ReturnType<typeof searchLibraryViewRows>>[number], 'id' | 'matched_via'>;
-type Input = { tracks?: TrackRow[]; queries?: Query[]; explain?: string[]; leak?: string };
+type Ranked = Parameters<typeof rankByCloseness>;
+type Closeness = { q: string; names: Ranked[1]; corrected: Ranked[2]; songs: [number, TrackMatchHint[]][] };
+type Input = { tracks?: TrackRow[]; queries?: Query[]; explain?: string[]; leak?: string; closeness?: Closeness[] };
 
 const CONNECTIONS = 10;
 const nameGuess = async (q: string) => (await searchLibraryByTrigramBoth(q, 20, undefined, {})).map((row) => row.id);
 
 const main = async (): Promise<void> => {
-  const { tracks, queries = [], explain = [], leak } = JSON.parse(process.argv[2]) as Input;
+  const { tracks, queries = [], explain = [], leak, closeness = [] } = JSON.parse(process.argv[2]) as Input;
   if (tracks) {
     await writeTrackRows(tracks, []);
     await reconcileTypoLists(() => {});
@@ -48,6 +54,7 @@ const main = async (): Promise<void> => {
       : await searchLibrary({ page: 0, limit: 5, sort: 'relevance', order: 'asc', ...query });
     answers.push({
       closest: 'closest_spelling' in answer ? answer.closest_spelling : false,
+      total: 'total' in answer ? answer.total : undefined,
       rows: (answer.results as Row[]).map(({ id, matched_via }) => ({ id, hints: matched_via ?? null })),
     });
   }
@@ -84,7 +91,11 @@ const main = async (): Promise<void> => {
       timeouts: [...new Set(settings.map(([row]) => row.timeout))],
     };
   }
-  console.log(`SEARCH_RESULT:${JSON.stringify({ answers, plans, leaked })}`);
+  const ranked = [];
+  for (const { q, names, corrected, songs } of closeness) {
+    ranked.push((await rankByCloseness(q, names, corrected, new Map(songs), 5)).map((row) => row.id));
+  }
+  console.log(`SEARCH_RESULT:${JSON.stringify({ answers, plans, leaked, ranked })}`);
   await closeDatabaseConnection();
 };
 

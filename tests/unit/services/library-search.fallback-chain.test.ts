@@ -541,6 +541,18 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
     ]);
   });
 
+  it('limits each correction, and not the two together, so that every record found is scored', async () => {
+    enable();
+
+    await search('back babby');
+
+    const statement = statementOf('titles');
+    const together = statement.slice(statement.indexOf('ranked AS ('), statement.indexOf('SELECT (SELECT need'));
+    expect(together).toContain('UNION ALL');
+    expect(together).not.toContain('LIMIT');
+    expect(statement.match(/ORDER BY pos LIMIT/g)).toHaveLength(2);
+  });
+
   it('scores every song the step matched, and names at most ten', async () => {
     enable();
     const songs = Array.from({ length: 12 }, (_, i) => ({ ...hint(2), title: `Back, Baby ${i + 1}` }));
@@ -714,6 +726,34 @@ describe('corrected song titles on a later page', () => {
     expect(closest_spelling).toBe(true);
     expect(steps()).toContain('score');
     expect(mockCapture).not.toHaveBeenCalled();
+  });
+});
+
+describe('a merged list longer than the page', () => {
+  it.each([
+    [0, [9, 1, 2, 3, 4]],
+    [1, []],
+  ])('is cut to one page after the merge: page %i', async (page, ids) => {
+    process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
+    process.env.CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED = 'true';
+    resetAll();
+    found = {
+      fuzzy: [1, 2, 3, 4, 5].map((id) => row(id, { album_rank: id })),
+      titles: [{ word_ran: false, titles: ['back, baby'], alternatives: null, records: [{ id: 9, word: false }] }],
+      'title-rows': [row(9)],
+      score: [1, 2, 3, 4, 5, 9].map((id) => ({ id, score: id === 9 ? 0.8 : 0.5 - id / 100 })),
+    };
+
+    const { results, total } = await searchLibrary({
+      q: 'back babby',
+      page,
+      limit: 5,
+      sort: 'relevance',
+      order: 'asc',
+    });
+
+    expect(results.map(({ id }) => id)).toEqual(ids);
+    expect(total).toBe(5);
   });
 });
 

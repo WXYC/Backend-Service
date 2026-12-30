@@ -196,13 +196,13 @@ function hintsByRecord(rows: HintRow[]): Map<number, TrackMatchHint[]> {
 
 /**
  * Every song that a record found through a corrected song title was found through. There is no limit a record: the
- * closest-spelling step scores all of them, and a caller shows at most {@link MAX_TRACK_HINTS}. For a record of the
- * word correction they are the tracks whose title and credits hold every word of the corrected query; for one of the
- * title correction, the tracks with one of the corrected titles, closest title first. Tracks with one title and credit
- * are one song. One read of `library_track_data`, for the records asked about only.
+ * closest-spelling step scores all of them, and a caller shows at most {@link MAX_TRACK_HINTS}. They are the tracks
+ * with one of the corrected titles, closest title first, and for a record of the word correction also the tracks whose
+ * title and credits hold every word of the corrected query: the title correction may have found it too. Tracks with one
+ * title and credit are one song. One read of `library_track_data`, for the records asked about only.
  *
  * @param wordIds Records the word correction found.
- * @param titleIds Records the title correction found.
+ * @param titleIds Records the title correction alone found.
  * @param titles The corrected titles, folded, closest first.
  * @param alternatives One `tsquery` group for each typed word, such as `blue` or `nile | nil` or `zz:*`.
  * @param from What runs the read, so that a caller can bound it in a transaction.
@@ -231,7 +231,8 @@ export async function readCorrectedSongs(
   const wordRow = wordIds.length > 0 ? sql`${library_track_data.library_id} IN (${valuesOf(wordIds)})` : sql`FALSE`;
   const foldedTitle = foldedText(sql`track->>'title'`);
   const corrected = titles.length > 0 ? sql`${foldedTitle} IN (${valuesOf(titles)})` : sql`FALSE`;
-  // Vectorizing is most of the read's cost, so a track of a word record must first hold some spelling of each word.
+  // Vectorizing is most of the read's cost, so a track of a word record must first have a corrected title or hold some
+  // spelling of each word.
   const mayHoldWords = sql.join(
     groups.map(
       (words) =>
@@ -242,12 +243,11 @@ export async function readCorrectedSongs(
     ),
     sql` AND `
   );
-  const mayHold = groups.length > 0 ? sql`CASE WHEN ${wordRow} THEN ${mayHoldWords} ELSE ${corrected} END` : corrected;
-  const holds = sql`CASE WHEN ${wordRow} THEN doc @@ to_tsquery('simple', ${query}) ELSE TRUE END`;
+  const mayHold = groups.length > 0 ? sql`(${corrected}) OR (${wordRow} AND ${mayHoldWords})` : corrected;
+  const holds =
+    groups.length > 0 ? sql`(${corrected}) OR (${wordRow} AND doc @@ to_tsquery('simple', ${query}))` : sql`TRUE`;
   const titlePlace =
-    titles.length > 0
-      ? sql`CASE WHEN ${wordRow} THEN NULL ELSE array_position(ARRAY[${valuesOf(titles)}]::text[], ${foldedTitle}) END`
-      : sql`NULL::int`;
+    titles.length > 0 ? sql`array_position(ARRAY[${valuesOf(titles)}]::text[], ${foldedTitle})` : sql`NULL::int`;
   const best = sql`title_place ASC, (position IS NULL) ASC, position_key ASC, ord ASC`;
   const rows = (await from.execute(sql`
     SELECT ${library_track_data.library_id} AS id, ${library_track_data.source} AS source,

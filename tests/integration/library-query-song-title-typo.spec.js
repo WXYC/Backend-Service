@@ -34,11 +34,19 @@ const RECORDS = [
   // The same song again, filed Rock, so that the word correction holds it past the filter.
   ['nileRock', 'Cat Power', 'Jukebox', ['Blue Nile']],
   // A title 0.58 similar to "blue nlie", under the strong threshold.
-  ['lie', 'Chuquimamani-Condori', 'Edits', ['Blue Lie']],
+  ['lie', 'Chuquimamani-Condori', 'Edits', ['Blue Lie'], { format: VINYL }],
   // A name spelled like a mistyped title of another record, holding no song.
   ['decoy', 'Stereolab', 'Cross Bone Stylus', []],
   // A song named much like the album of `ectoplasm`, and less like a mistyping of it.
   ['likeNamed', 'Cat Power', 'You Are Free', ['Refried Ectoplasm Theme']],
+  // Each holds both words of "love song" in two songs, so the word correction finds a full page of them.
+  ...[1, 2, 3, 4, 5, 6].map((n) => [
+    `scattered${n}`,
+    'Stereolab',
+    `Sound-Dust ${n}`,
+    [`Love Tunnel ${n}`, `Song Cycle ${n}`],
+  ]),
+  ['loveSong', 'Jessica Pratt', 'Here in the Pitch', ['Love Song']],
 ];
 
 // [typed, record, the song named]
@@ -78,7 +86,20 @@ const FILTERED = [
   ['streaming', { q: 'back babby', on_streaming: false, limit: 1 }, 'prattSingle'],
   ['genre, word correction', { q: 'blue nlie', genres: ['Jazz'], limit: 1 }, 'ptah'],
   // The excluded record ranks first: unfiltered, it would take the only place.
-  ['genre, word correction, excluding the first', { q: 'blue nlie', genres: ['Rock'], limit: 1 }, 'nileRock'],
+  // The format filter leaves out `lie`, whose title is closer.
+  [
+    'genre, word correction, excluding the first',
+    { q: 'blue nlie', genres: ['Rock'], formats: ['cd'], limit: 1 },
+    'nileRock',
+  ],
+];
+
+// [side folded, typed, the stored song, the other record's album]: the album is closer only if that side keeps its
+// accents.
+const ACCENTED = [
+  ['stored text', 'maria tambein', 'María También', 'Maria'],
+  // Unfolded, this shares with the song only the first letter of each word, so initials are closer.
+  ['typed text', 'márïá támbíén', 'Maria Tambien', 'M T'],
 ];
 
 const FIVE_COMMON_WORDS = 'love baby blue kids mood';
@@ -98,6 +119,12 @@ describe('shared catalog matcher song-title typo correction', () => {
   let onePlace;
   let mistypedAlbum;
   let classicAlbum;
+  let fullPage;
+  let nextPage;
+  let widerPage;
+  let classicFullPage;
+  let bothWays;
+  let ranked;
   let timedOut;
   let off;
 
@@ -177,16 +204,28 @@ describe('shared catalog matcher song-title typo correction', () => {
         { q: 'cross bones stile', limit: 1 },
         { q: 'refried ectoplazm' },
         { q: 'refried ectoplazm', view: true },
+        { q: 'lovve songg' },
+        { q: 'lovve songg', page: 1 },
+        { q: 'lovve songg', limit: 10 },
+        { q: 'lovve songg', view: true },
+        { q: 'cros bonez style cat' },
       ],
       leak: 'cross bones stile',
+      closeness: ACCENTED.map(([, q, title, album]) => ({
+        q,
+        names: [{ id: 1, artist_name: 'Stereolab', album_title: album }],
+        corrected: [{ id: 2, artist_name: 'Hermanos Gutiérrez', album_title: 'El Bueno y el Malo' }],
+        songs: [[2, [{ title, artist_credit: null }]]],
+      })),
     });
     const answers = [...answered.answers];
     modern = answers.splice(0, TYPOS.length);
     classic = answers.splice(0, TYPOS.length);
     nothing = answers.splice(0, NOTHING.length);
     filtered = answers.splice(0, FILTERED.length);
-    [real, classicGuess, onePlace, mistypedAlbum, classicAlbum] = answers;
-    ({ leaked } = answered);
+    [real, classicGuess, onePlace, mistypedAlbum, classicAlbum] = answers.splice(0, 5);
+    [fullPage, nextPage, widerPage, classicFullPage, bothWays] = answers;
+    ({ leaked, ranked } = answered);
     off = run({ queries }, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
 
     // The title list, locked, holds the step's statement until its time limit. The connection's own limit is far longer.
@@ -288,6 +327,29 @@ describe('shared catalog matcher song-title typo correction', () => {
     ]);
     expect(classicAlbum.rows).toEqual(mistypedAlbum.rows);
   });
+
+  test('a record only the title correction found is scored when the word correction fills the page', () => {
+    expect(keys(widerPage)[0]).toBe('loveSong');
+    expect(keys(fullPage)[0]).toBe('loveSong');
+    expect(classicFullPage.rows).toEqual(fullPage.rows);
+  });
+
+  test('the page limit applies to the merged list', () => {
+    expect(fullPage.rows).toHaveLength(5);
+    expect(fullPage.total).toBe(5);
+    expect(nextPage.rows).toEqual([]);
+  });
+
+  test('a record both corrections found names the corrected title it holds', () => {
+    expect(rowOf(bothWays, 'moonPix').hints).toEqual([expect.objectContaining({ title: 'Cross Bones Style' })]);
+  });
+
+  test.each(ACCENTED.map(([side, q, title], index) => [side, q, title, index]))(
+    'closeness folds the %s: %j against %j',
+    (_side, _q, _title, index) => {
+      expect(ranked[index]).toEqual([2, 1]);
+    }
+  );
 
   test('a step past its time limit leaves the answer the flag-off one', () => {
     expect(timedOut.answers).toEqual(timedOut.off);
