@@ -325,6 +325,120 @@ describe('finishing a show after it ends (BS#2701)', () => {
       expect(await startShow(NEXT_DJ_ID, NEXT_DJ, 'after')).not.toBe(oldShowId);
     });
 
+    describe('when another show started before this one ended', () => {
+      /** Spreads the ended show over an hour that ended an hour ago: ten minutes from one row to the next. */
+      const spreadOldShow = () =>
+        sql.unsafe(
+          `WITH s AS (
+             UPDATE ${SCHEMA}.shows SET start_time = now() - interval '2 hours', end_time = now() - interval '1 hour'
+             WHERE id = $1 RETURNING id, start_time, end_time)
+           UPDATE ${SCHEMA}.flowsheet f
+           SET add_time = CASE WHEN f.entry_type IN ('show_end', 'dj_leave') THEN s.end_time
+                               ELSE s.start_time + f.play_order * interval '10 minutes' END
+           FROM s WHERE f.show_id = s.id`,
+          [oldShowId]
+        );
+      const insertShow = (minutesAfterStart, name = 'overlap') =>
+        sql.unsafe(
+          `INSERT INTO ${SCHEMA}.shows (show_name, start_time, end_time)
+           SELECT $2, start_time + $3::int * interval '1 minute', end_time + interval '1 hour' FROM ${SCHEMA}.shows WHERE id = $1`,
+          [oldShowId, NAME_PREFIX + name, minutesAfterStart]
+        );
+      /** The show in the order the public feed reads it, with each row's time against the show's own span. */
+      const inFeedOrder = () =>
+        sql.unsafe(
+          `SELECT f.*, f.add_time >= s.start_time AS after_start, f.add_time <= s.end_time AS by_end,
+                  f.add_time = max(f.add_time) FILTER (WHERE f.track_title = 'Cosoco') OVER () AS with_last_song
+           FROM ${SCHEMA}.flowsheet f JOIN ${SCHEMA}.shows s ON s.id = f.show_id WHERE s.id = $1 ORDER BY f.add_time, f.id`,
+          [oldShowId]
+        );
+
+      test.each([
+        ['at the same instant', [0]],
+        ['at the same instant, several times over', [0, 0, 0]],
+        ['between two of its songs', [35]],
+        ['between its last song and its end', [50]],
+      ])('%s, a late entry still follows its own last entry', async (_when, starts) => {
+        await endWithNoSuccessor();
+        await spreadOldShow();
+        for (const minutes of starts) {
+          await insertShow(minutes);
+        }
+
+        for (const title of LATE) {
+          await post(MANAGER, track(title, { show_id: oldShowId })).expect(201);
+        }
+
+        const expected = [...opening, 'la paradoja', 'Cosoco', ...LATE, ...closing];
+        const rows = await inFeedOrder();
+        expect(rows.map(label)).toEqual(expected);
+        expect((await rowsOf(oldShowId)).map(label)).toEqual(expected);
+        expect(rows.filter((r) => LATE.includes(r.track_title)).map((r) => r.with_last_song)).toEqual([
+          true,
+          true,
+          true,
+        ]);
+        expect(rows.every((r) => r.after_start && r.by_end)).toBe(true);
+      });
+
+      test.each([
+        ['at the same instant', 0],
+        ['after it ended', 90],
+      ])(
+        'a show with no entries takes a late one at its own start, with another show started %s',
+        async (_when, minutes) => {
+          await endWithNoSuccessor();
+          await spreadOldShow();
+          await sql.unsafe(`DELETE FROM ${SCHEMA}.flowsheet WHERE show_id = $1`, [oldShowId]);
+          await insertShow(minutes);
+
+          await post(MANAGER, track('only', { show_id: oldShowId })).expect(201);
+
+          const [{ at_start }] = await sql.unsafe(
+            `SELECT f.add_time = s.start_time AS at_start FROM ${SCHEMA}.flowsheet f JOIN ${SCHEMA}.shows s ON s.id = f.show_id WHERE s.id = $1`,
+            [oldShowId]
+          );
+          expect(at_start).toBe(true);
+        }
+      );
+
+      test('a show with no length keeps its late entry and its end at or after its start', async () => {
+        await endWithNoSuccessor();
+        await spreadOldShow();
+        await sql.unsafe(`UPDATE ${SCHEMA}.shows SET end_time = start_time WHERE id = $1`, [oldShowId]);
+        await sql.unsafe(
+          `UPDATE ${SCHEMA}.flowsheet f SET add_time = s.start_time FROM ${SCHEMA}.shows s WHERE s.id = $1 AND f.show_id = s.id`,
+          [oldShowId]
+        );
+        await insertShow(0);
+
+        await post(MANAGER, track('late one', { show_id: oldShowId })).expect(201);
+
+        const rows = await inFeedOrder();
+        expect(rows.map(label)).toEqual([...opening, 'la paradoja', 'Cosoco', 'late one', ...closing]);
+        expect(rows.every((r) => r.after_start && r.by_end)).toBe(true);
+      });
+
+      test('the show that took over is still the limit for an entry that raced it', async () => {
+        await takeOver();
+        await insertShow(0);
+        await sql.unsafe(
+          `UPDATE ${SCHEMA}.flowsheet SET add_time = now() WHERE show_id = $1 AND track_title = 'Cosoco'`,
+          [oldShowId]
+        );
+
+        await post(global.access_token, track('late one', { show_id: oldShowId })).expect(201);
+
+        const [{ placed }] = await sql.unsafe(
+          `SELECT f.add_time < live.start_time AND f.add_time >= s.start_time AS placed
+           FROM ${SCHEMA}.flowsheet f JOIN ${SCHEMA}.shows s ON s.id = f.show_id, ${SCHEMA}.shows live
+           WHERE s.id = $1 AND f.track_title = 'late one' AND live.id = $2`,
+          [oldShowId, liveShowId]
+        );
+        expect(placed).toBe(true);
+      });
+    });
+
     test('an entry for an old show nobody ever closed does not land in the live show', async () => {
       await openOldShow();
       await fls_util.leave_show(global.primary_dj_id, global.access_token);
