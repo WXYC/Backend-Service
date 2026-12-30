@@ -44,6 +44,11 @@ describe('finishing a show after it ends (BS#2701)', () => {
   let liveShowId;
 
   const post = (auth, body) => request.post('/flowsheet').set('Authorization', auth).send(body);
+  const edit = (auth, entry_id, data) =>
+    request.patch('/flowsheet').set('Authorization', auth).send({ entry_id, data });
+  const remove = (auth, entry_id) => request.delete('/flowsheet').set('Authorization', auth).send({ entry_id });
+  const move = (auth, entry_id, new_position) =>
+    request.patch('/flowsheet/play-order').set('Authorization', auth).send({ entry_id, new_position });
   const label = (row) => (row.entry_type === 'track' ? row.track_title : row.entry_type);
 
   const startShow = async (id, auth, name, extra = {}) => {
@@ -115,34 +120,11 @@ describe('finishing a show after it ends (BS#2701)', () => {
 
   const operations = [
     ['add', (auth) => post(auth, track('late song', { show_id: oldShowId })), 201],
-    [
-      'edit',
-      async (auth) =>
-        request
-          .patch('/flowsheet')
-          .set('Authorization', auth)
-          .send({ entry_id: (await rowByTitle('Cosoco')).id, data: { track_title: 'Cosoco (corrected)' } }),
-      200,
-    ],
-    [
-      'delete',
-      async (auth) =>
-        request
-          .delete('/flowsheet')
-          .set('Authorization', auth)
-          .send({ entry_id: (await rowByTitle('Cosoco')).id }),
-      200,
-    ],
+    ['edit', async (auth) => edit(auth, (await rowByTitle('Cosoco')).id, { track_title: 'Cosoco (corrected)' }), 200],
+    ['delete', async (auth) => remove(auth, (await rowByTitle('Cosoco')).id), 200],
     [
       'reorder',
-      async (auth) =>
-        request
-          .patch('/flowsheet/play-order')
-          .set('Authorization', auth)
-          .send({
-            entry_id: (await rowByTitle('Cosoco')).id,
-            new_position: (await rowByTitle('la paradoja')).play_order,
-          }),
+      async (auth) => move(auth, (await rowByTitle('Cosoco')).id, (await rowByTitle('la paradoja')).play_order),
       200,
     ],
   ];
@@ -363,17 +345,147 @@ describe('finishing a show after it ends (BS#2701)', () => {
    * chosen point by holding a row lock from a second connection, and waits until PostgreSQL itself reports that the
    * request is blocked, so the interleaving never depends on timing.
    */
+  describe('the markers of an ended show', () => {
+    const MARKERS = ['show_start', 'dj_join', 'dj_leave', 'show_end'];
+    const rowOfType = async (type) => (await rowsOf(oldShowId)).find((r) => r.entry_type === type);
+    const rowOperations = [
+      ['deleting', (auth, row) => remove(auth, row.id)],
+      ['editing', (auth, row) => edit(auth, row.id, { message: 'rewritten' })],
+      ['moving', (auth, row) => move(auth, row.id, row.play_order === 3 ? 4 : 3)],
+    ];
+    const table = MARKERS.flatMap((type) => rowOperations.map(([what, act]) => [what, type, act]));
+
+    test.each(table)('%s its %s is a 400 for its own DJ, and changes nothing', async (_what, type, act) => {
+      await takeOver();
+      const before = await rowsOf(oldShowId);
+
+      const res = await act(global.access_token, await rowOfType(type));
+
+      expect([res.status, res.body.code]).toEqual([400, undefined]);
+      expect(await rowsOf(oldShowId)).toEqual(before);
+    });
+
+    test.each(table)('%s its %s is still allowed for a manager', async (_what, type, act) => {
+      await takeOver();
+      const before = await rowsOf(oldShowId);
+
+      expect((await act(MANAGER, await rowOfType(type))).status).toBe(200);
+      expect(await rowsOf(oldShowId)).not.toEqual(before);
+    });
+
+    test('a DJ who may not edit the show at all is told that instead', async () => {
+      await takeOver();
+
+      const res = await remove(NEXT_DJ, (await rowOfType('show_end')).id);
+
+      expect([res.status, res.body.code]).toEqual([403, 'closed_show']);
+    });
+
+    test.each(rowOperations)('%s a marker of an open show is still allowed for its DJ', async (_what, act) => {
+      await openOldShow();
+
+      expect((await act(global.access_token, await rowOfType('dj_join'))).status).toBe(200);
+    });
+
+    test.each(
+      ['talkset', 'message', 'breakpoint'].flatMap((type) => rowOperations.map(([what, act]) => [what, type, act]))
+    )('%s a %s is allowed for its own DJ', async (_what, type, act) => {
+      await takeOver();
+      await sql.unsafe(
+        `UPDATE ${SCHEMA}.flowsheet SET entry_type = $2, message = 'typed' WHERE show_id = $1 AND track_title = 'Cosoco'`,
+        [oldShowId, type]
+      );
+      const before = await rowsOf(oldShowId);
+
+      expect((await act(global.access_token, await rowOfType(type))).status).toBe(200);
+      expect(await rowsOf(oldShowId)).not.toEqual(before);
+    });
+  });
+
+  describe('how far an entry can be moved', () => {
+    const order = async () => (await rowsOf(oldShowId)).map(label);
+    const START = ['show_start', 'dj_join'];
+    const END = ['dj_leave', 'show_end'];
+
+    // Six rows: show_start 1, dj_join 2, la paradoja 3, Cosoco 4, dj_leave 5, show_end 6.
+    test.each([
+      ['the last entry', 'la paradoja', 4, 4, [...START, 'Cosoco', 'la paradoja', ...END]],
+      ['the closing dj_leave', 'la paradoja', 5, 4, [...START, 'Cosoco', 'la paradoja', ...END]],
+      ['show_end', 'la paradoja', 6, 4, [...START, 'Cosoco', 'la paradoja', ...END]],
+      ['far past show_end', 'la paradoja', 999, 4, [...START, 'Cosoco', 'la paradoja', ...END]],
+      ['past show_end, from the bottom', 'Cosoco', 999, 4, [...START, 'la paradoja', 'Cosoco', ...END]],
+      ['show_start', 'Cosoco', 1, 2, ['show_start', 'Cosoco', 'dj_join', 'la paradoja', ...END]],
+      ['above show_start', 'Cosoco', -5, 2, ['show_start', 'Cosoco', 'dj_join', 'la paradoja', ...END]],
+    ])('to the position of %s, by its own DJ', async (_where, title, to, landed, expected) => {
+      await takeOver();
+
+      const res = await move(global.access_token, (await rowByTitle(title)).id, to).expect(200);
+
+      expect(res.body.play_order).toBe(landed);
+      expect(await order()).toEqual(expected);
+      expect((await rowsOf(oldShowId)).map((r) => r.play_order)).toEqual([1, 2, 3, 4, 5, 6]);
+    });
+
+    test.each([
+      ['down', 999, ['la paradoja', 'Cosoco', 'stray']],
+      ['up', 3, ['stray', 'la paradoja', 'Cosoco']],
+    ])('%s, for an entry an unnamed add left below show_end', async (_way, to, songs) => {
+      await takeOver();
+      await sql.unsafe(
+        `INSERT INTO ${SCHEMA}.flowsheet (show_id, entry_type, track_title, play_order) VALUES ($1, 'track', 'stray', 7)`,
+        [oldShowId]
+      );
+
+      await move(global.access_token, (await rowByTitle('stray')).id, to).expect(200);
+
+      expect(await order()).toEqual([...START, ...songs, ...END]);
+    });
+
+    test('a co-host who left mid-show is no limit', async () => {
+      await openOldShow();
+      await fls_util.leave_show(global.secondary_dj_id, global.secondary_access_token);
+      await post(global.access_token, track('Eras')).expect(201);
+      await fls_util.leave_show(global.primary_dj_id, global.access_token);
+
+      await move(global.access_token, (await rowByTitle('la paradoja')).id, 999).expect(200);
+
+      expect(await order()).toEqual([...START, 'Cosoco', 'dj_leave', 'Eras', 'la paradoja', 'show_end']);
+    });
+
+    test.each([
+      ['a manager, on an ended show', takeOver, () => MANAGER, 6],
+      ['a DJ, on their open show', openOldShow, () => global.access_token, 4],
+    ])('is as unlimited as before for %s', async (_who, arrange, auth, last) => {
+      await arrange();
+      const { id } = await rowByTitle('la paradoja');
+
+      await move(auth(), id, last).expect(200);
+      expect((await order()).at(-1)).toBe('la paradoja');
+      await move(auth(), id, 1).expect(200);
+      expect((await order())[0]).toBe('la paradoja');
+    });
+  });
+
   describe('racing the sign-off', () => {
-    /** Holds the rows `query` locks until the returned function is called. */
+    let held = [];
+    /** Holds the rows `query` locks until the returned function is called, or the test is over. */
     const hold = async (query, params) => {
       const conn = await sql.reserve();
       await conn.unsafe('BEGIN');
       await conn.unsafe(query, params);
-      return async () => {
-        await conn.unsafe('COMMIT');
-        conn.release();
+      const release = async () => {
+        if (held.includes(release)) {
+          held = held.filter((other) => other !== release);
+          await conn.unsafe('COMMIT');
+          conn.release();
+        }
       };
+      held.push(release);
+      return release;
     };
+    // A test that fails while it holds a row must not block the cleanup, or the next test.
+    afterEach(() => Promise.all(held.map((release) => release())));
+
     const holdShow = () => hold(`SELECT 1 FROM ${SCHEMA}.shows WHERE id = $1 FOR UPDATE`, [oldShowId]);
     /** `endShow` deactivates each membership after the claim, so this stops it on that DJ, before `show_end`. */
     const holdMembership = (djId) =>
@@ -393,6 +505,15 @@ describe('finishing a show after it ends (BS#2701)', () => {
         const [{ n }] = await sql`
           SELECT count(*)::int AS n FROM pg_stat_activity
           WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0`;
+        return n === sessions;
+      });
+    /** The sign-off is past the memberships and queued for the show row, as one of `sessions` blocked ones. */
+    const untilSignOffWaitsForShow = (sessions) =>
+      until('the sign-off waits for the show row', async () => {
+        const [{ n }] = await sql`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0
+            AND query NOT ILIKE ${'%show_djs%'}`;
         return n === sessions;
       });
 
@@ -480,13 +601,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
         // The add queues on the show row first, then the sign-off runs on into its markers and queues behind it.
         await untilBlocked(2);
         await releaseMembership();
-        await until('the sign-off waits for the show row', async () => {
-          const [{ n }] = await sql`
-            SELECT count(*)::int AS n FROM pg_stat_activity
-            WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0
-              AND query NOT ILIKE ${'%show_djs%'}`;
-          return n === 2;
-        });
+        await untilSignOffWaitsForShow(2);
         await releaseShow();
 
         expect((await adding).status).toBe(201);
@@ -512,6 +627,98 @@ describe('finishing a show after it ends (BS#2701)', () => {
         await expectSongsBeforeMarkers(['just in time'], markers);
       }
     );
+
+    describe('a reorder', () => {
+      const moveToBottom = async (title) =>
+        move(global.access_token, (await rowByTitle(title)).id, 999).then((res) => res);
+      const holdEntry = (title) =>
+        hold(`SELECT 1 FROM ${SCHEMA}.flowsheet WHERE show_id = $1 AND track_title = $2 FOR UPDATE`, [
+          oldShowId,
+          title,
+        ]);
+
+      test('that starts during a late add goes below the new entry', async () => {
+        await takeOver();
+        // Stops the add inside its transaction, holding the show row.
+        const release = await hold(
+          `SELECT 1 FROM ${SCHEMA}.flowsheet WHERE show_id = $1 AND entry_type = 'show_end' FOR UPDATE`,
+          [oldShowId]
+        );
+        const adding = addNamed('late one');
+        await untilBlocked(1);
+        const moving = moveToBottom('la paradoja');
+        await untilBlocked(2);
+        await release();
+
+        expect([(await adding).status, (await moving).status]).toEqual([201, 200]);
+        const rows = await rowsOf(oldShowId);
+        expect(rows.map(label).slice(2)).toEqual(['Cosoco', 'late one', 'la paradoja', 'dj_leave', 'show_end']);
+        expect(rows.map((r) => r.play_order)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      });
+
+      test('that a late add overtakes stays above the new entry', async () => {
+        await takeOver();
+        const release = await holdEntry('la paradoja');
+        const moving = moveToBottom('la paradoja');
+        await untilBlocked(1);
+        const adding = addNamed('late one');
+        await untilBlocked(2);
+        await release();
+
+        expect([(await adding).status, (await moving).status]).toEqual([201, 200]);
+        const rows = await rowsOf(oldShowId);
+        expect(rows.map(label).slice(2)).toEqual(['Cosoco', 'la paradoja', 'late one', 'dj_leave', 'show_end']);
+        expect(rows.map((r) => r.play_order)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      });
+
+      test('of show_end by a manager makes a late add wait for the show, not for a marker, so they cannot deadlock', async () => {
+        await takeOver();
+        const { id } = (await rowsOf(oldShowId)).at(-1);
+        // Stops the reorder after it has locked show_end and before it shifts dj_leave. The add moves both.
+        const release = await holdEntry('la paradoja');
+        const moving = move(MANAGER, id, 3).then((res) => res);
+        await untilBlocked(1);
+        const adding = addNamed('late one');
+        await untilBlocked(2);
+        const waiting = await sql`
+          SELECT query FROM pg_stat_activity
+          WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0 AND query NOT ILIKE 'update%'`;
+        await release();
+
+        expect(waiting.map((w) => w.query)).toEqual([expect.stringMatching(/"shows".*for no key update/)]);
+        expect([(await adding).status, (await moving).status]).toEqual([201, 200]);
+      });
+
+      test.each(['before', 'after'])(
+        'that runs just %s the closing markers are written stays above them',
+        async (when) => {
+          await openWithCoHosts();
+          await post(global.access_token, track('Cosoco')).expect(201);
+          const releaseMembership = await holdMembership(THIRD_DJ_ID);
+          const ending = signOff['the DJ signing off']();
+          await untilBlocked(1);
+          const releaseShow = await holdShow();
+          let moving;
+          if (when === 'before') {
+            moving = moveToBottom('la paradoja');
+            await untilBlocked(2);
+            await releaseMembership();
+            await untilSignOffWaitsForShow(2);
+          } else {
+            await releaseMembership();
+            await untilSignOffWaitsForShow(1);
+            moving = moveToBottom('la paradoja');
+            await untilBlocked(2);
+          }
+          await releaseShow();
+
+          expect([(await ending).status, (await moving).status]).toEqual([200, 200]);
+          const rows = await rowsOf(oldShowId);
+          expect(rows.slice(-5).map(label)).toEqual(['Cosoco', 'la paradoja', 'dj_leave', 'dj_leave', 'show_end']);
+          expect(new Set(rows.map((r) => r.play_order)).size).toBe(rows.length);
+        }
+      );
+    });
 
     test('an add that names no show is refused as soon as the show is claimed, before any marker exists', async () => {
       await openSolo();

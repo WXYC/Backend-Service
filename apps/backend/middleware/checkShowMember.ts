@@ -9,9 +9,9 @@ const callerId = (req: Pick<Request, 'auth'>, res: Pick<Response, 'locals'>) =>
   req.auth?.id || req.auth?.sub || res.locals.decodedJWT?.id || res.locals.decodedJWT?.userId;
 
 /**
- * The caller for the show-scoped write gates (BS#3438, BS#3455, BS#2701): the DJ id (empty when none resolves, which matches no
- * member) and whether the role holds `flowsheet: manage`, the grant `requirePermissions` checks. Null under the same
- * development-only AUTH_BYPASS the middleware honors below.
+ * The caller for the show-scoped write gates (BS#3438, BS#3455, BS#2701): the DJ id (empty when none resolves, which
+ * matches no member) and whether the role holds `flowsheet: manage`, the grant `requirePermissions` checks. Null under
+ * the same development-only AUTH_BYPASS the middleware honors below.
  */
 export const rowWriteCaller = (req: Pick<Request, 'auth'>, res: Pick<Response, 'locals'>): ShowEditCaller | null =>
   isDevAuthBypass()

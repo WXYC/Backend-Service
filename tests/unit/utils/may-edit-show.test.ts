@@ -3,6 +3,7 @@
  * pure, so each case is a fake caller, a fake show and a fixed clock.
  */
 import {
+  entryEditScope,
   mayEditShow,
   showEditableUntil,
   ShowEditCaller,
@@ -26,19 +27,20 @@ const atTheLimit = ended(hoursAgo(24));
 
 const ALLOWED = { allowed: true };
 const NOT_ON_OPEN_SHOW = { allowed: false, status: 400 };
+const MARKER = { allowed: false, status: 400 };
 const CLOSED = { allowed: false, status: 403, code: 'closed_show' };
 
 describe('mayEditShow (BS#3455, BS#2701)', () => {
-  // The two scopes agree except on an ended show inside the window.
-  const table: Array<[string, ShowEditCaller, ShowEditTarget, unknown, unknown?]> = [
+  // The scopes agree except on an ended show inside the window.
+  const table: Array<[string, ShowEditCaller, ShowEditTarget, unknown, unknown?, unknown?]> = [
     ['a member of an open show', dj, openShow, ALLOWED],
     ['a co-host of an open show', coHost, openShow, ALLOWED],
     ['a non-member of an open show', stranger, openShow, NOT_ON_OPEN_SHOW],
     ['a manager who is not on an open show', manager, openShow, ALLOWED],
     ['a manager who is on an open show', { ...manager, id: 'dj-a' }, openShow, ALLOWED],
-    ['a member of a show that just ended', dj, ended(NOW), ALLOWED, CLOSED],
-    ['a co-host of a show that just ended', coHost, ended(NOW), ALLOWED, CLOSED],
-    ['a member one millisecond inside the window', dj, justInside, ALLOWED, CLOSED],
+    ['a member of a show that just ended', dj, ended(NOW), ALLOWED, CLOSED, MARKER],
+    ['a co-host of a show that just ended', coHost, ended(NOW), ALLOWED, CLOSED, MARKER],
+    ['a member one millisecond inside the window', dj, justInside, ALLOWED, CLOSED, MARKER],
     ['a member once 24 hours have passed', dj, atTheLimit, CLOSED],
     ['a non-member of a show that just ended', stranger, ended(NOW), CLOSED],
     ['a caller with no id on an ended show', nobody, ended(NOW), CLOSED],
@@ -46,9 +48,10 @@ describe('mayEditShow (BS#3455, BS#2701)', () => {
     ['a manager on a show that just ended', manager, ended(NOW), ALLOWED],
     ['a manager long after the window', manager, ended(hoursAgo(24 * 365)), ALLOWED],
   ];
-  const cases = table.flatMap(([name, caller, show, entries, details = entries]) => [
+  const cases = table.flatMap(([name, caller, show, entries, details = entries, markers = entries]) => [
     [name, 'entries', caller, show, entries] as const,
     [name, 'details', caller, show, details] as const,
+    [name, 'markers', caller, show, markers] as const,
   ]);
 
   test.each(cases)('%s, editing its %s', (_name, scope, caller, show, expected) => {
@@ -62,6 +65,22 @@ describe('mayEditShow (BS#3455, BS#2701)', () => {
     expect(mayEditShow(stranger, atTheLimit, 'entries', NOW)).toMatchObject({
       message: expect.stringContaining('you were not on it'),
     });
+  });
+});
+
+describe('entryEditScope (BS#2701)', () => {
+  test.each([
+    ['show_start', 'markers'],
+    ['show_end', 'markers'],
+    ['dj_join', 'markers'],
+    ['dj_leave', 'markers'],
+    ['track', 'entries'],
+    ['talkset', 'entries'],
+    ['breakpoint', 'entries'],
+    ['message', 'entries'],
+    ['spotlight', 'entries'],
+  ] as const)('a %s row is edited under %s', (entry_type, scope) => {
+    expect(entryEditScope(entry_type)).toBe(scope);
   });
 });
 

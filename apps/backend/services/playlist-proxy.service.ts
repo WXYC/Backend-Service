@@ -465,8 +465,9 @@ function toBaseEntry(row: RecentRow): BaseEntry {
     // making it the natural analog of tubafrenzy's chronOrderID. A row's own
     // id is an INSERTION-order key, not a chronological one: a late entry
     // takes the highest id while carrying an old `add_time` (BS#2118), so the
-    // window's ids are dealt out in play order (BS#2701). Not a reconstruction of tubafrenzy's own
-    // GLOBAL_ORDER_ID numbering (show*1000+seq), which no longer exists once
+    // window's ids are dealt out in play order (BS#2701). Not a
+    // reconstruction of tubafrenzy's own GLOBAL_ORDER_ID numbering
+    // (show*1000+seq), which no longer exists once
     // tubafrenzy is decommissioned; consumers only rely on chronOrderID for
     // ordering/dedup, not on its numeric scheme.
     //
@@ -547,9 +548,8 @@ async function fetchRecentRows(limit: number): Promise<RecentRow[]> {
 }
 
 /**
- * Assigns each row its wire sort key: the window's own ids, dealt out newest play first. While ids and play times
- * agree, which is every window without a late entry in it, that is each row's own id. See the decision record above
- * `toBaseEntry`.
+ * Assigns each row its wire sort key: the window's own ids, dealt out newest play first. Without a late entry in the
+ * window that is each row's own id. See the decision record above `toBaseEntry`.
  */
 function withChronOrderIds(rows: Omit<RecentRow, 'chronOrderID'>[]): RecentRow[] {
   const ids = rows.map((row) => row.id).sort((a, b) => b - a);
