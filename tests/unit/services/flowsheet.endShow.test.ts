@@ -330,5 +330,34 @@ describe('endShow', () => {
       expect(leaves).toEqual([5, 6, 7]);
       expect(end?.play_order).toBe(8);
     });
+
+    it('writes the closing markers on the transaction that holds the show row, never on the pool (BS#2701)', async () => {
+      // A pool query from inside an open transaction needs a second connection, which can exhaust the pool.
+      const rows = (list: unknown[]) => {
+        const chain = createMockQueryChain(list);
+        (chain as unknown as { then: (resolve: (v: unknown) => void) => void }).then = (resolve) => resolve(list);
+        return chain;
+      };
+      const trx = {
+        select: jest.fn(() => rows([{ djName: 'DJ Co-Host', max: 4 }])),
+        insert: jest.fn(() => rows([{ id: 1 }])),
+        update: jest.fn(() => rows([{ id: 42, end_time: new Date('2026-10-01T20:00:00Z') }])),
+      };
+      const poolQueries = () => db.select.mock.calls.length + db.insert.mock.calls.length + db.update.mock.calls.length;
+      const poolQueriesAround: number[] = [];
+      db.select.mockImplementation(() => rows([{ show_id: 42, dj_id: 'guest-1', active: true, djName: 'DJ A' }]));
+      db.update.mockImplementation(() => rows([{ id: 42, end_time: new Date() }]));
+      db.transaction.mockImplementationOnce(async (fn: (tx: unknown) => Promise<void>) => {
+        poolQueriesAround.push(poolQueries());
+        await fn(trx);
+        poolQueriesAround.push(poolQueries());
+      });
+
+      await endShow({ id: 42, primary_dj_id: 'host-1' } as unknown as Parameters<typeof endShow>[0]);
+
+      expect(trx.insert).toHaveBeenCalledTimes(2);
+      expect(trx.update.mock.invocationCallOrder[0]).toBeLessThan(trx.insert.mock.invocationCallOrder[0]);
+      expect(poolQueriesAround[1]).toBe(poolQueriesAround[0]);
+    });
   });
 });

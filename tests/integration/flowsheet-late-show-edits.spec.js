@@ -22,6 +22,8 @@ const HOUR_MS = 60 * 60 * 1000;
 // `flowsheet: manage` here (see flowsheet-takeover.spec.js).
 const NEXT_DJ_ID = 'test-sm-id-0000000000000000001';
 const NEXT_DJ = `Bearer ${NEXT_DJ_ID}`;
+// A second co-host, added by hand: only their membership and their handle matter.
+const THIRD_DJ_ID = 'test-md-id-0000000000000000001';
 const STRANGER = 'Bearer bs2701-never-on-any-show';
 
 const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
@@ -352,6 +354,241 @@ describe('finishing a show after it ends (BS#2701)', () => {
 
       const latest = await request.get('/flowsheet/latest').expect(200);
       expect(latest.body.show_id).toBe(liveShowId);
+    });
+  });
+
+  /**
+   * The reported moment: a DJ presses Enter while the next DJ is taking over. `endShow` claims the show in one statement
+   * and writes its closing markers in later ones, so an add can run between them. Each test stops the sign-off at a
+   * chosen point by holding a row lock from a second connection, and waits until PostgreSQL itself reports that the
+   * request is blocked, so the interleaving never depends on timing.
+   */
+  describe('racing the sign-off', () => {
+    /** Holds the rows `query` locks until the returned function is called. */
+    const hold = async (query, params) => {
+      const conn = await sql.reserve();
+      await conn.unsafe('BEGIN');
+      await conn.unsafe(query, params);
+      return async () => {
+        await conn.unsafe('COMMIT');
+        conn.release();
+      };
+    };
+    const holdShow = () => hold(`SELECT 1 FROM ${SCHEMA}.shows WHERE id = $1 FOR UPDATE`, [oldShowId]);
+    /** `endShow` deactivates each membership after the claim, so this stops it on that DJ, before `show_end`. */
+    const holdMembership = (djId) =>
+      hold(`SELECT 1 FROM ${SCHEMA}.show_djs WHERE show_id = $1 AND dj_id = $2 FOR UPDATE`, [oldShowId, djId]);
+
+    const until = async (what, check) => {
+      const deadline = Date.now() + 5000;
+      while (!(await check())) {
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out waiting until ${what}`);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const untilBlocked = (sessions) =>
+      until(`${sessions} session(s) are blocked`, async () => {
+        const [{ n }] = await sql`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0`;
+        return n === sessions;
+      });
+
+    // Both start the request at once and resolve when it answers.
+    const signOff = {
+      'the DJ signing off': () => fls_util.leave_show(global.primary_dj_id, global.access_token),
+      'the next DJ taking over': () =>
+        fls_util.join_show(NEXT_DJ_ID, NEXT_DJ, {
+          show_name: `${NAME_PREFIX}live`,
+          intent: 'takeover',
+          expected_show_id: oldShowId,
+        }),
+    };
+    const addNamed = (title) => post(global.access_token, track(title, { show_id: oldShowId })).then((res) => res);
+
+    const openSolo = async () => {
+      oldShowId = await startShow(global.primary_dj_id, global.access_token, 'old');
+      await post(global.access_token, track('la paradoja')).expect(201);
+    };
+    // Two co-hosts: holding the second one's membership stops the sign-off after the first one's turn.
+    const openWithCoHosts = async () => {
+      await openSolo();
+      await fls_util.join_show(global.secondary_dj_id, global.secondary_access_token, { intent: 'join' });
+      await sql.unsafe(`INSERT INTO ${SCHEMA}.show_djs (show_id, dj_id, active) VALUES ($1, $2, true)`, [
+        oldShowId,
+        THIRD_DJ_ID,
+      ]);
+    };
+
+    const expectSongsBeforeMarkers = async (songs, markers) => {
+      const byPlayOrder = await rowsOf(oldShowId);
+      const byAddTime = await sql.unsafe(`SELECT * FROM ${SCHEMA}.flowsheet WHERE show_id = $1 ORDER BY add_time, id`, [
+        oldShowId,
+      ]);
+      const tail = [...songs, ...markers];
+      expect(byPlayOrder.slice(-tail.length).map(label)).toEqual(tail);
+      expect(byAddTime.slice(-tail.length).map(label)).toEqual(tail);
+      expect(new Set(byPlayOrder.map((r) => r.play_order)).size).toBe(byPlayOrder.length);
+      const [{ agree }] = await sql.unsafe(
+        `SELECT bool_and(f.add_time = s.end_time) AS agree FROM ${SCHEMA}.flowsheet f JOIN ${SCHEMA}.shows s ON s.id = f.show_id
+         WHERE s.id = $1 AND f.entry_type IN ('show_end', 'dj_leave')`,
+        [oldShowId]
+      );
+      expect(agree).toBe(true);
+    };
+
+    const shapes = [
+      ['a show with co-hosts', openWithCoHosts, () => THIRD_DJ_ID, ['dj_leave', 'dj_leave', 'show_end']],
+      ['a show with one DJ', openSolo, () => global.primary_dj_id, ['show_end']],
+    ];
+    const cases = Object.keys(signOff).flatMap((who) => shapes.map((shape) => [who, ...shape]));
+
+    test.each(cases)(
+      'an add between the claim and the markers, with %s on %s',
+      async (who, _shape, open, heldDj, markers) => {
+        await open();
+        const release = await holdMembership(heldDj());
+        const ending = signOff[who]();
+        let added;
+        try {
+          await untilBlocked(1);
+          added = await addNamed('late one');
+        } finally {
+          await release();
+        }
+
+        expect(added.status).toBe(201);
+        expect((await ending).status).toBe(200);
+        await expectSongsBeforeMarkers(['late one'], markers);
+        // And one more, now that the markers exist.
+        expect((await addNamed('late two')).status).toBe(201);
+        await expectSongsBeforeMarkers(['late one', 'late two'], markers);
+      }
+    );
+
+    test.each(cases)(
+      'an add that commits while the markers are being written, with %s on %s',
+      async (who, _shape, open, heldDj, markers) => {
+        await open();
+        const releaseMembership = await holdMembership(heldDj());
+        const ending = signOff[who]();
+        await untilBlocked(1);
+        const releaseShow = await holdShow();
+        const adding = addNamed('late one');
+        // The add queues on the show row first, then the sign-off runs on into its markers and queues behind it.
+        await untilBlocked(2);
+        await releaseMembership();
+        await until('the sign-off waits for the show row', async () => {
+          const [{ n }] = await sql`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0
+              AND query NOT ILIKE ${'%show_djs%'}`;
+          return n === 2;
+        });
+        await releaseShow();
+
+        expect((await adding).status).toBe(201);
+        expect((await ending).status).toBe(200);
+        await expectSongsBeforeMarkers(['late one'], markers);
+      }
+    );
+
+    test.each(cases)(
+      'an add that commits just before the claim, with %s on %s',
+      async (who, _shape, open, _heldDj, markers) => {
+        await open();
+        const releaseShow = await holdShow();
+        const adding = addNamed('just in time');
+        await untilBlocked(1);
+        // A takeover has already read the last entry's time by the time it queues here, and cannot see this one.
+        const ending = signOff[who]();
+        await untilBlocked(2);
+        await releaseShow();
+
+        expect((await adding).status).toBe(201);
+        expect((await ending).status).toBe(200);
+        await expectSongsBeforeMarkers(['just in time'], markers);
+      }
+    );
+
+    test('an add that names no show is refused as soon as the show is claimed, before any marker exists', async () => {
+      await openSolo();
+      const release = await holdMembership(global.primary_dj_id);
+      const ending = signOff['the DJ signing off']();
+      try {
+        await untilBlocked(1);
+        await post(global.access_token, track('unnamed')).expect(400);
+      } finally {
+        await release();
+      }
+
+      expect((await ending).status).toBe(200);
+      await expectSongsBeforeMarkers(['la paradoja'], ['show_end']);
+    });
+
+    test('a late add in progress does not hold up an insert that already passed its open-show check', async () => {
+      await takeOver();
+      // Stops the late add inside its transaction, after it has taken the show row.
+      const release = await hold(
+        `SELECT 1 FROM ${SCHEMA}.flowsheet WHERE show_id = $1 AND entry_type = 'show_end' FOR UPDATE`,
+        [oldShowId]
+      );
+      const adding = addNamed('late one');
+      try {
+        await untilBlocked(1);
+        await sql.begin(async (tx) => {
+          await tx`SET LOCAL lock_timeout = '1s'`;
+          await tx.unsafe(
+            `INSERT INTO ${SCHEMA}.flowsheet (show_id, entry_type, play_order, message) VALUES ($1, 'message', 99, 'plain')`,
+            [oldShowId]
+          );
+        });
+      } finally {
+        await release();
+      }
+
+      expect((await adding).status).toBe(201);
+    });
+
+    test('a sign-off that fails at its last marker leaves the show closed, nobody active, and no stray marker', async () => {
+      await openWithCoHosts();
+      await sql.unsafe(`
+        CREATE FUNCTION ${SCHEMA}.bs2701_fail() RETURNS trigger LANGUAGE plpgsql AS
+          $f$ BEGIN RAISE EXCEPTION 'bs2701 probe'; END $f$;
+        CREATE TRIGGER bs2701_fail BEFORE INSERT ON ${SCHEMA}.flowsheet FOR EACH ROW
+          WHEN (NEW.entry_type = 'show_end' AND NEW.show_id = ${Number(oldShowId)}) EXECUTE FUNCTION ${SCHEMA}.bs2701_fail();`);
+      try {
+        await request
+          .post('/flowsheet/end')
+          .set('Authorization', global.access_token)
+          .send({ dj_id: global.primary_dj_id })
+          .expect(500);
+      } finally {
+        await sql.unsafe(`DROP FUNCTION ${SCHEMA}.bs2701_fail() CASCADE`);
+      }
+
+      const [state] = await sql.unsafe(
+        `SELECT end_time IS NOT NULL AS ended,
+                (SELECT count(*)::int FROM ${SCHEMA}.show_djs WHERE show_id = s.id AND active) AS active,
+                (SELECT count(*)::int FROM ${SCHEMA}.flowsheet WHERE show_id = s.id AND entry_type = 'dj_leave') AS leaves
+         FROM ${SCHEMA}.shows s WHERE id = $1`,
+        [oldShowId]
+      );
+      expect(state).toEqual({ ended: true, active: 0, leaves: 0 });
+      expect((await addNamed('late one')).status).toBe(201);
+    });
+
+    test('of two sign-offs at once, one closes the show and the other gets a 400 and writes no marker', async () => {
+      await openSolo();
+      const release = await holdShow();
+      const both = [signOff['the DJ signing off'](), signOff['the DJ signing off']()];
+      await untilBlocked(2);
+      await release();
+
+      expect((await Promise.all(both)).map((r) => r.status).sort()).toEqual([200, 400]);
+      expect((await rowsOf(oldShowId)).filter((r) => r.entry_type === 'show_end')).toHaveLength(1);
     });
   });
 
