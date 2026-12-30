@@ -64,7 +64,7 @@ const withTimeLimit = <T>(read: (tx: Transaction) => Promise<T>): Promise<T> =>
  * `word`, whether the word correction found it. The three lists are NULL when empty.
  *
  * @param q The typed text, bound.
- * @param limit Maximum records.
+ * @param limit Maximum records of each correction, so `records` holds at most twice as many.
  * @param filter What a record must meet, on `library` alone.
  */
 export function songTitleTypoStatement(q: string, limit: number, filter: SQL): SQL {
@@ -145,11 +145,10 @@ export function songTitleTypoStatement(q: string, limit: number, filter: SQL): S
       ORDER BY pos LIMIT ${limit}
     ),
     ranked AS (
-      SELECT id, grp, pos FROM (
-        SELECT id, 0 AS grp, pos FROM by_word
-        UNION ALL
-        SELECT f.id, 1, f.pos FROM by_title f WHERE NOT EXISTS (SELECT 1 FROM by_word s WHERE s.id = f.id)
-      ) AS both_steps ORDER BY grp, pos LIMIT ${limit}
+      -- No limit on the two together: every record either found is scored before the page is cut.
+      SELECT id, 0 AS grp, pos FROM by_word
+      UNION ALL
+      SELECT f.id, 1, f.pos FROM by_title f WHERE NOT EXISTS (SELECT 1 FROM by_word s WHERE s.id = f.id)
     )
     SELECT (SELECT need FROM gate) AS word_ran,
            (SELECT json_agg(title ORDER BY score DESC, records DESC, title) FROM fix_title) AS titles,
@@ -179,7 +178,8 @@ export type SongTitleCorrection = {
  * Correct `q` against song titles and return the records that hold the corrections: those of the word correction
  * first, then those of the title correction.
  *
- * @param limit Maximum records.
+ * @param limit Maximum records of each correction. The two are not cut together: `rankByCloseness` scores them all, at
+ * most twice `limit`, and cuts the merged list.
  * @param ranked The record filter applied ahead of the limit, on `library` alone (see `recordFilter`).
  * @param shown The same filter for the rows read, on `library` and its `rotation` rows (see `fallbackFilter`).
  */
