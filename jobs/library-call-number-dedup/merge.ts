@@ -101,6 +101,12 @@ export interface FkTarget {
    * richer should extend this deliberately rather than smuggle in raw SQL.
    */
   uniqueWhenNull?: string;
+  /**
+   * Repointed like any other site, but left out of {@link countReferences}: a
+   * list with a row per song title would outweigh plays when the survivor is
+   * chosen, and say only which copy has the longer tracklist.
+   */
+  uncounted?: boolean;
 }
 
 export const FK_TARGETS: readonly FkTarget[] = [
@@ -170,9 +176,9 @@ export const FK_TARGETS: readonly FkTarget[] = [
   { table: 'library_track_index', column: 'library_id', uniqueKey: ['library_id'] },
   { table: 'library_track_data', column: 'library_id', uniqueKey: ['library_id'] },
   // BS#3989. Derived from the record and the two tables above, and rebuilt by
-  // the same writer; both ON DELETE cascade.
-  { table: 'library_song_title_record', column: 'library_id', uniqueKey: ['library_id', 'title'] },
-  { table: 'library_search_text', column: 'library_id', uniqueKey: ['library_id'] },
+  // the same writer; both ON DELETE cascade. Neither is counted as a reference.
+  { table: 'library_song_title_record', column: 'library_id', uniqueKey: ['library_id', 'title'], uncounted: true },
+  { table: 'library_search_text', column: 'library_id', uniqueKey: ['library_id'], uncounted: true },
   // BS#2794. `intake_items` is the first table with TWO FKs into `library`, and
   // their delete rules differ (`album_id` cascades, `cited_album_id` sets
   // null), so they are separate entries. Neither column is unique, so a repoint
@@ -275,13 +281,13 @@ export const findCollisionSlots = async (): Promise<CollisionSlot[]> => {
   return [...slots.values()];
 };
 
-/** Total inbound references per library id, summed across every FK site. */
+/** Total inbound references per library id, summed across every FK site not marked `uncounted`. */
 export const countReferences = async (ids: readonly number[]): Promise<Map<number, number>> => {
   const totals = new Map<number, number>();
   if (ids.length === 0) return totals;
   const idList = intArrayLiteral([...ids]);
 
-  for (const target of FK_TARGETS) {
+  for (const target of FK_TARGETS.filter(({ uncounted }) => !uncounted)) {
     const t = qualified(target.table);
     const col = ident(target.column);
     const res = (await db.execute(sql`
@@ -673,7 +679,8 @@ export const previewCollisionDeletes = async (
  * Dry-run counterpart to `mergeSlot`: how many FK rows it would touch. Read
  * straight off the counts `findCollisionSlots` already attached to each member
  * — re-querying here would reintroduce the per-row shape that batching exists
- * to avoid, for a number already in hand.
+ * to avoid, for a number already in hand. So it leaves out the `uncounted`
+ * sites' rows.
  */
 export const previewSlot = (plan: Extract<SlotPlan, { kind: 'merge' }>): number =>
   plan.slot.members.filter((m) => plan.loserIds.includes(m.id)).reduce((a, m) => a + m.refs, 0);
