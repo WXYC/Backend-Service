@@ -28,6 +28,7 @@ jest.mock('../../../apps/backend/utils/serverEvents', () => ({
 
 import { addEntry } from '../../../apps/backend/controllers/flowsheet.controller';
 import WxycError from '../../../apps/backend/utils/error';
+import { nearestStationHour } from '../../../apps/backend/utils/breakpoint-generator';
 
 const TRACK = { artist_name: 'Juana Molina', album_title: 'DOGA', track_title: 'la paradoja', record_label: 'Sonamos' };
 const BREAKPOINT = { message: '2:00 PM Breakpoint', entry_type: 'breakpoint' };
@@ -45,8 +46,8 @@ describe('addEntry with show_id (BS#2701)', () => {
   beforeEach(() => {
     jest.resetAllMocks();
     service.getLatestShow.mockResolvedValue(show);
-    service.authorizeNamedShow.mockResolvedValue({ show, late: false });
-    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late: false });
+    service.authorizeNamedShow.mockResolvedValue(show);
+    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late: false, filled: 0 });
     service.addTrack.mockResolvedValue(row);
     service.addHourlyBreakpoint.mockResolvedValue({ entry: row, created: true });
     service.fillMissingHourlyBreakpoints.mockResolvedValue(0);
@@ -78,7 +79,8 @@ describe('addEntry with show_id (BS#2701)', () => {
     expect(service.authorizeNamedShow).toHaveBeenCalledWith({ show_id: 5 }, caller);
     expect(service.addEntryToNamedShow).toHaveBeenCalledWith(
       expect.objectContaining({ show_id: 5, track_title: 'la paradoja' }),
-      caller
+      caller,
+      { show, now: expect.any(Date), callerMarksCurrentHour: false }
     );
     expect(service.getLatestShow).not.toHaveBeenCalled();
     expect(service.addTrack).not.toHaveBeenCalled();
@@ -94,25 +96,47 @@ describe('addEntry with show_id (BS#2701)', () => {
     expect(service.authorizeNamedShow).toHaveBeenCalledWith({ show_id: 5, entry_type }, expect.anything());
   });
 
+  // The show can end after the authorization, so only the write says whether the entry is late and what it filled.
   test.each([
-    ['late: no hourly fill, and one late-add refetch', true, 0, ['late-add']],
-    ['on the open show: the usual fill, and no refetch for a track', false, 1, []],
-  ])('%s', async (_name, late, fills, pushed) => {
-    service.authorizeNamedShow.mockResolvedValue({ show, late });
-    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late });
+    ['a late entry', { late: true }, ['late-add']],
+    ['a track on the open show', {}, []],
+    ['a track, after missed hours', { filled: 2 }, ['hourly-fill']],
+    ['a marker row, after missed hours', { filled: 2, entry: { ...row, entry_type: 'talkset' } }, ['marker-add']],
+    ['an hour already marked, after missed hours', { filled: 1, created: false }, ['hourly-fill']],
+    ['an hour already marked', { created: false }, []],
+  ])('%s is announced by what the write committed, and nothing is filled outside it', async (_name, result, pushed) => {
+    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late: false, filled: 0, ...result });
 
     await send({ ...TRACK, show_id: 5 });
 
-    expect(service.fillMissingHourlyBreakpoints).toHaveBeenCalledTimes(fills);
+    expect(service.fillMissingHourlyBreakpoints).not.toHaveBeenCalled();
     expect(sources()).toEqual(pushed);
   });
 
-  test('a show that ends between the check and the write is reported by the write', async () => {
-    service.addEntryToNamedShow.mockResolvedValue({ entry: row, created: true, late: true });
+  test('the write fills up to the same instant the breakpoint row is stamped from (BS#2567)', async () => {
+    await send({ ...BREAKPOINT, show_id: 5 });
 
-    await send({ ...TRACK, show_id: 5 });
+    const [entry, , fill] = service.addEntryToNamedShow.mock.calls[0] as [
+      { radio_hour: Date },
+      unknown,
+      { now: Date; callerMarksCurrentHour: boolean },
+    ];
+    expect(fill.callerMarksCurrentHour).toBe(true);
+    expect(entry.radio_hour).toEqual(nearestStationHour(fill.now));
+  });
 
-    expect(sources()).toEqual(['late-add']);
+  test.each([
+    ['refused by the write', TRACK, new WxycError('no', 400)],
+    ['refused for a missing field', { artist_name: 'Juana Molina' }, undefined],
+  ])('an add %s sends no refetch, because its markers never committed', async (_name, body, refusal) => {
+    if (refusal) {
+      service.addEntryToNamedShow.mockRejectedValue(refusal);
+    }
+
+    await expect(send({ ...body, show_id: 5 })).rejects.toMatchObject({ statusCode: 400 });
+
+    expect(service.fillMissingHourlyBreakpoints).not.toHaveBeenCalled();
+    expect(mockBroadcast).not.toHaveBeenCalled();
   });
 
   test('a refusal comes before the hourly fill and any write', async () => {

@@ -512,7 +512,10 @@ describe('finishing a show after it ends (BS#2701)', () => {
 
   describe('racing the sign-off', () => {
     let held = [];
-    /** Holds the rows `query` locks until the returned function is called, or the test is over. */
+    /**
+     * Holds the rows `query` locks until the returned function is called, or the test is over. Its `query` runs more on
+     * the same connection.
+     */
     const hold = async (query, params) => {
       const conn = await sql.reserve();
       await conn.unsafe('BEGIN');
@@ -524,6 +527,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
           conn.release();
         }
       };
+      release.query = (text, values) => conn.unsafe(text, values);
       held.push(release);
       return release;
     };
@@ -764,6 +768,95 @@ describe('finishing a show after it ends (BS#2701)', () => {
       );
     });
 
+    describe('the hourly fill of an add that names the show', () => {
+      const HOURS = 2;
+      const openWithMissedHours = async () => {
+        await openSolo();
+        await ageOldShow(HOURS);
+      };
+      const endOf = async () =>
+        (await sql.unsafe(`SELECT end_time::text FROM ${SCHEMA}.shows WHERE id = $1`, [oldShowId]))[0].end_time;
+      const holdUsers = () => hold('LOCK TABLE auth_user IN ACCESS EXCLUSIVE MODE', []);
+
+      test.each([
+        ['with nobody signed on after', false],
+        ['with the next show live', true],
+      ])('is not written when the show ends after the first check, %s', async (_next, succeeded) => {
+        await openWithMissedHours();
+        // The add reads the user table to check the caller, and next to name the DJ. The second lock is queued behind
+        // the first read, so the add stops at the next one: authorized on an open show, with nothing written.
+        const releaseCheck = await holdUsers();
+        const adding = addNamed('late one');
+        await untilBlocked(1);
+        const holdingNaming = holdUsers();
+        await untilBlocked(2);
+        await releaseCheck();
+        const releaseNaming = await holdingNaming;
+        await untilBlocked(1);
+        // What a sign-off commits, and a sign-on. Through the API they would wait for the user table too.
+        await releaseNaming.query(
+          `WITH ended AS (UPDATE ${SCHEMA}.shows SET end_time = date_trunc('milliseconds', clock_timestamp()) WHERE id = $1 RETURNING end_time)
+           INSERT INTO ${SCHEMA}.flowsheet (show_id, entry_type, message, add_time, play_order)
+           SELECT $1, 'show_end', 'End of Show', end_time, 3 FROM ended`,
+          [oldShowId]
+        );
+        if (succeeded) {
+          [{ id: liveShowId }] = await releaseNaming.query(
+            `INSERT INTO ${SCHEMA}.shows (show_name, start_time) VALUES ($1, clock_timestamp()) RETURNING id`,
+            [`${NAME_PREFIX}live`]
+          );
+        }
+        const [{ end_time: ended }] = await releaseNaming.query(
+          `SELECT end_time::text FROM ${SCHEMA}.shows WHERE id = $1`,
+          [oldShowId]
+        );
+        await releaseNaming();
+
+        expect((await adding).status).toBe(201);
+        await expectSongsBeforeMarkers(['show_start', 'la paradoja', 'late one'], ['show_end']);
+        expect(await rowsOf(oldShowId)).toHaveLength(4);
+        expect(await endOf()).toBe(ended);
+      });
+
+      test.each([
+        ['a track', track('named'), 0],
+        ['a breakpoint', { message: 'typed Breakpoint', entry_type: 'breakpoint' }, 1],
+      ])('comes before %s on an open show, one marker per missed hour', async (_what, body, own) => {
+        await openWithMissedHours();
+
+        const res = await post(global.access_token, { ...body, show_id: oldShowId }).expect(201);
+
+        const rows = await rowsOf(oldShowId);
+        expect(rows.at(-1).id).toBe(res.body.id);
+        expect(rows.map((r) => r.play_order)).toEqual(rows.map((_, index) => index + 1));
+        const hours = rows.filter((r) => r.entry_type === 'breakpoint').map((r) => new Date(r.radio_hour).getTime());
+        // One either way: the run can cross an hour, and a breakpoint names the nearest hour, not the last one.
+        expect(Math.abs(hours.length - HOURS - own)).toBeLessThanOrEqual(1);
+        expect(hours).toEqual(hours.map((_, index) => hours[0] + index * HOUR_MS));
+        const byAddTime = await sql.unsafe(
+          `SELECT id FROM ${SCHEMA}.flowsheet WHERE show_id = $1 ORDER BY add_time, id`,
+          [oldShowId]
+        );
+        expect(byAddTime.map((r) => r.id)).toEqual(rows.map((r) => r.id));
+      });
+
+      test('costs the DJ nothing when it fails', async () => {
+        await openWithMissedHours();
+        await sql.unsafe(`
+          CREATE FUNCTION ${SCHEMA}.bs2701_fail() RETURNS trigger LANGUAGE plpgsql AS
+            $f$ BEGIN RAISE EXCEPTION 'bs2701 probe'; END $f$;
+          CREATE TRIGGER bs2701_fail BEFORE INSERT ON ${SCHEMA}.flowsheet FOR EACH ROW
+            WHEN (NEW.entry_type = 'breakpoint' AND NEW.show_id = ${Number(oldShowId)}) EXECUTE FUNCTION ${SCHEMA}.bs2701_fail();`);
+        try {
+          expect((await addNamed('named')).status).toBe(201);
+        } finally {
+          await sql.unsafe(`DROP FUNCTION ${SCHEMA}.bs2701_fail() CASCADE`);
+        }
+
+        expect((await rowsOf(oldShowId)).map(label)).toEqual(['show_start', 'la paradoja', 'named']);
+      });
+    });
+
     test('a marker is refused when the show ends after the add was first checked', async () => {
       await openSolo();
       const before = await rowsOf(oldShowId);
@@ -873,6 +966,7 @@ describe('finishing a show after it ends (BS#2701)', () => {
       ['named by entry_type', { message: 'top of the hour', entry_type: 'breakpoint' }],
       ['inferred from the message', { message: '2:00 PM Breakpoint' }],
       ['on a track-shaped body', track('x', { entry_type: 'breakpoint' })],
+      ['with its type in an array', { message: 'typed', entry_type: ['breakpoint'] }],
     ])('a breakpoint %s is refused with a 400, for a DJ and a manager', async (_how, body) => {
       await takeOver();
       const before = await rowsOf(oldShowId);

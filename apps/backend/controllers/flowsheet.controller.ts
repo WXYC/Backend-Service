@@ -804,12 +804,12 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
     spotlight = { role: validateSpotlightRole(body.spotlight_role), name: validateSpotlightName(body.spotlight_name) };
     assertNoTrackFields(body);
   }
-  // BS#2701: the caller may name the show. Refusals come before any write, the hourly fill included.
+  // BS#2701: the caller may name the show. Whether it is still on the air is settled by the write, under a lock.
   const namedShowId = parseInt4BodyId(body.show_id, 'show_id');
   const named = namedShowId === undefined ? undefined : { show_id: namedShowId, caller: rowWriteCaller(req, res) };
-  const { show, late } = named
+  const show = named
     ? await flowsheet_service.authorizeNamedShow({ show_id: named.show_id, entry_type: body.entry_type }, named.caller)
-    : { show: await openShowOrRefuse(), late: false };
+    : await openShowOrRefuse();
 
   // Resolved once per request and denormalized onto every new flowsheet row
   // (step 5b.2). Mirrors the search service's DJ_NAME_EXPR so the search hot
@@ -840,8 +840,9 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
   // cannot turn a DB blip on an annotation into a DJ who can't log a play.
   // The count feeds the track path's refetch below (BS#2621); the swallow
   // path reports 0, so a failed fill never broadcasts.
-  // Never for a late entry (BS#2701): the hours since that show ended belong to whoever is on the air.
-  const filledBreakpoints = late
+  // An add that names its show fills inside its own transaction instead, and `insertAndRespond` sets the count then
+  // (BS#2701): from out here the show can end before the fill runs, and the markers land after its sign-off.
+  let filledBreakpoints = named
     ? 0
     : await flowsheet_service.fillMissingHourlyBreakpoints(show, dj_name, { now, callerMarksCurrentHour });
 
@@ -859,6 +860,10 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
    * sit invisible to every connected client until its reconciliation poll. A
    * refusal never also reaches a success emit, so at most one refetch still
    * leaves the request either way.
+   *
+   * An add that names its show is the exception (BS#2701): its fill commits
+   * with the row or not at all, so a refusal leaves the count at 0 and sends
+   * nothing.
    */
   const pushRefetchForCommittedFill = (): void => {
     if (filledBreakpoints > 0) broadcastFlowsheetRefetch('hourly-fill');
@@ -895,16 +900,21 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
 
   /**
    * Writes the row, tells live clients, and answers. An unnamed add keeps the plain insert it always had; a named one
-   * is authorized again inside its own transaction, which also settles whether it is late: the show may have ended
-   * since the check above.
+   * is authorized again inside its own transaction, which also settles whether it is late and fills the missed hours:
+   * the show may have ended since the check above.
    *
    * A late row gets a refetch whatever its type. It belongs in the middle of the feed, and the CDC insert bridge does
    * not announce it (`isPlacedInThePast`), because clients put an announced row at the top as the newest song.
    */
   const insertAndRespond = async (fsEntry: NewFSEntry): Promise<void> => {
     const result = named
-      ? await flowsheet_service.addEntryToNamedShow({ ...fsEntry, show_id: named.show_id }, named.caller)
-      : { ...(await insertIntoOpenShow(fsEntry)), late: false };
+      ? await flowsheet_service.addEntryToNamedShow({ ...fsEntry, show_id: named.show_id }, named.caller, {
+          show,
+          now,
+          callerMarksCurrentHour,
+        })
+      : { ...(await insertIntoOpenShow(fsEntry)), late: false, filled: filledBreakpoints };
+    filledBreakpoints = result.filled;
     if (result.late) {
       broadcastFlowsheetRefetch('late-add');
     } else if (result.created) {
