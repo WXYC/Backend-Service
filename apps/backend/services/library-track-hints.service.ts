@@ -29,6 +29,13 @@ const ONLY_LETTERS = /^\p{L}+$/u;
 // Composed first: a decomposed accent is a combining mark, not a letter.
 const needsGap = (words: string[]): boolean => words.some((word) => !ONLY_LETTERS.test(word.normalize('NFC')));
 
+/** Bound values, comma separated, for an `IN` list or an array. */
+const valuesOf = (values: (number | string)[]): SQL =>
+  sql.join(
+    values.map((value) => sql`${value}`),
+    sql`, `
+  );
+
 /** A position with its numbers padded to one width, so that they compare as numbers: A2 before A10. */
 const positionKey = (position: SQL): SQL =>
   sql`regexp_replace(regexp_replace(${position}, '([0-9]+)', '000000000\\1', 'g'), '0*([0-9]{10})', '\\1', 'g') COLLATE "C"`;
@@ -108,8 +115,7 @@ export function trackTexts(tracks: SQL | Column, words: string[], mayHold: SQL, 
  * @returns Hints by record id, with no entry for a record that has none.
  */
 export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<Map<number, TrackMatchHint[]>> {
-  const hints = new Map<number, TrackMatchHint[]>();
-  if (ids.length === 0 || terms.length === 0) return hints;
+  if (ids.length === 0 || terms.length === 0) return new Map();
 
   const holds = ({ query }: HintTerm) => sql`doc @@ ${query}`;
   const held = sql.join(
@@ -159,19 +165,24 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
       ORDER BY ${best}
       LIMIT ${MAX_TRACK_HINTS}
     ) AS hint
-    WHERE ${library_track_data.library_id} IN (${sql.join(
-      ids.map((id) => sql`${id}`),
-      sql`, `
-    )})
+    WHERE ${library_track_data.library_id} IN (${valuesOf(ids)})
     ORDER BY ${library_track_data.library_id}, ${best}
-  `)) as unknown as {
-    id: number;
-    source: string;
-    title: string;
-    position: string | null;
-    artist_credit: string | null;
-  }[];
+  `)) as unknown as HintRow[];
 
+  return hintsByRecord(rows);
+}
+
+type HintRow = {
+  id: number;
+  source: string;
+  title: string;
+  position: string | null;
+  artist_credit: string | null;
+};
+
+/** Hint rows, in their order, by record id. */
+function hintsByRecord(rows: HintRow[]): Map<number, TrackMatchHint[]> {
+  const hints = new Map<number, TrackMatchHint[]>();
   for (const { id, source, title, position, artist_credit } of rows) {
     const found = hints.get(id) ?? [];
     hints.set(id, found);
@@ -179,4 +190,80 @@ export async function readTrackHints(ids: number[], terms: HintTerm[]): Promise<
     found.push({ title, position, artist_credit, source: source === 'compilation' ? 'cta' : 'discogs_release' });
   }
   return hints;
+}
+
+/**
+ * The songs that a record found through a corrected song title was found through, at most {@link MAX_TRACK_HINTS} a
+ * record. For a record of the word correction they are the tracks whose title and credits hold every word of the
+ * corrected query; for one of the title correction, the tracks with one of the corrected titles, closest title first.
+ * Tracks with one title and credit give one hint. One read of `library_track_data`, for the records asked about only.
+ *
+ * @param wordIds Records the word correction found.
+ * @param titleIds Records the title correction found.
+ * @param titles The corrected titles, folded, closest first.
+ * @param alternatives One `tsquery` group for each typed word, such as `blue` or `nile | nil` or `zz:*`.
+ * @returns Hints by record id, with no entry for a record that has none.
+ */
+export async function readCorrectedSongHints({
+  wordIds,
+  titleIds,
+  titles,
+  alternatives,
+}: {
+  wordIds: number[];
+  titleIds: number[];
+  titles: string[];
+  alternatives: string[];
+}): Promise<Map<number, TrackMatchHint[]>> {
+  if (wordIds.length === 0 && titleIds.length === 0) return new Map();
+
+  const groups = alternatives.map((group) => group.split(' | ').map((word) => word.replace(/:\*$/, '')));
+  const query = alternatives.map((group) => `(${group})`).join(' & ');
+  const wordRow = wordIds.length > 0 ? sql`${library_track_data.library_id} IN (${valuesOf(wordIds)})` : sql`FALSE`;
+  const foldedTitle = foldedText(sql`track->>'title'`);
+  const corrected = titles.length > 0 ? sql`${foldedTitle} IN (${valuesOf(titles)})` : sql`FALSE`;
+  // Vectorizing is most of the read's cost, so a track of a word record must first hold some spelling of each word.
+  const mayHoldWords = sql.join(
+    groups.map(
+      (words) =>
+        sql`(${sql.join(
+          words.map((word) => sql`strpos(folded, ${word}) > 0`),
+          sql` OR `
+        )})`
+    ),
+    sql` AND `
+  );
+  const mayHold = groups.length > 0 ? sql`CASE WHEN ${wordRow} THEN ${mayHoldWords} ELSE ${corrected} END` : corrected;
+  const holds = sql`CASE WHEN ${wordRow} THEN doc @@ to_tsquery('simple', ${query}) ELSE TRUE END`;
+  const titlePlace =
+    titles.length > 0
+      ? sql`CASE WHEN ${wordRow} THEN NULL ELSE array_position(ARRAY[${valuesOf(titles)}]::text[], ${foldedTitle}) END`
+      : sql`NULL::int`;
+  const best = sql`title_place ASC, (position IS NULL) ASC, position_key ASC, ord ASC`;
+  const rows = (await db.execute(sql`
+    SELECT ${library_track_data.library_id} AS id, ${library_track_data.source} AS source,
+           hint.title, hint.position, hint.artist_credit, ${wordRow} AS word_row
+    FROM ${library_track_data}
+    CROSS JOIN LATERAL (
+      SELECT *
+      FROM (
+        SELECT DISTINCT ON (title, artist_credit) *
+        FROM (
+          SELECT track->>'title' AS title, track->>'position' AS position, credits.artist_credit, ord,
+                 CASE WHEN ${library_track_data.source} = 'compilation'
+                   THEN ${positionKey(sql`track->>'position'`)} END AS position_key,
+                 ${titlePlace} AS title_place
+          FROM ${trackTexts(library_track_data.tracks, groups.flat(), mayHold)}
+          WHERE ${holds}
+        ) AS scored
+        ORDER BY title, artist_credit, ${best}
+      ) AS distinct_tracks
+      ORDER BY ${best}
+      LIMIT ${MAX_TRACK_HINTS}
+    ) AS hint
+    WHERE ${library_track_data.library_id} IN (${valuesOf([...wordIds, ...titleIds])})
+    ORDER BY ${library_track_data.library_id}, ${best}
+  `)) as unknown as HintRow[];
+
+  return hintsByRecord(rows);
 }

@@ -3622,6 +3622,38 @@ export function trigramGuessRanks(query: string, n: number, filter: SQL): SQL {
 }
 
 /**
+ * The records `ids` names, as the shared matcher's fallback rows: `plays` from `album_plays`, in the order of `ids`.
+ *
+ * @param filter What a record and the `rotation` row it shows must meet (see {@link CatalogFallback}).
+ */
+export async function catalogRowsInOrder(ids: number[], filter?: SQL): Promise<TaggedLibraryViewEntry[]> {
+  if (ids.length === 0) return [];
+  const list = sql.join(
+    ids.map((id) => sql`${id}`),
+    sql`, `
+  );
+  const listed = sql`${library.id} IN (${list})`;
+  const rows = (await db.execute(
+    albumScopedQuery({
+      inner: sql`
+        SELECT ${LIBRARY_VIEW_PROJECTION_RAW},
+               ${catalogPlays()} AS album_plays_count,
+               array_position(ARRAY[${list}]::int[], ${library.id}) AS album_rank
+        FROM ${library}
+        ${LIBRARY_VIEW_JOINS_RAW}${catalogPlaysJoin()}
+        WHERE ${filter ? sql`${listed} AND ${filter}` : listed}
+      `,
+      limit: ids.length,
+      outerOrderBy: sql`album_rank`,
+    })
+  )) as unknown as Array<TaggedLibraryViewEntry & AlbumRankHelperColumns>;
+
+  return rows.map(
+    (row) => ({ ...toLibraryViewRow(row), plays: row.album_plays_count as number }) as TaggedLibraryViewEntry
+  );
+}
+
+/**
  * Trigram fallback for Both-mode: typos and weird casing that the prefix
  * tsquery won't match. Operates on the denormalized `library.artist_name`
  * (backfilled in A.2) so the predicate is single-table and reachable by the

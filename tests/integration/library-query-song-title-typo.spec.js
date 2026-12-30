@@ -1,0 +1,278 @@
+/**
+ * Correcting a mistyped song title in the shared catalog matcher's closest-spelling step, against Postgres. The four
+ * typo lists are filled by `jobs/library-track-index`'s own code, so that the fold and the word rules are the job's.
+ *
+ * Other specs' records may answer too, so results are read through this spec's own records.
+ */
+const { getTestDb } = require('../utils/db');
+const { runTsxDriver } = require('../utils/run-tsx-driver');
+
+const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
+const ROCK = 11;
+const JAZZ = 7;
+const CD = 1;
+const VINYL = 2;
+
+// [key, artist, album, titles, traits]
+const RECORDS = [
+  ['pratt', 'Jessica Pratt', 'On Your Own Love Again', ['Back, Baby', 'Strange Melody'], { streaming: true }],
+  // The same song on a record the Rock and CD filters leave out.
+  ['prattSingle', 'Jessica Pratt', 'Quiet Signs', ['Back, Baby'], { genre: JAZZ, format: VINYL, streaming: false }],
+  ['tomato', 'Stereolab', 'Emperor Tomato Ketchup', ['Metronomic Underground', "Cybele's Reverie"]],
+  ['ectoplasm', 'Stereolab', 'Refried Ectoplasm', ['French Disko']],
+  ['moonPix', 'Cat Power', 'Moon Pix', ['Cross Bones Style', 'Colors and the Kids']],
+  [
+    'duke',
+    'Duke Ellington & John Coltrane',
+    'Duke Ellington & John Coltrane',
+    ['In a Sentimental Mood'],
+    { genre: JAZZ },
+  ],
+  ['doga', 'Juana Molina', 'DOGA', ['la paradoja'], { source: 'album_metadata' }],
+  ['maria', 'Hermanos Gutiérrez', 'El Bueno y el Malo', ['María También']],
+  ['ptah', 'Alice Coltrane', 'Ptah, the El Daoud', ['Blue Nile'], { genre: JAZZ }],
+  // A title 0.58 similar to "blue nlie", under the strong threshold.
+  ['lie', 'Chuquimamani-Condori', 'Edits', ['Blue Lie']],
+  // A name spelled like a mistyped title of another record, holding no song.
+  ['decoy', 'Stereolab', 'Cross Bone Stylus', []],
+];
+
+// [typed, record, the song named]
+const TYPOS = [
+  ['back babby', 'pratt', 'Back, Baby'],
+  ['strange melodie', 'pratt', 'Strange Melody'],
+  ['french diskko', 'ectoplasm', 'French Disko'],
+  ['metronomic undergound', 'tomato', 'Metronomic Underground'],
+  ['cybeles reveree', 'tomato', "Cybele's Reverie"],
+  ['cross bones stile', 'moonPix', 'Cross Bones Style'],
+  ['colors and teh kids', 'moonPix', 'Colors and the Kids'],
+  ['in a sentimental mod', 'duke', 'In a Sentimental Mood'],
+  ['la paradoha', 'doga', 'la paradoja'],
+  ['maria tambein', 'maria', 'María También'],
+  ['blue nlie', 'ptah', 'Blue Nile'],
+];
+
+// [rule, params]: none of these gets a record from the step.
+const NOTHING = [
+  ['nonsense', { q: 'xqzvbn' }],
+  ['nonsense of two words', { q: 'plorbish grendak' }],
+  ['a fielded term', { q: 'track:babby' }],
+  ['a quoted term', { q: '"back babby"' }],
+  ['OR', { q: 'babby OR melodie' }],
+  ['NOT', { q: 'back babby NOT zzzq' }],
+  ['missing records', { q: 'back babby', missing: true }],
+  ['a genre that excludes the records', { q: 'strange melodie', genres: ['Jazz'] }],
+  ['a format that excludes it', { q: 'strange melodie', formats: ['vinyl'] }],
+  ['a rotation bin it is not in', { q: 'strange melodie', rotation_bins: ['H'] }],
+  ['a streaming filter that excludes it', { q: 'strange melodie', on_streaming: false }],
+];
+
+// [rule, params, record]: the filter is applied ahead of the limit.
+const FILTERED = [
+  ['genre', { q: 'back babby', genres: ['Jazz'], limit: 1 }, 'prattSingle'],
+  ['format', { q: 'back babby', formats: ['vinyl'], limit: 1 }, 'prattSingle'],
+  ['streaming', { q: 'back babby', on_streaming: false, limit: 1 }, 'prattSingle'],
+  ['genre, word correction', { q: 'blue nlie', genres: ['Jazz'], limit: 1 }, 'ptah'],
+];
+
+const FIVE_COMMON_WORDS = 'love baby blue kids mood';
+
+describe('shared catalog matcher song-title typo correction', () => {
+  const sql = getTestDb();
+  const artistIds = {};
+  const ids = {};
+  let modern;
+  let classic;
+  let plans;
+  let leaked;
+  let nothing;
+  let filtered;
+  let real;
+  let off;
+
+  const run = (input, env) =>
+    runTsxDriver('tests/utils/run-song-title-typo-search.ts', [JSON.stringify(input)], {
+      marker: 'SEARCH_RESULT',
+      timeoutMs: 240000,
+      env: {
+        CATALOG_SHARED_MATCHER_ENABLED: 'true',
+        CATALOG_TRACK_INDEX_MATCH_ENABLED: 'true',
+        CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'true',
+        CATALOG_TRACK_SEARCH_CTA_ENABLED: 'true',
+        CATALOG_TRACK_SEARCH_DISCOGS_ENABLED: 'false',
+        ...env,
+      },
+    });
+
+  const keyOf = (id) => Object.keys(ids).find((key) => ids[key] === id);
+  const keys = (answer) => answer.rows.map((row) => keyOf(row.id)).filter(Boolean);
+  const rowOf = (answer, key) => answer.rows.find((row) => row.id === ids[key]);
+
+  beforeAll(async () => {
+    for (const [index, name] of [...new Set(RECORDS.map(([, artist]) => artist))].entries()) {
+      const [row] = await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".artists (artist_name, alphabetical_name, code_letters)
+         VALUES ($1, $1, 'ST') RETURNING id`,
+        [name]
+      );
+      artistIds[name] = row.id;
+      for (const genre of [ROCK, JAZZ]) {
+        await sql.unsafe(
+          `INSERT INTO "${SCHEMA}".genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
+           VALUES ($1, $2, $3)`,
+          [row.id, genre, 2700 + index]
+        );
+      }
+    }
+    const tracks = [];
+    for (const [index, [key, artist, album, titles, traits = {}]] of RECORDS.entries()) {
+      const [row] = await sql.unsafe(
+        `INSERT INTO "${SCHEMA}".library
+           (artist_id, genre_id, format_id, album_title, code_number, artist_name, on_streaming)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [
+          artistIds[artist],
+          traits.genre ?? ROCK,
+          traits.format ?? CD,
+          album,
+          700 + index,
+          artist,
+          traits.streaming ?? null,
+        ]
+      );
+      ids[key] = row.id;
+      if (titles.length > 0) {
+        tracks.push({
+          library_id: row.id,
+          source: traits.source ?? 'compilation',
+          source_batch: null,
+          discogs_release_id: null,
+          tracks: titles.map((title, i) => ({ title, position: `A${i + 1}`, artist_credits: [] })),
+          fingerprint: 'probe',
+        });
+      }
+    }
+
+    const queries = TYPOS.map(([q]) => ({ q }));
+    const answered = run({
+      tracks,
+      queries: [
+        ...queries,
+        ...queries.map((query) => ({ ...query, view: true })),
+        ...NOTHING.map(([, query]) => query),
+        ...FILTERED.map(([, query]) => query),
+        { q: 'back baby' },
+        { q: 'cross bones stile', view: true },
+      ],
+      leak: 'cross bones stile',
+    });
+    const answers = [...answered.answers];
+    modern = answers.splice(0, TYPOS.length);
+    classic = answers.splice(0, TYPOS.length);
+    nothing = answers.splice(0, NOTHING.length);
+    filtered = answers.splice(0, FILTERED.length);
+    [real] = answers;
+    ({ leaked } = answered);
+    off = run({ queries }, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
+
+    // A word list large enough that a plan reading it whole would show, with some of the typed words common.
+    await sql.unsafe(`
+      INSERT INTO "${SCHEMA}".library_song_word (word, records)
+      SELECT 'qqfiller' || i, 1 FROM generate_series(1, 20000) AS i
+      ON CONFLICT (word) DO NOTHING`);
+    await sql.unsafe(`
+      UPDATE "${SCHEMA}".library_song_word SET records = 60 WHERE word IN ('love', 'baby', 'blue', 'kids', 'mood')`);
+    await sql.unsafe(`ANALYZE "${SCHEMA}".library_song_word`);
+    ({ plans } = run({ explain: [...TYPOS.map(([q]) => q), FIVE_COMMON_WORDS] }));
+  }, 600000);
+
+  afterAll(async () => {
+    const albumIds = Object.values(ids);
+    const artists = Object.values(artistIds);
+    await sql`DELETE FROM ${sql(SCHEMA)}.library WHERE id IN ${sql(albumIds)}`;
+    await sql`DELETE FROM ${sql(SCHEMA)}.genre_artist_crossreference WHERE artist_id IN ${sql(artists)}`;
+    await sql`DELETE FROM ${sql(SCHEMA)}.artists WHERE id IN ${sql(artists)}`;
+    // The lists were empty before this spec, and the job's code filled them for every record stored.
+    for (const table of [
+      'library_song_title_record',
+      'library_song_title',
+      'library_song_word',
+      'library_search_text',
+    ]) {
+      await sql`DELETE FROM ${sql(SCHEMA)}.${sql(table)}`;
+    }
+  });
+
+  test.each(TYPOS.map((typo, index) => [...typo, index]))(
+    '%j finds %s in the first five and names %j',
+    (_typed, record, title, index) => {
+      const answer = modern[index];
+
+      expect(answer.closest).toBe(true);
+      expect(keys(answer).slice(0, 5)).toContain(record);
+      expect(rowOf(answer, record).hints).toContainEqual(
+        expect.objectContaining({ title, source: record === 'doga' ? 'discogs_release' : 'cta' })
+      );
+    }
+  );
+
+  test.each(TYPOS.map(([typed], index) => [typed, index]))(
+    'GET /library/ answers %j with the same records and songs',
+    (_typed, index) => {
+      expect(classic[index].rows).toEqual(modern[index].rows);
+    }
+  );
+
+  test.each(NOTHING.map(([rule, query], index) => [rule, query, index]))(
+    'no record for %s: %j',
+    (_rule, _query, index) => {
+      expect(keys(nothing[index])).toEqual([]);
+    }
+  );
+
+  test.each(FILTERED.map(([rule, query, record], index) => [rule, query, record, index]))(
+    'the %s filter is applied ahead of the limit: %j',
+    (_rule, _query, record, index) => {
+      expect(keys(filtered[index])).toEqual([record]);
+    }
+  );
+
+  test('a title typed correctly is a real match, not a close spelling', () => {
+    expect(keys(real)).toContain('pratt');
+    expect(real.closest).toBeFalsy();
+  });
+
+  test('name guesses come first, with no song, then the corrected titles', () => {
+    const answer = modern[TYPOS.findIndex(([typed]) => typed === 'cross bones stile')];
+
+    expect(keys(answer)).toEqual(['decoy', 'moonPix']);
+    expect(rowOf(answer, 'decoy').hints).toBeNull();
+  });
+
+  test.each(TYPOS.map(([typed], index) => [typed, index]))('with the flag off %j names no song', (_typed, index) => {
+    expect(off[index].rows.filter((row) => row.hints)).toEqual([]);
+  });
+
+  const planFor = (typed) => plans[[...TYPOS.map(([q]) => q), FIVE_COMMON_WORDS].indexOf(typed)];
+  const wordBranch = (typed) => planFor(typed).filter((line) => line.includes('library_search_text'));
+
+  test.each([...TYPOS.map(([q]) => q), FIVE_COMMON_WORDS])('the plan for %j never scans the word list', (typed) => {
+    expect(planFor(typed).filter((line) => line.includes('Seq Scan on library_song_word'))).toEqual([]);
+  });
+
+  test('a strong title reads no row of the combined document', () => {
+    expect(wordBranch('back babby').length).toBeGreaterThan(0);
+    expect(wordBranch('back babby').filter((line) => !line.includes('never executed'))).toEqual([]);
+  });
+
+  test('a weak title does', () => {
+    expect(wordBranch('blue nlie').some((line) => !line.includes('never executed'))).toBe(true);
+  });
+
+  test('the title threshold stays with its transaction', () => {
+    expect(leaked.connections).toBe(10);
+    expect(leaked.thresholds).toEqual(['0.3']);
+    expect(leaked.after).toEqual(leaked.before);
+    expect(leaked.before).toContain(ids.decoy);
+  });
+});
