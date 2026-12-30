@@ -4564,6 +4564,24 @@ describe('library.controller', () => {
       expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ results, total: 1 }));
     });
 
+    it.each([
+      ['passes on', { closest_spelling: true as const }],
+      ['adds no', {}],
+    ])('%s closest_spelling as the search reports it', async (_label, reported) => {
+      mockSearchLibrary.mockResolvedValue({ results: [], total: 0, ...reported });
+      const res = {} as Response;
+      res.status = jest.fn().mockReturnValue(res) as unknown as Response['status'];
+      let body = '';
+      res.json = jest.fn((sent: unknown) => {
+        body = JSON.stringify(sent);
+        return res;
+      });
+
+      await searchLibraryQueryEndpoint({ query: { q: 'sterolab' } } as unknown as Request, res, next);
+
+      expect(JSON.parse(body)).toEqual({ results: [], total: 0, page: 0, totalPages: 0, ...reported });
+    });
+
     it('responds before enrichment can mutate the rows it hands over', async () => {
       const results = [{ id: 1, artist_name: 'Juana Molina', album_title: 'DOGA', artwork_url: null }];
       mockSearchLibrary.mockResolvedValue({ results, total: 1 });

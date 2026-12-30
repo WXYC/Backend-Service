@@ -3219,6 +3219,10 @@ paths:
                     type: integer
                   totalPages:
                     type: integer
+                  closest_spelling:
+                    type: boolean
+                    description: >-
+                      True, on every page, when no record matched the query in a name or a track and results holds the closest spellings; records found through an artist's other name (matched_via_alias) may be listed with them. Absent otherwise.
         '400':
           description: >-
             Invalid query parameter, or, while CATALOG_SHARED_MATCHER_ENABLED is on, a q with NOT, OR, a field or a quoted term that holds more than 16 terms.

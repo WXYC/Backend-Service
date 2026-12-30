@@ -10,7 +10,7 @@ import {
   ROTATION_BINS,
   type LibraryArtistViewEntry,
 } from '@wxyc/database';
-import type { TrackMatchHint } from '@wxyc/shared/dtos';
+import type { LibraryQueryResponse, TrackMatchHint } from '@wxyc/shared/dtos';
 import {
   parseSearchQuery,
   CATALOG_PARSER_CONFIG,
@@ -417,17 +417,21 @@ export async function searchLibraryViewRows(
  * plays (highest first), then `id`, with no recency special case. With the
  * matcher off it is `album asc`.
  */
-export async function searchLibrary(
-  params: LibraryQueryParams
-): Promise<{ results: AlbumSearchResultRow[]; total: number }> {
+export async function searchLibrary(params: LibraryQueryParams): Promise<CatalogAnswer<AlbumSearchResultRow>> {
   return searchCatalog(params, QUERY_ROW_FORMAT);
 }
+
+/**
+ * A page of a search's rows with what `GET /library/query` says of the whole answer. `closest_spelling` is set only
+ * where the rows are the closest-spelling step's.
+ */
+type CatalogAnswer<T> = { results: T[] } & Pick<LibraryQueryResponse, 'total' | 'closest_spelling'>;
 
 /** {@link searchLibrary} for any row shape. */
 async function searchCatalog<T extends SortableRow>(
   params: LibraryQueryParams,
   format: RowFormat<T>
-): Promise<{ results: T[]; total: number }> {
+): Promise<CatalogAnswer<T>> {
   const sharedMatcher = getCatalogSharedMatcherConfig().enabled;
   if (params.sort === 'relevance' && !sharedMatcher) {
     params = { ...params, sort: 'album', order: 'asc' };
@@ -755,9 +759,9 @@ async function withFallbacks<T extends SortableRow>(
   conditions: SearchCondition<CatalogField>[],
   format: RowFormat<T>,
   whole: () => Promise<FlatAliasRow[]>
-): Promise<{ results: T[]; total: number } | undefined> {
+): Promise<CatalogAnswer<T> | undefined> {
   let lml: LmlFallbackRun | undefined;
-  const cascade = await runFallbacks(params, conditions, format, (run) => {
+  const { rows: cascade, ...report } = await runFallbacks(params, conditions, format, (run) => {
     lml = run;
   });
   const rows = cascade.length > 0 ? await whole() : [];
@@ -796,7 +800,7 @@ async function withFallbacks<T extends SortableRow>(
     });
   const merged = [...exact, ...fallbacks, ...others.filter((row) => !fallbackById.has(row.id))];
   const offset = params.page * params.limit;
-  return { results: merged.slice(offset, offset + params.limit), total: merged.length };
+  return { results: merged.slice(offset, offset + params.limit), total: merged.length, ...report };
 }
 
 /** Record a run of the chain's LML step. Closed values and numbers only; never throws, and is not awaited. */
@@ -826,15 +830,15 @@ function guessText(params: LibraryQueryParams, conditions: SearchCondition<Catal
  * The shared matcher's fallbacks, each run only when the one before it has no row: fuzzy (closest spelling), then
  * compilation track credits, then LML. They serve bare words only, and never a request for missing records. At most
  * `params.limit` rows, ordered by the requested sort. Under `relevance`: fuzzy rows come closest first, then by plays
- * and `id`; the others by plays, then `id`.
+ * and `id`; the others by plays, then `id`. `closest_spelling` is set where the fuzzy rows are the answer.
  */
 async function runFallbacks<T extends SortableRow>(
   params: LibraryQueryParams,
   conditions: SearchCondition<CatalogField>[],
   format: RowFormat<T>,
   onLml: CatalogFallback['onLml']
-): Promise<T[]> {
-  if (params.missing === true || !isBareWordQuery(conditions)) return [];
+): Promise<{ rows: T[] } & Pick<LibraryQueryResponse, 'closest_spelling'>> {
+  if (params.missing === true || !isBareWordQuery(conditions)) return { rows: [] };
   const q = params.q.trim();
   const catalog = { filter: fallbackFilter(params) };
   const guessed = guessText(params, conditions);
@@ -843,10 +847,10 @@ async function runFallbacks<T extends SortableRow>(
     if (fuzzy.length > 0) {
       const rows = fuzzy.map(format.fromCascade);
       // They arrive closest first, which no in-memory sort can reproduce.
-      return params.sort === 'relevance' ? rows : sortAlbumRows(rows, params);
+      return { rows: params.sort === 'relevance' ? rows : sortAlbumRows(rows, params), closest_spelling: true };
     }
   }
-  return passesCascadeGate(q, conditions) ? runCascade(params, q, format, { ...catalog, onLml }) : [];
+  return { rows: passesCascadeGate(q, conditions) ? await runCascade(params, q, format, { ...catalog, onLml }) : [] };
 }
 
 /** The compilation and LML arms. `catalog` is set for the shared matcher's chain. */
