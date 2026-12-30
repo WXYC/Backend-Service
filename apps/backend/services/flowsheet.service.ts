@@ -1,7 +1,8 @@
-import { sql, asc, desc, eq, and, or, isNull, isNotNull, gt, lt, lte, gte, inArray } from 'drizzle-orm';
+import { sql, SQL, asc, desc, eq, and, or, isNull, isNotNull, gt, lt, lte, gte, inArray } from 'drizzle-orm';
 import { getErrorReporter } from '@wxyc/observability';
 import WxycError from '../utils/error.js';
 import {
+  entryEditScope,
   mayEditShow,
   showEditableUntil,
   ShowEditCaller,
@@ -978,26 +979,29 @@ const assertMayEditShow = (caller: ShowEditCaller | null, target: ShowEditTarget
 
 /**
  * Row-scoped write gate (BS#3438, BS#3455, BS#3678). The row-keyed writes name a row by id, so each calls this against
- * the row's own `show_id`, read inside the write's transaction, and `mayEditShow` decides: a `flowsheet: manage` caller
- * may edit a row of any show, open or ended; anyone else must be a DJ on the open show, or have been on a show that
- * ended less than 24 hours ago (BS#2701). A NULL `show_id` or a missing
- * show is no show at all, so there is nothing for a manager to be allowed on: it is decided as an open show with no
- * members, the non-member 400, for every caller (BS#3678 decision; the shortcut covers shows, not orphan rows).
+ * the row's own `show_id`, read inside the write's transaction, and `mayEditShow` decides. It also refuses the show's
+ * markers to its own DJs once the show has ended (BS#2701). A NULL `show_id` or a missing show is no show at all, so
+ * there is nothing for a manager to be allowed on: it is decided as an open show with no members, the non-member 400,
+ * for every caller (BS#3678 decision; the shortcut covers shows, not orphan rows).
+ *
+ * Returns true when the caller is finishing an ended show as one of its DJs, whose moves `changeOrder` limits.
  */
 const assertCallerMayWriteRow = async (
   trx: Pick<typeof db, 'select'>,
-  show_id: number | null,
-  caller: ShowEditCaller | null
-): Promise<void> => {
+  row: Pick<FSEntry, 'show_id' | 'entry_type'>,
+  caller: ShowEditCaller | null,
+  options?: { lock?: boolean }
+): Promise<boolean> => {
   if (caller === null) {
-    return;
+    return false;
   }
-  const target = show_id === null ? undefined : await loadShowEditTarget(trx, show_id);
+  const target = row.show_id === null ? undefined : await loadShowEditTarget(trx, row.show_id, options);
   if (!target) {
     assertMayEditShow({ ...caller, canManageFlowsheet: false }, { ended_at: null, dj_ids: [] }, 'entries');
-    return;
+    return false;
   }
-  assertMayEditShow(caller, target, 'entries');
+  assertMayEditShow(caller, target, entryEditScope(row.entry_type));
+  return target.ended_at !== null && !caller.canManageFlowsheet;
 };
 
 /** A show `POST /flowsheet` may add to because the request named it, and how the entry will be placed in it. */
@@ -1023,6 +1027,7 @@ export const authorizeNamedShow = async (show_id: number, caller: ShowEditCaller
   return { show, late };
 };
 
+/** Decides whether `caller` may add to the show, and whether the entry would be late. 404 when there is no such show. */
 const assertMayAddToShow = async (
   executor: Pick<typeof db, 'select'>,
   show_id: number,
@@ -1043,11 +1048,10 @@ const assertMayAddToShow = async (
 
 /**
  * Adds an entry to the show a request names, open or ended (BS#2701). Authorizes and writes in one transaction that
- * holds the show row (see `loadShowEditTarget`). `endShow` takes the same row twice, to claim the show and again to
- * write its closing markers, so an add falls in one of three places: before the claim, as an entry of an open show;
- * between the two, as a late entry of a show with no markers yet; or after both, as a late entry moved ahead of the
- * markers. In the first two the markers are written later and count this row. `late` reports which happened, and `created` is false only when
- * a breakpoint's hour was already marked (see `addHourlyBreakpoint`).
+ * holds the show row, which `endShow` takes twice: to claim the show, and again to write its closing markers. An add
+ * therefore comes before both, between them, or after both, and never sees only some of the markers. `late` reports
+ * whether the show was still on the air, and `created` is false only when a breakpoint's hour was already marked (see
+ * `addHourlyBreakpoint`).
  */
 export const addEntryToNamedShow = async (
   entry: Omit<NewFSEntry, 'play_order'> & { show_id: number },
@@ -1067,6 +1071,29 @@ export const addEntryToNamedShow = async (
     }
     return { entry: await insertLateEntry(trx, entry, ended), created: true, late };
   });
+
+/**
+ * The rows that close an ended show: its `show_end`, and the co-host `dj_leave` rows `endShow` stamped with the same
+ * instant (a co-host who left earlier is not one). Undefined when the show has no `show_end`. The instant travels as
+ * text, because a JS `Date` drops microseconds.
+ */
+const findClosingMarkers = async (
+  trx: Pick<typeof db, 'select'>,
+  show_id: number
+): Promise<{ show_end_id: number; isClosing: SQL } | undefined> => {
+  const [end] = await trx
+    .select({ id: flowsheet.id, at: sql<string>`${flowsheet.add_time}::text` })
+    .from(flowsheet)
+    .where(and(eq(flowsheet.show_id, show_id), eq(flowsheet.entry_type, 'show_end')))
+    .orderBy(desc(flowsheet.add_time), desc(flowsheet.id))
+    .limit(1);
+  return (
+    end && {
+      show_end_id: end.id,
+      isClosing: sql`(${flowsheet.id} = ${end.id} OR (${flowsheet.entry_type} = 'dj_leave' AND ${flowsheet.add_time} = ${end.at}::timestamptz))`,
+    }
+  );
+};
 
 /**
  * Inserts an entry into a show that is no longer on the air, after the show's last entry and before the markers that
@@ -1092,17 +1119,8 @@ const insertLateEntry = async (
   ended: boolean
 ): Promise<FSEntry> => {
   const inShow = eq(flowsheet.show_id, entry.show_id);
-  const [marker] = ended
-    ? await trx
-        .select({ id: flowsheet.id, at: sql<string>`${flowsheet.add_time}::text` })
-        .from(flowsheet)
-        .where(and(inShow, eq(flowsheet.entry_type, 'show_end')))
-        .orderBy(desc(flowsheet.add_time), desc(flowsheet.id))
-        .limit(1)
-    : [];
-  const closing = marker
-    ? sql`(${flowsheet.id} = ${marker.id} OR (${flowsheet.entry_type} = 'dj_leave' AND ${flowsheet.add_time} = ${marker.at}::timestamptz))`
-    : sql`false`;
+  const markers = ended ? await findClosingMarkers(trx, entry.show_id) : undefined;
+  const closing = markers?.isClosing ?? sql`false`;
 
   const started = sql`(SELECT ${shows.start_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id})`;
   const nextStart = sql`(SELECT ${shows.start_time} FROM ${shows}
@@ -1122,7 +1140,7 @@ const insertLateEntry = async (
     .where(inShow);
   const at = sql`${place.at}::timestamptz`;
 
-  if (marker) {
+  if (markers) {
     const shift = Math.max(0, place.play_order + 1 - (place.closing_play_order ?? 0));
     await trx
       .update(flowsheet)
@@ -1131,7 +1149,7 @@ const insertLateEntry = async (
         play_order: sql`${flowsheet.play_order} + ${shift}::int`,
       })
       .where(and(inShow, closing));
-    const markerTime = sql`(SELECT ${flowsheet.add_time} FROM ${flowsheet} WHERE ${flowsheet.id} = ${marker.id})`;
+    const markerTime = sql`(SELECT ${flowsheet.add_time} FROM ${flowsheet} WHERE ${flowsheet.id} = ${markers.show_end_id})`;
     // Also fills an `end_time` that was never written: the new row's higher id hides the marker that said it ended.
     await trx
       .update(shows)
@@ -1214,14 +1232,14 @@ export const removeTrack = async (entry_id: number, caller: ShowEditCaller | nul
 
   return db.transaction(async (trx) => {
     const [row] = await trx
-      .select({ show_id: flowsheet.show_id })
+      .select({ show_id: flowsheet.show_id, entry_type: flowsheet.entry_type })
       .from(flowsheet)
       .where(eq(flowsheet.id, entry_id))
       .for('update');
     if (!row) {
       return undefined;
     }
-    await assertCallerMayWriteRow(trx, row.show_id, caller);
+    await assertCallerMayWriteRow(trx, row, caller);
     const response = await trx.delete(flowsheet).where(eq(flowsheet.id, entry_id)).returning();
     return response[0];
   });
@@ -1560,7 +1578,7 @@ export const updateEntry = async (
     if (!current) {
       return undefined;
     }
-    await assertCallerMayWriteRow(trx, current.show_id, caller);
+    await assertCallerMayWriteRow(trx, current, caller);
 
     // BS#3459: a spotlight is never a play, so the two row types do not share fields. Its `message` is always the
     // server's composition of the merged role and name; a client-sent one is dropped.
@@ -1901,12 +1919,10 @@ export const endShow = async (currentShow: Show, endedAt: Date = new Date()): Pr
   const display_dj_name = await resolveDjNameForShow(currentShow);
 
   // All the closing markers in one transaction that holds the show row, which
-  // is what `addEntryToNamedShow` locks (BS#2701). An add that names this show
-  // therefore runs before every marker, and they count its row, or after all of
-  // them, and it is placed ahead of them. Written one statement at a time, a
-  // co-host's `dj_leave` could be mistaken for an ordinary entry, and the add
-  // could share the `show_end`'s `play_order`. The claim above stays outside:
-  // in here it would be invisible until the commit, and a plain
+  // `addEntryToNamedShow` and `changeOrder` also lock (BS#2701): they see every
+  // marker or none, and so never mistake a co-host's `dj_leave` for an ordinary
+  // entry or share a `play_order` with `show_end`. The claim above stays
+  // outside: in here it would be invisible until the commit, and a plain
   // `POST /flowsheet` would pass its open-show check for that whole time.
   return db.transaction(async (trx) => {
     // Takes the row lock, and settles when the show ended. An add that held the
@@ -3026,6 +3042,28 @@ export const getAlbumFromDB = async (album_id: number) => {
   return album[0];
 };
 
+/**
+ * Where a move lands for a DJ finishing an ended show: never above `show_start`, never past the closing markers. Both
+ * limits are counted without the moved row, as `position_new` is, so a move past the end lands last among the entries.
+ */
+const limitToEntries = async (
+  trx: Pick<typeof db, 'select'>,
+  show_id: number,
+  position_old: number,
+  position_new: number
+): Promise<number> => {
+  const closing = (await findClosingMarkers(trx, show_id))?.isClosing ?? sql`false`;
+  const position = sql`${flowsheet.play_order} - (${flowsheet.play_order} > ${position_old}::int)::int`;
+  const [{ first, last }] = await trx
+    .select({
+      first: sql<number | null>`max(${position}) FILTER (WHERE ${flowsheet.entry_type} = 'show_start') + 1`,
+      last: sql<number | null>`min(${position}) FILTER (WHERE ${closing})`,
+    })
+    .from(flowsheet)
+    .where(eq(flowsheet.show_id, show_id));
+  return Math.min(Math.max(position_new, first ?? position_new), last ?? position_new);
+};
+
 // We use entry_id in order to avoid a race condition here.
 // Using the id ensures we are pointing to a specific entry.
 // Returns undefined when the post-commit confirmation read finds the row gone
@@ -3034,37 +3072,49 @@ export const getAlbumFromDB = async (album_id: number) => {
 // transaction START still throws the 404 WxycError inside the transaction.
 export const changeOrder = async (
   entry_id: number,
-  position_new: number,
+  position_requested: number,
   caller: ShowEditCaller | null
 ): Promise<FSEntry | undefined> => {
   await db.transaction(
     async (trx) => {
-      const result = await trx
-        .select({
-          play_order: flowsheet.play_order,
-          show_id: flowsheet.show_id,
-        })
+      const [entry] = await trx
+        .select({ show_id: flowsheet.show_id, entry_type: flowsheet.entry_type })
         .from(flowsheet)
         .where(eq(flowsheet.id, entry_id))
-        .limit(1)
-        .for('update');
+        .limit(1);
 
-      if (result.length === 0) {
+      if (!entry) {
         throw new WxycError(`Flowsheet entry ${entry_id} not found`, 404);
       }
 
-      await assertCallerMayWriteRow(trx, result[0].show_id, caller);
-
-      const position_old = result[0].play_order;
-      const show_id = result[0].show_id;
+      // Holds the show row, so the limits below cannot move under a late add or a sign-off writing its markers
+      // (BS#2701). Taken before the entry's row, the order those two use: the other way round could deadlock.
+      const finishing = await assertCallerMayWriteRow(trx, entry, caller, { lock: true });
 
       // Defensive: every flowsheet row has show_id post-#693. Be loud, not
       // silent, if the invariant ever breaks — an unscoped bump UPDATE
       // (#712) corrupts cross-show play_order ranges in ways that don't
       // surface until much later.
+      const { show_id } = entry;
       if (show_id == null) {
         throw new WxycError(`Flowsheet entry ${entry_id} has no show_id`, 500);
       }
+
+      const [current] = await trx
+        .select({ play_order: flowsheet.play_order })
+        .from(flowsheet)
+        .where(and(eq(flowsheet.id, entry_id), eq(flowsheet.show_id, show_id)))
+        .limit(1)
+        .for('update');
+
+      if (!current) {
+        throw new WxycError(`Flowsheet entry ${entry_id} not found`, 404);
+      }
+
+      const position_old = current.play_order;
+      const position_new = finishing
+        ? await limitToEntries(trx, show_id, position_old, position_requested)
+        : position_requested;
 
       if (position_new < position_old) {
         await trx

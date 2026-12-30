@@ -1,10 +1,12 @@
+import type { FSEntry } from '@wxyc/database';
+
 /**
  * The one rule for who may edit an existing show, or its entries (BS#3455, BS#3678, BS#2701). A caller holding
  * `flowsheet: manage` (music directors and station managers) may edit any show at any time, open or ended, including
  * someone else's live show. While a show is on the air, the DJs active on it (primary or co-host) may edit it. Once it
  * has ended, the DJs who were on it may still add, edit, delete and reorder its ENTRIES for 24 hours, so a DJ whose
- * show was ended by the next DJ's sign-on can finish typing it; the show's DETAILS (program, title) close to them at
- * the end. Callers turn the decision into a response.
+ * show was ended by the next DJ's sign-on can finish typing it. The show's DETAILS (program, title) and its MARKERS (who
+ * started, joined, left and ended it, and when) close to them at the end. Callers turn the decision into a response.
  */
 
 /** How long after a show ends its own DJs may still change its entries. */
@@ -37,7 +39,13 @@ export type ShowEditTarget = {
 };
 
 /** What the caller wants to change. Only `entries` has a window after the show ends. */
-export type ShowEditScope = 'entries' | 'details';
+export type ShowEditScope = 'entries' | 'details' | 'markers';
+
+const MARKER_TYPES: ReadonlySet<FSEntry['entry_type']> = new Set(['show_start', 'show_end', 'dj_join', 'dj_leave']);
+
+/** The scope a write to an existing flowsheet row falls under. */
+export const entryEditScope = (entry_type: FSEntry['entry_type']): ShowEditScope =>
+  MARKER_TYPES.has(entry_type) ? 'markers' : 'entries';
 
 export type ShowEditDecision =
   { allowed: true } | { allowed: false; status: 400 | 403; message: string; code?: 'closed_show' };
@@ -71,5 +79,16 @@ export const mayEditShow = (
   if (!onShow) {
     return closedShow('has ended and you were not on it');
   }
-  return now.getTime() < editableUntil.getTime() ? { allowed: true } : closedShow('ended more than 24 hours ago');
+  if (now.getTime() >= editableUntil.getTime()) {
+    return closedShow('ended more than 24 hours ago');
+  }
+  // Not `closed_show`: clients read that code as "this show is closed to you", and its entries are not.
+  return scope === 'markers'
+    ? {
+        allowed: false,
+        status: 400,
+        message:
+          'Bad Request: this entry records when the show or a DJ on it started or ended, and cannot be changed now that the show is over',
+      }
+    : { allowed: true };
 };

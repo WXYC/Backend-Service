@@ -2,8 +2,9 @@
  * Unit table for the row-scoped write gate (BS#3438), `assertCallerMayWriteRow` in
  * `apps/backend/services/flowsheet.service.ts`. The gate is private, so it is driven through `removeTrack` with a
  * non-null caller (a null caller is the AUTH_BYPASS short-circuit and skips the gate). The transaction's reads are
- * answered in the order the service issues them: the row's show_id, the show's end_time, the show's newest row (only
- * while end_time is NULL), the show's show_djs rows, then the DJs' user rows. The decision itself is tabled in tests/unit/utils/may-edit-show.test.ts (BS#3455).
+ * answered in the order the service issues them: the row's show_id and entry_type, the show's end_time, the show's
+ * newest row (only while end_time is NULL), the show's show_djs rows, then the DJs' user rows. The decision itself is
+ * tabled in tests/unit/utils/may-edit-show.test.ts (BS#3455).
  */
 import { jest } from '@jest/globals';
 import { db } from '@wxyc/database';
@@ -61,6 +62,12 @@ describe('assertCallerMayWriteRow via removeTrack (BS#3438)', () => {
       [[{ show_id: 5 }], endedHoursAgo(0), ...members('other')],
       403,
       'closed_show',
+    ],
+    [
+      'a marker of a show that just ended, for a DJ who was on it (BS#2701)',
+      [[{ show_id: 5, entry_type: 'show_end' }], endedHoursAgo(0), ...members(CALLER.id)],
+      400,
+      undefined,
     ],
     ['an ended show with no DJs recorded', [[{ show_id: 5 }], endedHoursAgo(0), []], 403, 'closed_show'],
     [
@@ -128,7 +135,7 @@ describe('assertCallerMayWriteRow via removeTrack (BS#3438)', () => {
     [
       'an ended show, for a caller who can manage the flowsheet',
       MANAGER,
-      [[{ show_id: 5 }], [{ end_time: new Date() }]],
+      [[{ show_id: 5, entry_type: 'show_end' }], [{ end_time: new Date() }]],
     ],
     [
       'a dropped-show_end show, for a caller who can manage the flowsheet',
