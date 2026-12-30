@@ -75,7 +75,7 @@ describe('addEntry with show_id (BS#2701)', () => {
     const res = await send({ ...TRACK, show_id: 5 });
 
     const caller = { id: 'dj-a', canManageFlowsheet: false };
-    expect(service.authorizeNamedShow).toHaveBeenCalledWith(5, caller);
+    expect(service.authorizeNamedShow).toHaveBeenCalledWith({ show_id: 5 }, caller);
     expect(service.addEntryToNamedShow).toHaveBeenCalledWith(
       expect.objectContaining({ show_id: 5, track_title: 'la paradoja' }),
       caller
@@ -83,6 +83,15 @@ describe('addEntry with show_id (BS#2701)', () => {
     expect(service.getLatestShow).not.toHaveBeenCalled();
     expect(service.addTrack).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(201);
+  });
+
+  test.each([
+    ['a track', TRACK, undefined],
+    ['a marker', { message: 'forged', entry_type: 'show_end' }, 'show_end'],
+  ])('%s is authorized as what it is before anything is written', async (_name, body, entry_type) => {
+    await send({ ...body, show_id: 5 });
+
+    expect(service.authorizeNamedShow).toHaveBeenCalledWith({ show_id: 5, entry_type }, expect.anything());
   });
 
   test.each([

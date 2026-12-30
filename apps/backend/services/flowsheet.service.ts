@@ -1004,6 +1004,9 @@ const assertCallerMayWriteRow = async (
   return target.ended_at !== null && !caller.canManageFlowsheet;
 };
 
+/** What decides whether an entry may be added to the show it names. A row without an `entry_type` is a track. */
+type NamedShowEntry = { show_id: number; entry_type?: FSEntry['entry_type'] };
+
 /** A show `POST /flowsheet` may add to because the request named it, and how the entry will be placed in it. */
 export type NamedShow = {
   show: Show;
@@ -1019,18 +1022,19 @@ export type NamedShow = {
  * such show; otherwise `mayEditShow` decides. `addEntryToNamedShow` decides again inside the write's transaction, so
  * this read only picks the path and spares a refused caller the work of building the row.
  */
-export const authorizeNamedShow = async (show_id: number, caller: ShowEditCaller | null): Promise<NamedShow> => {
-  const [show, { late }] = await Promise.all([getShowById(show_id), assertMayAddToShow(db, show_id, caller)]);
+export const authorizeNamedShow = async (entry: NamedShowEntry, caller: ShowEditCaller | null): Promise<NamedShow> => {
+  const { show_id } = entry;
+  const [show, { late }] = await Promise.all([getShowById(show_id), assertMayAddToShow(db, entry, caller)]);
   if (!show) {
     throw new WxycError(`Show ${show_id} not found`, 404);
   }
   return { show, late };
 };
 
-/** Decides whether `caller` may add to the show, and whether the entry would be late. 404 when there is no such show. */
+/** Decides whether `caller` may add the entry to its show, and whether the entry would be late. 404 when there is no such show. */
 const assertMayAddToShow = async (
   executor: Pick<typeof db, 'select'>,
-  show_id: number,
+  { show_id, entry_type }: NamedShowEntry,
   caller: ShowEditCaller | null,
   options?: { lock?: boolean }
 ): Promise<{ late: boolean; ended: boolean }> => {
@@ -1038,7 +1042,7 @@ const assertMayAddToShow = async (
   if (!target) {
     throw new WxycError(`Show ${show_id} not found`, 404);
   }
-  assertMayEditShow(caller, target, 'entries');
+  assertMayEditShow(caller, target, entryEditScope(entry_type));
   if (target.ended_at !== null) {
     return { late: true, ended: true };
   }
@@ -1058,7 +1062,7 @@ export const addEntryToNamedShow = async (
   caller: ShowEditCaller | null
 ): Promise<{ entry: FSEntry; created: boolean; late: boolean }> =>
   db.transaction(async (trx) => {
-    const { late, ended } = await assertMayAddToShow(trx, entry.show_id, caller, { lock: true });
+    const { late, ended } = await assertMayAddToShow(trx, entry, caller, { lock: true });
     if (!late) {
       return entry.entry_type === 'breakpoint'
         ? { ...(await addHourlyBreakpoint(entry, trx)), late }

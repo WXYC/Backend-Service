@@ -808,7 +808,7 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
   const namedShowId = parseInt4BodyId(body.show_id, 'show_id');
   const named = namedShowId === undefined ? undefined : { show_id: namedShowId, caller: rowWriteCaller(req, res) };
   const { show, late } = named
-    ? await flowsheet_service.authorizeNamedShow(named.show_id, named.caller)
+    ? await flowsheet_service.authorizeNamedShow({ show_id: named.show_id, entry_type: body.entry_type }, named.caller)
     : { show: await openShowOrRefuse(), late: false };
 
   // Resolved once per request and denormalized onto every new flowsheet row
