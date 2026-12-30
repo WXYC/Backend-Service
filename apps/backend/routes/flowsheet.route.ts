@@ -5,7 +5,7 @@ import * as searchController from '../controllers/search.controller';
 import * as suggestController from '../controllers/suggest.controller';
 import * as flowsheet_service from '../services/flowsheet.service';
 import { conditionalGet, singleValidatorCache } from '../middleware/conditionalGet';
-import { showMemberMiddleware } from '../middleware/checkShowMember';
+import { openShowMemberUnlessNamed, showMemberMiddleware } from '../middleware/checkShowMember';
 
 export const flowsheet_route = Router();
 
@@ -46,10 +46,15 @@ flowsheet_route.get('/export', requirePermissions({ catalog: ['read'] }), flowsh
 
 flowsheet_route.get('/', flowsheetConditionalGet, flowsheetController.getEntries);
 
+// Who may write to which show (BS#2701). The DJs who were on a show may add, edit, delete and reorder its entries while
+// it is on the air and for 24 hours after it ends, so a DJ whose show was ended by the next DJ's sign-on can finish it.
+// A `flowsheet: manage` caller may do so on any show at any time. `mayEditShow` is the rule; the service applies it to
+// the show named by `show_id` on an add, and to the row's own show on the three routes below. An add that names no show
+// goes to the open one and keeps the membership check it always had.
 flowsheet_route.post(
   '/',
   requirePermissions({ flowsheet: ['write'] }),
-  showMemberMiddleware,
+  openShowMemberUnlessNamed,
   flowsheetController.addEntry
 );
 
@@ -71,8 +76,9 @@ flowsheet_route.post(
 );
 
 // Operator close for an abandoned show (BS#2235) — the Backend-Service
-// replacement for tubafrenzy's `EndShowServlet` + "Resume a Show", which
-// retires with tubafrenzy on 2026-09-07.
+// replacement for tubafrenzy's `EndShowServlet` and for the closing half of its
+// "Resume a Show". The other half, reopening a past show to fix its entries, is
+// the 24-hour edit window described above `post('/')` (BS#2701).
 //
 // `flowsheet: ['manage']` is the only gate in this router above `write`: it
 // selects musicDirector and stationManager, excluding the plain `dj` role that

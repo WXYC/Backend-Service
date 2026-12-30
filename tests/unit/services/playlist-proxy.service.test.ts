@@ -525,6 +525,26 @@ describe('playlist-proxy.service', () => {
       expect(result.playcuts[0].chronOrderID).toBe(jessicaPrattRow.id);
     });
 
+    it('sorts a late entry where it was placed, not on top, though its id is the highest (BS#2701)', async () => {
+      const at = (iso: string, id: number) => ({ ...jessicaPrattRow, id, add_time: new Date(iso) });
+      // Feed order: the live show's two songs, the late entry (id 104), then the old show's last song it tied with.
+      mockLimit.mockResolvedValue([
+        at('2026-07-28T21:10:00Z', 103),
+        at('2026-07-28T21:05:00Z', 102),
+        at('2026-07-28T20:55:00Z', 104),
+        at('2026-07-28T20:55:00Z', 101),
+      ] as never);
+
+      const { playcuts } = await getRecentEntries(50);
+
+      expect(playcuts.map((p) => [p.id, p.chronOrderID])).toEqual([
+        [103, 104],
+        [102, 103],
+        [104, 102],
+        [101, 101],
+      ]);
+    });
+
     it('uses add_time epoch ms for timeCreated', async () => {
       mockLimit.mockResolvedValue([jessicaPrattRow]);
 

@@ -7,7 +7,11 @@ jest.mock('../../../apps/backend/services/flowsheet.service', () => ({
   getDJsInCurrentShow: mockGetDJsInCurrentShow,
 }));
 
-import { rowWriteCaller, showMemberMiddleware } from '../../../apps/backend/middleware/checkShowMember';
+import {
+  openShowMemberUnlessNamed,
+  rowWriteCaller,
+  showMemberMiddleware,
+} from '../../../apps/backend/middleware/checkShowMember';
 
 function createMockReqResNext(userId: string) {
   const req = {
@@ -204,5 +208,27 @@ describe('rowWriteCaller (BS#3438)', () => {
     process.env.NODE_ENV = nodeEnv;
 
     expect(rowWriteCaller(reqFields as Request, { locals: {} } as Response)).toEqual(expected);
+  });
+});
+
+describe('openShowMemberUnlessNamed (BS#2701)', () => {
+  test.each([
+    ['no body', undefined, false],
+    ['a body that names no show', { message: 'Talkset' }, false],
+    ['a body that names a show', { show_id: 5 }, true],
+    // Not a usable id, but the controller answers for it: it must not fall through to the open show.
+    ['a null show_id', { show_id: null }, true],
+  ])('%s', async (_name, body, passes) => {
+    mockGetDJsInCurrentShow.mockReset().mockResolvedValue([{ id: 'dj-alice' }]);
+    const { req, res, next, statusMock } = createMockReqResNext('dj-charlie');
+    req.body = body;
+
+    await openShowMemberUnlessNamed(req, res, next);
+
+    expect((next as unknown as jest.Mock).mock.calls.length).toBe(passes ? 1 : 0);
+    expect(mockGetDJsInCurrentShow).toHaveBeenCalledTimes(passes ? 0 : 1);
+    if (!passes) {
+      expect(statusMock).toHaveBeenCalledWith(400);
+    }
   });
 });

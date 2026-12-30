@@ -1,7 +1,13 @@
 import { sql, asc, desc, eq, and, or, isNull, isNotNull, gt, lt, lte, gte, inArray } from 'drizzle-orm';
 import { getErrorReporter } from '@wxyc/observability';
 import WxycError from '../utils/error.js';
-import { mayEditShow, ShowEditCaller, ShowEditTarget } from '../utils/may-edit-show.js';
+import {
+  mayEditShow,
+  showEditableUntil,
+  ShowEditCaller,
+  ShowEditScope,
+  ShowEditTarget,
+} from '../utils/may-edit-show.js';
 import {
   db,
   FSEntry,
@@ -68,8 +74,8 @@ export { resolveDjDisplayName, resolveShowDjName };
  * additions, producing the discontinuous play_order sequence that breaks
  * dj-site's optimistic update + cache reconciliation (#693).
  */
-const nextPlayOrder = async (showId: number): Promise<number> => {
-  const result = await db
+const nextPlayOrder = async (showId: number, executor: Pick<typeof db, 'select'> = db): Promise<number> => {
+  const result = await executor
     .select({ max: sql<number>`coalesce(max(${flowsheet.play_order}), 0)` })
     .from(flowsheet)
     .where(eq(flowsheet.show_id, showId));
@@ -804,7 +810,10 @@ export const getEntriesByShow = async (...show_ids: number[]): Promise<IFSEntry[
   return raw.map(transformToIFSEntry);
 };
 
-export const addTrack = async (entry: Omit<NewFSEntry, 'play_order'>): Promise<FSEntry> => {
+export const addTrack = async (
+  entry: Omit<NewFSEntry, 'play_order'>,
+  executor: Pick<typeof db, 'select' | 'insert'> = db
+): Promise<FSEntry> => {
   /*
     TODO: logic for updating album playcount
   */
@@ -835,8 +844,8 @@ export const addTrack = async (entry: Omit<NewFSEntry, 'play_order'>): Promise<F
   if (entry.show_id == null) {
     throw new WxycError('Cannot add flowsheet entry without show_id', 400);
   }
-  const play_order = await nextPlayOrder(entry.show_id);
-  const response = await db
+  const play_order = await nextPlayOrder(entry.show_id, executor);
+  const response = await executor
     .insert(flowsheet)
     .values({ ...entry, play_order })
     .returning();
@@ -876,13 +885,14 @@ export const addTrack = async (entry: Omit<NewFSEntry, 'play_order'>): Promise<F
  * reasoning does not cover and hand back `undefined` typed as an entry.
  */
 export const addHourlyBreakpoint = async (
-  entry: Omit<NewFSEntry, 'play_order'>
+  entry: Omit<NewFSEntry, 'play_order'>,
+  executor: Pick<typeof db, 'select' | 'insert'> = db
 ): Promise<{ entry: FSEntry; created: boolean }> => {
   if (entry.show_id == null) {
     throw new WxycError('Cannot add flowsheet entry without show_id', 400);
   }
-  const play_order = await nextPlayOrder(entry.show_id);
-  const inserted = await db
+  const play_order = await nextPlayOrder(entry.show_id, executor);
+  const inserted = await executor
     .insert(flowsheet)
     .values({ ...entry, play_order })
     .onConflictDoNothing()
@@ -893,7 +903,7 @@ export const addHourlyBreakpoint = async (
 
   // Suppressed: another writer (the hourly fill, a co-host's tab, or a
   // tubafrenzy delivery) already owns this hour. Hand back its row.
-  const existing = await db
+  const existing = await executor
     .select()
     .from(flowsheet)
     .where(
@@ -915,6 +925,21 @@ export const addHourlyBreakpoint = async (
 };
 
 /**
+ * When a show ended, or null while it is on the air: `end_time`, or the time of a `show_end` marker that is the show's
+ * newest row when the column was never written (BS#2065). Every read of the edit window starts here.
+ */
+const resolveShowEndedAt = async (
+  show: Pick<Show, 'id' | 'end_time'>,
+  executor: Pick<typeof db, 'select'> = db
+): Promise<Date | null> => {
+  if (show.end_time !== null) {
+    return show.end_time;
+  }
+  const newest = await lastLoggedEntry(show.id, executor);
+  return newest?.entry_type === 'show_end' ? newest.add_time : null;
+};
+
+/**
  * Reads what `mayEditShow` decides on, plus the show's current `specialty_id`, or `undefined` when no such show exists.
  * Callers read it inside the transaction of the write it authorizes. `lock` reads the show row FOR UPDATE, so a
  * sign-off cannot commit between the decision and the write.
@@ -932,18 +957,18 @@ export const loadShowEditTarget = async (
   if (!show) {
     return undefined;
   }
-  const latest_entry_is_show_end = show.end_time === null && (await isLatestEntryShowEnd(show_id, executor));
-  const on_air = show.end_time === null && !latest_entry_is_show_end;
-  const dj_ids = on_air ? (await getDJsInShow(show_id, true, executor)).map((dj) => dj.id) : [];
-  return { end_time: show.end_time, latest_entry_is_show_end, dj_ids, specialty_id: show.specialty_id ?? null };
+  const ended_at = await resolveShowEndedAt({ id: show_id, end_time: show.end_time }, executor);
+  // `endShow` clears `active` on every membership row, so on an ended show the flag no longer says who was on it.
+  const dj_ids = (await getDJsInShow(show_id, ended_at === null, executor)).map((dj) => dj.id);
+  return { ended_at, dj_ids, specialty_id: show.specialty_id ?? null };
 };
 
 /** Throws the denial `mayEditShow` returns. `caller` is null under the development-only AUTH_BYPASS. */
-const assertMayEditShow = (caller: ShowEditCaller | null, target: ShowEditTarget): void => {
+const assertMayEditShow = (caller: ShowEditCaller | null, target: ShowEditTarget, scope: ShowEditScope): void => {
   if (caller === null) {
     return;
   }
-  const decision = mayEditShow(caller, target);
+  const decision = mayEditShow(caller, target, scope);
   if (decision.allowed === false) {
     throw new WxycError(decision.message, decision.status, decision.code && { code: decision.code });
   }
@@ -952,7 +977,8 @@ const assertMayEditShow = (caller: ShowEditCaller | null, target: ShowEditTarget
 /**
  * Row-scoped write gate (BS#3438, BS#3455, BS#3678). The row-keyed writes name a row by id, so each calls this against
  * the row's own `show_id`, read inside the write's transaction, and `mayEditShow` decides: a `flowsheet: manage` caller
- * may edit a row of any show, open or ended; anyone else must be a DJ on the open show. A NULL `show_id` or a missing
+ * may edit a row of any show, open or ended; anyone else must be a DJ on the open show, or have been on a show that
+ * ended less than 24 hours ago (BS#2701). A NULL `show_id` or a missing
  * show is no show at all, so there is nothing for a manager to be allowed on: it is decided as an open show with no
  * members, the non-member 400, for every caller (BS#3678 decision; the shortcut covers shows, not orphan rows).
  */
@@ -966,13 +992,153 @@ const assertCallerMayWriteRow = async (
   }
   const target = show_id === null ? undefined : await loadShowEditTarget(trx, show_id);
   if (!target) {
-    assertMayEditShow(
-      { ...caller, canManageFlowsheet: false },
-      { end_time: null, latest_entry_is_show_end: false, dj_ids: [] }
-    );
+    assertMayEditShow({ ...caller, canManageFlowsheet: false }, { ended_at: null, dj_ids: [] }, 'entries');
     return;
   }
-  assertMayEditShow(caller, target);
+  assertMayEditShow(caller, target, 'entries');
+};
+
+/** A show `POST /flowsheet` may add to because the request named it, and how the entry will be placed in it. */
+export type NamedShow = {
+  show: Show;
+  /**
+   * The show is not the one on the air: it has ended, or it was never closed and a newer show has started. An entry
+   * for it is placed among the show's own rows instead of being stamped now.
+   */
+  late: boolean;
+};
+
+/**
+ * Authorizes adding an entry to the show a request names (BS#2701), before anything is written. 404 when there is no
+ * such show; otherwise `mayEditShow` decides. `addEntryToNamedShow` decides again inside the write's transaction, so
+ * this read only picks the path and spares a refused caller the work of building the row.
+ */
+export const authorizeNamedShow = async (show_id: number, caller: ShowEditCaller | null): Promise<NamedShow> => {
+  const [show, { late }] = await Promise.all([getShowById(show_id), assertMayAddToShow(db, show_id, caller)]);
+  if (!show) {
+    throw new WxycError(`Show ${show_id} not found`, 404);
+  }
+  return { show, late };
+};
+
+const assertMayAddToShow = async (
+  executor: Pick<typeof db, 'select'>,
+  show_id: number,
+  caller: ShowEditCaller | null,
+  options?: { lock?: boolean }
+): Promise<{ late: boolean; ended: boolean }> => {
+  const target = await loadShowEditTarget(executor, show_id, options);
+  if (!target) {
+    throw new WxycError(`Show ${show_id} not found`, 404);
+  }
+  assertMayEditShow(caller, target, 'entries');
+  if (target.ended_at !== null) {
+    return { late: true, ended: true };
+  }
+  const [newest] = await executor.select({ id: shows.id }).from(shows).orderBy(desc(shows.id)).limit(1);
+  return { late: newest?.id !== show_id, ended: false };
+};
+
+/**
+ * Adds an entry to the show a request names, open or ended (BS#2701). Authorizes and writes in one transaction that
+ * holds the show row FOR UPDATE: `endShow` updates that row first, so an add either commits before the sign-off or
+ * sees the show as ended and is placed as a late entry. `late` reports which happened, and `created` is false only when
+ * a breakpoint's hour was already marked (see `addHourlyBreakpoint`).
+ */
+export const addEntryToNamedShow = async (
+  entry: Omit<NewFSEntry, 'play_order'> & { show_id: number },
+  caller: ShowEditCaller | null
+): Promise<{ entry: FSEntry; created: boolean; late: boolean }> =>
+  db.transaction(async (trx) => {
+    const { late, ended } = await assertMayAddToShow(trx, entry.show_id, caller, { lock: true });
+    if (!late) {
+      return entry.entry_type === 'breakpoint'
+        ? { ...(await addHourlyBreakpoint(entry, trx)), late }
+        : { entry: await addTrack(entry, trx), created: true, late };
+    }
+    // The body has no field for the hour a breakpoint marks, and the current one is not this show's. Recovering a
+    // missed marker is BS#2568.
+    if (entry.entry_type === 'breakpoint') {
+      throw new WxycError('Bad Request: a breakpoint cannot be added to a show that is not on the air', 400);
+    }
+    return { entry: await insertLateEntry(trx, entry, ended), created: true, late };
+  });
+
+/**
+ * Inserts an entry into a show that is no longer on the air, after the show's last entry and before the markers that
+ * close it, in both orders the flowsheet is read in: `add_time, id` (the public feed) and `play_order, id` (one show).
+ * The caller's transaction holds the show row FOR UPDATE, so late entries are placed one at a time.
+ *
+ * It takes the last entry's own `add_time`. Its id is higher, so it sorts after that entry, and any number of late
+ * entries share the instant and stay in the order they were added. The closing markers (`show_end`, and the co-host
+ * `dj_leave` rows `endShow` stamps with the same instant) have lower ids, so they must be strictly later: when they are
+ * not, which is what a takeover leaves, they move to one microsecond after it and `shows.end_time` follows. That
+ * happens at most once per show, however many entries are added, so the end of the edit window does not creep.
+ *
+ * The next show bounds it. An add that raced a takeover can leave the old show's last entry after the next show's
+ * start, and following it there would put a late entry in the live show.
+ *
+ * All timestamp arithmetic is in SQL and values travel as text: a JS `Date` drops the microseconds that decide the
+ * order (BS#3807).
+ */
+const insertLateEntry = async (
+  trx: Pick<typeof db, 'select' | 'insert' | 'update'>,
+  entry: Omit<NewFSEntry, 'play_order'> & { show_id: number },
+  ended: boolean
+): Promise<FSEntry> => {
+  const inShow = eq(flowsheet.show_id, entry.show_id);
+  const [marker] = ended
+    ? await trx
+        .select({ id: flowsheet.id, at: sql<string>`${flowsheet.add_time}::text` })
+        .from(flowsheet)
+        .where(and(inShow, eq(flowsheet.entry_type, 'show_end')))
+        .orderBy(desc(flowsheet.add_time), desc(flowsheet.id))
+        .limit(1)
+    : [];
+  const closing = marker
+    ? sql`(${flowsheet.id} = ${marker.id} OR (${flowsheet.entry_type} = 'dj_leave' AND ${flowsheet.add_time} = ${marker.at}::timestamptz))`
+    : sql`false`;
+
+  const started = sql`(SELECT ${shows.start_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id})`;
+  const nextStart = sql`(SELECT ${shows.start_time} FROM ${shows}
+    WHERE (${shows.start_time}, ${shows.id}) > (${started}, ${entry.show_id})
+    ORDER BY ${shows.start_time}, ${shows.id} LIMIT 1)`;
+  const [place] = await trx
+    .select({
+      // Two microseconds before the next show leaves one for the closing markers.
+      at: sql<string>`least(
+        coalesce(max(${flowsheet.add_time}) FILTER (WHERE NOT ${closing}), ${started}),
+        ${nextStart} - interval '2 microseconds'
+      )::text`,
+      play_order: sql<number>`coalesce(max(${flowsheet.play_order}) FILTER (WHERE NOT ${closing}), 0)::int + 1`,
+      closing_play_order: sql<number | null>`min(${flowsheet.play_order}) FILTER (WHERE ${closing})`,
+    })
+    .from(flowsheet)
+    .where(inShow);
+  const at = sql`${place.at}::timestamptz`;
+
+  if (marker) {
+    const shift = Math.max(0, place.play_order + 1 - (place.closing_play_order ?? 0));
+    await trx
+      .update(flowsheet)
+      .set({
+        add_time: sql`greatest(${flowsheet.add_time}, ${at} + interval '1 microsecond')`,
+        play_order: sql`${flowsheet.play_order} + ${shift}::int`,
+      })
+      .where(and(inShow, closing));
+    const markerTime = sql`(SELECT ${flowsheet.add_time} FROM ${flowsheet} WHERE ${flowsheet.id} = ${marker.id})`;
+    // Also fills an `end_time` that was never written: the new row's higher id hides the marker that said it ended.
+    await trx
+      .update(shows)
+      .set({ end_time: markerTime })
+      .where(and(eq(shows.id, entry.show_id), or(isNull(shows.end_time), sql`${shows.end_time} < ${markerTime}`)));
+  }
+
+  const [inserted] = await trx
+    .insert(flowsheet)
+    .values({ ...entry, add_time: at, play_order: place.play_order })
+    .returning();
+  return inserted;
 };
 
 export type ShowDetailsPatch = {
@@ -995,7 +1161,8 @@ export const updateShowDetails = async (
     if (!target) {
       throw new WxycError('Not Found: no show with that id', 404);
     }
-    assertMayEditShow(caller, target);
+    // `details`, not `entries`: the program and title close to the show's own DJs as soon as it ends (BS#2701).
+    assertMayEditShow(caller, target, 'details');
     await assertSpecialtyTaggable(patch.specialty_id, target.specialty_id);
     if (Object.keys(patch).length > 0) {
       await trx.update(shows).set(patch).where(eq(shows.id, show_id));
@@ -1833,7 +2000,9 @@ export const getLatestShow = async (): Promise<Show | undefined> => {
 /**
  * Operator close for abandoned shows (BS#2235). Backs
  * `GET /flowsheet/open-shows`, the replacement for tubafrenzy's
- * `EndShowServlet` + "Resume a Show" path, which retires 2026-09-07.
+ * `EndShowServlet` path, which retires 2026-09-07. It closes a show; what
+ * "Resume a Show" also allowed, fixing a past show's entries, is the edit
+ * window in `mayEditShow` (BS#2701).
  */
 
 /** Fewer entries than this on a non-current open show reads as abandoned. */
@@ -2186,14 +2355,22 @@ export const getShowById = async (show_id: number): Promise<Show | undefined> =>
  * import could touch, order by `add_time` instead (see `getEntriesByPage`'s
  * comment for why `add_time` needs an explicit `id` tie-break too).
  *
- * Callers: `joinShow` and `assertCallerMayWriteRow` (the row-write gate, BS#3455). Both guard on `end_time === null`.
+ * A late entry (BS#2701) is such a historical insert, made in routine use: it takes the highest id of an ended show.
+ * `insertLateEntry` therefore writes `end_time` in the same transaction when it was NULL, so the guard still holds.
+ *
+ * Callers: `joinShow`, `getOpenShows` and `forceEndShow`. Each guards on `end_time` being NULL, as does
+ * `resolveShowEndedAt`, which reads the same row for the edit gates (BS#3455).
  */
-export const isLatestEntryShowEnd = async (
+export const isLatestEntryShowEnd = async (showId: number): Promise<boolean> =>
+  (await lastLoggedEntry(showId))?.entry_type === 'show_end';
+
+/** The row most recently INSERTED into a show. See `isLatestEntryShowEnd` for what that does and does not answer. */
+const lastLoggedEntry = async (
   showId: number,
   executor: Pick<typeof db, 'select'> = db
-): Promise<boolean> => {
+): Promise<Pick<FSEntry, 'entry_type' | 'add_time'> | undefined> => {
   const [latest] = await executor
-    .select({ entry_type: flowsheet.entry_type })
+    .select({ entry_type: flowsheet.entry_type, add_time: flowsheet.add_time })
     .from(flowsheet)
     .where(eq(flowsheet.show_id, showId))
     // `id DESC` — see `lastLoggedShowEntryOrderBy` (@wxyc/database) for the
@@ -2201,7 +2378,7 @@ export const isLatestEntryShowEnd = async (
     // A third site lived in jobs/legacy-mirror-reconcile until BS#2403.
     .orderBy(...lastLoggedShowEntryOrderBy())
     .limit(1);
-  return latest?.entry_type === 'show_end';
+  return latest;
 };
 
 /**
@@ -2945,6 +3122,7 @@ export const getShowMetadata = async (show_id: number): Promise<ShowMetadata | u
     specialty_show_name: specialty_show_name,
     specialty,
     show_djs: showDJs,
+    editable_until: showEditableUntil(await resolveShowEndedAt(show[0])),
   };
 };
 

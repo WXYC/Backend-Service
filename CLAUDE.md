@@ -124,7 +124,7 @@ Code is organized as controllers (HTTP handling) → services (business logic) �
 Key middleware:
 
 - `requirePermissions` — JWT auth with role-based access control
-- `showMemberMiddleware` — Validates user is part of the active show
+- `showMemberMiddleware` — Validates user is part of the active show (on `POST /flowsheet`, only when the body names no `show_id`; see docs/api-routes.md)
 - `activeShow` — Checks for an active show
 - `anonymousAuth` — Validates better-auth session
 - `rateLimiting` — Rate limits on registration and song requests

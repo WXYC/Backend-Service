@@ -228,6 +228,19 @@ function resolveEventNowMs(event: CdcEvent): number {
   return typeof event.timestamp === 'number' ? event.timestamp : Date.now();
 }
 
+/**
+ * True when an INSERT placed its row in the past (BS#2701): a late entry, added to a show after it ended, takes the
+ * `add_time` of that show's last entry. `updated_at` is the transaction's own `now()` on every insert (the
+ * `bump_flowsheet_updated_at` trigger, migration 0084), and `add_time` defaults to the same `now()`, so on a live add
+ * the two are the same string and on a late one `add_time` is earlier. The difference is in the row itself, so every
+ * Backend instance reaches the same answer. Fails open like the age guard when either value is unreadable.
+ */
+function isPlacedInThePast(data: Record<string, unknown>): boolean {
+  const addTimeMs = parseAddTimeMs(data.add_time);
+  const insertedMs = parseAddTimeMs(data.updated_at);
+  return addTimeMs !== null && insertedMs !== null && addTimeMs < insertedMs;
+}
+
 type TrackInsertMatch = { data: Record<string, unknown>; id: number };
 
 /**
@@ -416,14 +429,11 @@ export function isAgeSuppressedUpdate(event: CdcEvent): boolean {
  *
  * **Residual the age guard does NOT cover**: a *recent* re-import — e.g. a
  * last-write tubafrenzy re-run (#1543) done hours after the plays it carries
- * actually aired — has an `add_time` inside the threshold window and still
- * broadcasts as if it were live. There is no purely local signal in this CDC
- * row that distinguishes "just played" from "just imported, but recently
- * aired," so the mitigation for that case is procedural, not code: run such
- * re-imports outside the live listening window, or narrow the threshold
- * (`LIVE_FS_INSERT_MAX_AGE_HOURS`) for the duration of the run — never `0`,
- * which is rejected (see `resolveLiveFsInsertMaxAgeMs`'s doc). See #2118's
- * "chronOrderID" discussion for the full shape of this residual.
+ * actually aired, or an entry a DJ adds to their show after it ended
+ * (BS#2701). Its `add_time` is inside the threshold window, and a subscriber
+ * would append a song from the show before as the newest one.
+ * `isPlacedInThePast` drops those however recent they are; `addEntry` sends a
+ * `refetch` for a late entry instead.
  *
  * Same `CLIENT_FACING_FLOWSHEET_COLUMNS` projection as the update broadcast
  * (BS#1534) — internal CDC columns never ride the anonymous stream. The payload
@@ -433,7 +443,9 @@ export function isAgeSuppressedUpdate(event: CdcEvent): boolean {
  */
 export function filterMetadataInsert(event: CdcEvent): LiveFsInsertEvent['payload'] | null {
   const match = matchTrackInsert(event);
-  if (!match) return null;
+  if (!match || isPlacedInThePast(match.data)) {
+    return null;
+  }
 
   const parsedAddTimeMs = parseAddTimeMs(match.data.add_time);
   if (

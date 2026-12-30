@@ -97,7 +97,7 @@ describe('schema: flowsheet_show_id_play_order_idx (composite index for per-show
     // shape: the SELECT must scope to one show.
     const serviceSource = fs.readFileSync(servicePath, 'utf-8');
     // Locate the function body, then assert its WHERE shape.
-    const fnMatch = serviceSource.match(/const nextPlayOrder = async \(showId: number\)[\s\S]*?\n};/);
+    const fnMatch = serviceSource.match(/const nextPlayOrder = async \(showId: number[\s\S]*?\n};/);
     if (!fnMatch) {
       throw new Error(
         'Could not locate nextPlayOrder() in flowsheet.service.ts. Did the function signature or body shape change?'
