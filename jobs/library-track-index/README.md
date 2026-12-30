@@ -1,6 +1,6 @@
 # library-track-index
 
-Fills the two tables catalog track search reads from, out of each record's compilation credits, pinned Discogs tracklist (which LML serves by `library.legacy_release_id`) or album metadata.
+Fills the two tables catalog track search reads from, out of each record's compilation credits, pinned Discogs tracklist (which LML serves by `library.legacy_release_id`) or album metadata. With a second switch on, it also keeps [the four lists](#typo-lists) for correcting a mistyped song title.
 
 ## Running it
 
@@ -11,6 +11,8 @@ Fills the two tables catalog track search reads from, out of each record's compi
 | anything else | refused, exit 1                                                                                                         |
 
 `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` must be `true` for either; otherwise the job logs that nothing was read or written and exits 0. It also needs `LIBRARY_METADATA_URL`, `LML_API_KEY` and the `DB_*` settings. It is a cron job, run with no arguments at 13:37 UTC every day (5:37 AM PST, 6:37 AM PDT), capped at 512m; with the variable unset each run does nothing. Production has had it set to `true` since 2026-12-28.
+
+`LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED` must also be `true` for the job to touch [the typo lists](#typo-lists). It defaults off, and with it off the job never names those tables.
 
 ```sh
 docker run --rm --env-file .env -e LIBRARY_TRACK_INDEX_REFRESH_ENABLED=true <image> [--dry-run]
@@ -184,6 +186,26 @@ Judge the rows that last `SELECT` lists. They have no batch, so one may be anoth
 ## Pins set by a music director
 
 A pin's batch can be `md-<user id>`. Changing such a pin can remove the record's rows from both tables. A missing pair of rows is rebuilt from the current pin by the next run; there is nothing to repair by hand.
+
+## Typo lists
+
+While `LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED` is strictly `true`, the job keeps four tables that catalog search will use to correct a mistyped song title. Nothing reads them yet. The statements are in `typo-lists.ts`.
+
+| Table                       | One row per                            | Holds                                                                                                     |
+| --------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `library_song_title_record` | record and distinct title              | the titles of `library_track_data.tracks` that hold a letter or digit, accent folded by `foldedText`      |
+| `library_song_title`        | distinct title                         | how many records hold it; a GIN trigram index serves `title % <typed>`                                    |
+| `library_song_word`         | distinct word of `library_track_index` | how many records hold it; words of 2 or more characters, letters and digits only, not all digits          |
+| `library_search_text`       | `library` record, tracks or not        | the folded `artist_name`, `album_title` and `alternate_artist_name`, then the record's track `search_doc` |
+
+- They are brought in line once the write pass has finished, deletes included, with what the stored `library`, `library_track_data` and `library_track_index` rows give. So the first run with the switch on fills them for every record, later runs repair any drift, and a record added or renamed during the day reaches them on the next run.
+- Each table is changed by one statement, so in one transaction and with no `TRUNCATE` or table swap: a reader sees it as it was or as it is now. The four are not one transaction together.
+- Only the difference is written. A run on an unchanged catalog writes and locks no row in them. Each changed table is `ANALYZE`d.
+- A refused pass floor, or a failed page, leaves them alone. When the count floor holds deletes, they are brought in line first and the run then exits 1.
+- A failed statement exits 1 and leaves its table, and the ones after it, as they were. Running the job again is safe.
+- A change to `foldedText` reaches them by itself on the next run, since every row is computed again.
+- `--dry-run` reports `typo_lists`: per table, the rows a run would add, remove and change. It compares with the rows stored now, so it does not include what that run's write pass would change first. A dry run whose pass floor does not hold reports none, since a run would not touch the tables.
+- The GIN indexes keep new entries in a pending list until autovacuum merges it, which slows trigram searches a little after a large night.
 
 ## Failures
 

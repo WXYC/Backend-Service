@@ -106,8 +106,18 @@ const emptyBatch = () => ({ retracked: [] as TrackRow[], moved: [] as TrackRow[]
 /**
  * Walk the whole id set and write what changed, one page per transaction, then
  * visit again what is to be removed. Throws when a floor refuses the run.
+ *
+ * `afterWrites` runs once the stored rows are settled, deletes included: also
+ * when the count floor holds some and the run is about to throw, never when the
+ * pass floor refuses the run or a page fails.
  */
-export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: Log, pinCounts: PinCounts) => {
+export const runWritePass = async (
+  lookup: PinnedLookup,
+  pageSize: number,
+  log: Log,
+  pinCounts: PinCounts,
+  afterWrites?: () => Promise<void>
+) => {
   const floors = await checkFloors(pinCounts);
   if (!floors.pass_floor_holds) {
     throw new Error(
@@ -273,6 +283,9 @@ export const runWritePass = async (lookup: PinnedLookup, pageSize: number, log: 
   await analyze();
   if (short) {
     log('warn', 'held', 'deletes held by the count floor', { ...counts });
+  }
+  await afterWrites?.();
+  if (short) {
     throw new Error(
       `count floor held ${counts.held} delete(s) or pin removal(s): ${short.pins} pins in the discogs-cache in the ${short.pass} pass, under 95% of the previous ${floors.previous_pins_in_cache}`
     );

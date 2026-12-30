@@ -6741,8 +6741,9 @@ const reattachDeferredReferences = async (
  *
  * **The excluded dependents are not synthesized.** `album_metadata`,
  * `library_identity`, `library_identity_source`,
- * `uncovered_release_search_markers`, `library_track_index` and
- * `library_track_data` are derived and their own jobs rebuild them; `album_review_submissions` is `ON DELETE SET NULL`, so the submission
+ * `uncovered_release_search_markers`, `library_track_index`,
+ * `library_track_data`, `library_song_title_record` and `library_search_text`
+ * are derived and their own jobs rebuild them; `album_review_submissions` is `ON DELETE SET NULL`, so the submission
  * survived the delete with a NULL `album_id` and there is nothing to replay.
  * They are absent from {@link RESTORE_PLAN} for that reason.
  * `unrecoverableDependentsForKinds` (`@wxyc/database`) is what names this

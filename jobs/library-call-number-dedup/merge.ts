@@ -169,6 +169,10 @@ export const FK_TARGETS: readonly FkTarget[] = [
   // row is regenerable, unlike album_metadata.
   { table: 'library_track_index', column: 'library_id', uniqueKey: ['library_id'] },
   { table: 'library_track_data', column: 'library_id', uniqueKey: ['library_id'] },
+  // BS#3989. Derived from the record and the two tables above, and rebuilt by
+  // the same writer; both ON DELETE cascade.
+  { table: 'library_song_title_record', column: 'library_id', uniqueKey: ['library_id', 'title'] },
+  { table: 'library_search_text', column: 'library_id', uniqueKey: ['library_id'] },
   // BS#2794. `intake_items` is the first table with TWO FKs into `library`, and
   // their delete rules differ (`album_id` cascades, `cited_album_id` sets
   // null), so they are separate entries. Neither column is unique, so a repoint

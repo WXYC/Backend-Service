@@ -14,21 +14,27 @@
  * already deleted: a partial pass must never read as "these records have no
  * pin". A floor that refuses the run ends it with exit 1 too.
  *
+ * With LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED on, the write pass also brings the
+ * song title, song word and search text lists (`typo-lists.ts`) in line with the
+ * stored rows, and `--dry-run` counts what that would change.
+ *
  * Invocation:
  *   docker run --rm --env-file .env -e LIBRARY_TRACK_INDEX_REFRESH_ENABLED=true <image> [--dry-run]
  *
  * Required env: LIBRARY_METADATA_URL, LML_API_KEY, DB_* (postgres connection).
- * LIBRARY_TRACK_INDEX_REFRESH_ENABLED defaults off.
+ * LIBRARY_TRACK_INDEX_REFRESH_ENABLED and LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED default off.
  */
 
 import { closeDatabaseConnection } from '@wxyc/database';
 import { PINNED_TRACKLISTS_BATCH_CAP, getPinnedTracklists } from '@wxyc/lml-client';
 import { createJobLogger, errorMessageWithCause as errorMessage } from '@wxyc/observability/job-logger';
 import { pinnedPages, type PinnedLookup, type PinnedRecord } from './query.js';
+import { previewTypoLists, reconcileTypoLists } from './typo-lists.js';
 import { checkFloors, removals, runWritePass } from './write.js';
 
 const JOB_NAME = 'library-track-index' as const;
 export const ENABLED_ENV = 'LIBRARY_TRACK_INDEX_REFRESH_ENABLED';
+export const TYPO_LISTS_ENV = 'LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED';
 
 const { initLogger, log, captureError, closeLogger } = createJobLogger({ jobName: JOB_NAME });
 
@@ -107,19 +113,32 @@ export const main = async (args: readonly string[] = process.argv.slice(2)): Pro
         `unknown arguments, so nothing was written; pass none, or --dry-run alone (got ${JSON.stringify(args)})`
       );
     }
+    const typoLists = process.env[TYPO_LISTS_ENV] === 'true';
     const { counts, removed_pins, pin_deletes, other_deletes } = await runDryRun(dryRun);
     if (dryRun) {
       const floors = await checkFloors(counts);
       // Only a lost pin waits for the count floor; the pass floor stops every delete.
       const would_delete = floors.pass_floor_holds ? other_deletes + (floors.deletes_allowed ? pin_deletes : 0) : 0;
       const held = floors.deletes_allowed ? 0 : removed_pins;
-      const report = { ...counts, removed_pins, ...floors, would_delete, held };
+      // A refused pass floor leaves the lists alone, so there is nothing to count.
+      const typo_lists = typoLists && floors.pass_floor_holds ? await previewTypoLists() : undefined;
+      const report = { ...counts, removed_pins, ...floors, would_delete, held, ...(typo_lists && { typo_lists }) };
       log('info', 'finished', 'DRY RUN done; nothing was written', report);
       return;
     }
     log('info', 'counted', 'counting pass done; starting the write pass', { ...counts });
-    const written = await runWritePass(lookup, PINNED_TRACKLISTS_BATCH_CAP, log, counts);
-    log('info', 'finished', 'write run done', { ...counts, ...written });
+    let typo_lists: Awaited<ReturnType<typeof reconcileTypoLists>> | undefined;
+    const afterWrites = async () => {
+      typo_lists = await reconcileTypoLists(log);
+    };
+    const written = await runWritePass(
+      lookup,
+      PINNED_TRACKLISTS_BATCH_CAP,
+      log,
+      counts,
+      typoLists ? afterWrites : undefined
+    );
+    log('info', 'finished', 'write run done', { ...counts, ...written, ...(typo_lists && { typo_lists }) });
   } catch (err) {
     captureError(err, 'main');
     log('error', 'failed', `${JOB_NAME} failed: ${errorMessage(err)}`);

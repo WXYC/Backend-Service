@@ -228,6 +228,8 @@ export const UNRECOVERABLE_DEPENDENTS = [
   'album_review_submissions',
   'library_track_index',
   'library_track_data',
+  'library_song_title_record',
+  'library_search_text',
 ];
 export const UNRECOVERABLE_ARTIST_DEPENDENTS = [
   'artist_search_alias',
@@ -934,6 +936,22 @@ export const compilation_track_artist = {
 export const library_track_index = {
   library_id: 'library_track_index.library_id',
   search_doc: 'library_track_index.search_doc',
+};
+export const library_song_title_record = {
+  library_id: 'library_song_title_record.library_id',
+  title: 'library_song_title_record.title',
+};
+export const library_song_title = {
+  title: 'library_song_title.title',
+  records: 'library_song_title.records',
+};
+export const library_song_word = {
+  word: 'library_song_word.word',
+  records: 'library_song_word.records',
+};
+export const library_search_text = {
+  library_id: 'library_search_text.library_id',
+  search_doc: 'library_search_text.search_doc',
 };
 export const library_track_data = {
   library_id: 'library_track_data.library_id',

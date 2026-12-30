@@ -197,6 +197,18 @@ describe('library-call-number-dedup — REAL merge functions (real PG)', () => {
           INSERT INTO ${sql(SCHEMA)}.library_track_data (library_id, source, tracks, fingerprint)
           VALUES (${id}, 'override', '[]'::jsonb, ${`fp-${id}`})`,
       ],
+      [
+        'library_song_title_record',
+        (id) => sql`
+          INSERT INTO ${sql(SCHEMA)}.library_song_title_record (library_id, title)
+          VALUES (${id}, 'la paradoja')`,
+      ],
+      [
+        'library_search_text',
+        (id) => sql`
+          INSERT INTO ${sql(SCHEMA)}.library_search_text (library_id, search_doc)
+          VALUES (${id}, to_tsvector('simple', ${`juana molina ${id}`}))`,
+      ],
     ])('%s', (table, insertFor) => {
       it('repoints the loser’s row when the survivor has none', async () => {
         const a = await seedAlbum({ title: 'DOGA', codeNumber: 11 });
@@ -448,6 +460,9 @@ describe('library-call-number-dedup — REAL merge functions (real PG)', () => {
       // writer. Both cascade, so a merge must repoint them before the loser goes.
       'library_track_index.library_id': 'CASCADE',
       'library_track_data.library_id': 'CASCADE',
+      // BS#3989. Derived too, and cascading.
+      'library_song_title_record.library_id': 'CASCADE',
+      'library_search_text.library_id': 'CASCADE',
     };
 
     it('matches the delete actions the database actually enforces', async () => {
