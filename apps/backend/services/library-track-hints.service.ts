@@ -202,19 +202,23 @@ function hintsByRecord(rows: HintRow[]): Map<number, TrackMatchHint[]> {
  * @param titleIds Records the title correction found.
  * @param titles The corrected titles, folded, closest first.
  * @param alternatives One `tsquery` group for each typed word, such as `blue` or `nile | nil` or `zz:*`.
+ * @param from What runs the read, so that a caller can bound it in a transaction.
  * @returns Hints by record id, with no entry for a record that has none.
  */
-export async function readCorrectedSongHints({
-  wordIds,
-  titleIds,
-  titles,
-  alternatives,
-}: {
-  wordIds: number[];
-  titleIds: number[];
-  titles: string[];
-  alternatives: string[];
-}): Promise<Map<number, TrackMatchHint[]>> {
+export async function readCorrectedSongHints(
+  {
+    wordIds,
+    titleIds,
+    titles,
+    alternatives,
+  }: {
+    wordIds: number[];
+    titleIds: number[];
+    titles: string[];
+    alternatives: string[];
+  },
+  from: Pick<typeof db, 'execute'> = db
+): Promise<Map<number, TrackMatchHint[]>> {
   if (wordIds.length === 0 && titleIds.length === 0) return new Map();
 
   const groups = alternatives.map((group) => group.split(' | ').map((word) => word.replace(/:\*$/, '')));
@@ -240,7 +244,7 @@ export async function readCorrectedSongHints({
       ? sql`CASE WHEN ${wordRow} THEN NULL ELSE array_position(ARRAY[${valuesOf(titles)}]::text[], ${foldedTitle}) END`
       : sql`NULL::int`;
   const best = sql`title_place ASC, (position IS NULL) ASC, position_key ASC, ord ASC`;
-  const rows = (await db.execute(sql`
+  const rows = (await from.execute(sql`
     SELECT ${library_track_data.library_id} AS id, ${library_track_data.source} AS source,
            hint.title, hint.position, hint.artist_credit, ${wordRow} AS word_row
     FROM ${library_track_data}

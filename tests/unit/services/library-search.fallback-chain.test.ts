@@ -35,9 +35,20 @@ import { resetConfig as resetSongTitleTypoConfig } from '../../../apps/backend/c
 const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<unknown[]>>;
 
 type Step =
-  'match' | 'view-only' | 'fuzzy' | 'threshold' | 'titles' | 'title-rows' | 'songs' | 'compilation' | 'view' | 'count';
+  | 'match'
+  | 'view-only'
+  | 'fuzzy'
+  | 'time-limit'
+  | 'threshold'
+  | 'titles'
+  | 'title-rows'
+  | 'songs'
+  | 'compilation'
+  | 'view'
+  | 'count';
 const stepOf = (statement: string): Step => {
   if (statement.includes('pg_trgm.similarity_threshold')) return 'threshold';
+  if (statement.includes("set_config('statement_timeout'")) return 'time-limit';
   if (statement.includes('fix_title')) return 'titles';
   if (statement.includes('AS word_row')) return 'songs';
   if (statement.includes('cta_track_title')) return 'compilation';
@@ -418,9 +429,11 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
     expect(steps().filter((step) => step !== 'view-only')).toEqual([
       'match',
       'fuzzy',
+      'time-limit',
       'threshold',
       'titles',
       'title-rows',
+      'time-limit',
       'songs',
     ]);
   });
@@ -472,6 +485,7 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
     expect(steps().filter((step) => step !== 'view-only')).toEqual([
       'match',
       'fuzzy',
+      'time-limit',
       'threshold',
       'titles',
       'compilation',
@@ -488,6 +502,83 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
       expect(statements().filter((statement) => typoTables.test(statement))).toEqual([]);
     }
   );
+
+  /** The statement of a step fails, as one past its time limit does. The error carries the typed text. */
+  const failing = (step: Step) =>
+    execute.mockImplementation((query) => {
+      const at = stepOf(renderSql(query));
+      return at === step
+        ? Promise.reject(
+            Object.assign(new Error('Failed query: params: back babby'), {
+              name: 'DrizzleQueryError',
+              cause: { code: '57014' },
+            })
+          )
+        : Promise.resolve(found[at] ?? []);
+    });
+
+  it.each<[Step]>([['time-limit'], ['threshold'], ['titles'], ['title-rows']])(
+    'answers as with the flag off when the %s statement fails',
+    async (step) => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      for (const rows of [{ fuzzy: [row(4, { album_rank: 1 })] }, { compilation: compiled }]) {
+        found = { ...rows, titles: ranking([[2, false]]), 'title-rows': [row(2)] };
+        execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
+        enable(null);
+        execute.mockClear();
+        __resetTrackSearchCacheForTests();
+        const off = await search('back babby');
+        const offSteps = steps();
+        execute.mockClear();
+        mockCapture.mockClear();
+        __resetTrackSearchCacheForTests();
+
+        enable();
+        failing(step);
+
+        expect(await search('back babby')).toEqual(off);
+        // Every step that runs without it still runs.
+        expect(steps().filter((ran) => offSteps.includes(ran))).toEqual(offSteps);
+        expect(events()).toEqual([
+          expect.objectContaining({
+            properties: expect.objectContaining({ outcome: 'error', word_rows: 0, title_rows: 0 }),
+          }),
+        ]);
+      }
+      expect(warn.mock.calls.flat().join(' ')).toContain('57014');
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('babby');
+      warn.mockRestore();
+    }
+  );
+
+  it('keeps the rows, without their songs, when the songs cannot be read', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    enable();
+    found = { fuzzy: [row(4, { album_rank: 1 })], titles: ranking([[2, false]]), 'title-rows': [row(2)] };
+    failing('songs');
+
+    const results = await search('back babby');
+
+    expect(results.map(({ id }) => id)).toEqual([4, 2]);
+    expect(results[1]).not.toHaveProperty('matched_via');
+    expect(events()).toEqual([
+      expect.objectContaining({
+        properties: expect.objectContaining({ outcome: 'ok', hints_outcome: 'error', title_rows: 1 }),
+      }),
+    ]);
+    expect(warn.mock.calls.flat().join(' ')).toContain('57014');
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('babby');
+    warn.mockRestore();
+  });
+
+  it('limits the time of its own statements, and edits no long word', async () => {
+    enable();
+
+    await search('back babby');
+
+    expect(statementOf('time-limit')).toContain("set_config('statement_timeout', '1000', true)");
+    expect(statementOf('titles')).toContain('length(w) BETWEEN 3 AND 32');
+  });
 
   it('sends one event with counts and no text', async () => {
     enable();
@@ -512,6 +603,8 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
         properties: {
           endpoint: endpoint === 'GET /library/' ? 'library' : 'query',
           word_count: 2,
+          outcome: 'ok',
+          hints_outcome: 'ok',
           word_correction: true,
           word_rows: 1,
           title_rows: 2,

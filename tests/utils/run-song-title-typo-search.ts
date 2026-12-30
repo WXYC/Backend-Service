@@ -9,7 +9,7 @@
  *   `searchLibraryViewRows`, `GET /library/`'s search. Each answers `{ closest, rows: [{ id, hints }] }`.
  * - `explain`: typed texts, each answered with the lines of `EXPLAIN (ANALYZE)` of the ranking statement.
  * - `leak`: a typed text. Answers the name guess's ids before and after the step ran for it on every pooled
- *   connection, and each connection's similarity threshold afterwards.
+ *   connection, and each connection's similarity threshold and statement timeout afterwards.
  *
  * Prints one `SEARCH_RESULT:{ answers, plans, leaked }` line.
  */
@@ -63,11 +63,16 @@ const main = async (): Promise<void> => {
     const before = await nameGuess(leak);
     const step = { limit: 5, listed: new Set<number>(), ranked: sql`TRUE`, shown: undefined };
     // As many at once as the pool holds, so that every connection has run it.
-    await Promise.all(Array.from({ length: CONNECTIONS }, () => correctSongTitle(leak, step)));
+    const runStep = async () => {
+      const { rows, songHints } = await correctSongTitle(leak, step);
+      await songHints(rows.map((row) => row.id));
+    };
+    await Promise.all(Array.from({ length: CONNECTIONS }, runStep));
     const settings = await Promise.all(
       Array.from({ length: CONNECTIONS }, () =>
         db.execute(sql`SELECT pg_backend_pid() AS pid, similarity('a', 'a') AS loaded,
-          current_setting('pg_trgm.similarity_threshold') AS threshold, pg_sleep(0.1)`)
+          current_setting('pg_trgm.similarity_threshold') AS threshold,
+          current_setting('statement_timeout') AS timeout, pg_sleep(0.1)`)
       )
     );
     leaked = {
@@ -75,6 +80,7 @@ const main = async (): Promise<void> => {
       after: await nameGuess(leak),
       connections: new Set(settings.map(([row]) => row.pid)).size,
       thresholds: [...new Set(settings.map(([row]) => row.threshold))],
+      timeouts: [...new Set(settings.map(([row]) => row.timeout))],
     };
   }
   console.log(`SEARCH_RESULT:${JSON.stringify({ answers, plans, leaked })}`);

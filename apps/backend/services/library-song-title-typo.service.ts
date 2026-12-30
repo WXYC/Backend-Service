@@ -33,9 +33,25 @@ const MAX_ALTERNATIVES = 5;
 /** Shorter words have too many spellings one edit away to mean anything. */
 const MIN_EDITED_LENGTH = 3;
 /** A longer word gets no edited spellings: there are about 73 per character, each as long as the word. */
-const MAX_EDITED_LENGTH = 64;
+const MAX_EDITED_LENGTH = 32;
+/**
+ * The longest one statement of the step may run, in milliseconds. The step is an extra on an answer the search has
+ * without it, so it must give up long before the request's own limit.
+ */
+const STEP_STATEMENT_TIMEOUT_MS = 1000;
 /** What an edit may delete to, replace with or insert. */
 const EDIT_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Run `read` in a transaction of its own, under {@link STEP_STATEMENT_TIMEOUT_MS}, set for that transaction only. */
+const withTimeLimit = <T>(read: (tx: Transaction) => Promise<T>): Promise<T> =>
+  db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT set_config('statement_timeout', '${sql.raw(String(STEP_STATEMENT_TIMEOUT_MS))}', true)`
+    );
+    return read(tx);
+  });
 
 /**
  * The statement that ranks the records, one row whatever it finds. It must run with the similarity threshold at
@@ -173,7 +189,7 @@ export async function correctSongTitle(
   { limit, listed, ranked, shown }: { limit: number; listed: ReadonlySet<number>; ranked: SQL; shown: SQL | undefined }
 ): Promise<SongTitleCorrection> {
   // Local to the transaction: the name guess, on the same pooled connections, relies on the default threshold.
-  const [found] = await db.transaction(async (tx) => {
+  const [found] = await withTimeLimit(async (tx) => {
     await tx.execute(
       sql`SELECT set_config('pg_trgm.similarity_threshold', '${sql.raw(String(TITLE_SIMILARITY_THRESHOLD))}', true)`
     );
@@ -191,14 +207,16 @@ export async function correctSongTitle(
     wordCorrection: found?.word_ran ?? false,
     wordRows,
     titleRows: rows.length - wordRows,
-    songHints: (ids) => {
+    songHints: async (ids) => {
       const added = ids.filter((id) => byWord.has(id));
-      return readCorrectedSongHints({
+      if (added.length === 0) return new Map();
+      const read = {
         wordIds: added.filter((id) => byWord.get(id)),
         titleIds: added.filter((id) => !byWord.get(id)),
         titles: found?.titles ?? [],
         alternatives: found?.alternatives ?? [],
-      });
+      };
+      return withTimeLimit((tx) => readCorrectedSongHints(read, tx));
     },
   };
 }
