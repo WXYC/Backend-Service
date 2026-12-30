@@ -1083,7 +1083,7 @@ export const addEntryToNamedShow = async (
 const findClosingMarkers = async (
   trx: Pick<typeof db, 'select'>,
   show_id: number
-): Promise<{ show_end_id: number; isClosing: SQL } | undefined> => {
+): Promise<{ show_end_id: number; show_end_at: string; isClosing: SQL } | undefined> => {
   const [end] = await trx
     .select({ id: flowsheet.id, at: sql<string>`${flowsheet.add_time}::text` })
     .from(flowsheet)
@@ -1093,6 +1093,7 @@ const findClosingMarkers = async (
   return (
     end && {
       show_end_id: end.id,
+      show_end_at: end.at,
       isClosing: sql`(${flowsheet.id} = ${end.id} OR (${flowsheet.entry_type} = 'dj_leave' AND ${flowsheet.add_time} = ${end.at}::timestamptz))`,
     }
   );
@@ -1110,8 +1111,11 @@ const findClosingMarkers = async (
  * not, which is what a takeover leaves, they move to one microsecond after it and `shows.end_time` follows. That
  * happens at most once per show, however many entries are added, so the end of the edit window does not creep.
  *
- * The next show bounds it. An add that raced a takeover can leave the old show's last entry after the next show's
- * start, and following it there would put a late entry in the live show.
+ * The show that came next bounds it. An add that raced a takeover can leave the old show's last entry after that show's
+ * start, and following it there would put a late entry in the live show. Only a show that started once this one had
+ * ended came next: one that started earlier, or at the same instant, overlaps this show's ordinary entries (production
+ * has both), and bounding by it would put the late entry among them or before them. A show nobody closed has no bound.
+ * Nothing goes before the show's own start.
  *
  * All timestamp arithmetic is in SQL and values travel as text: a JS `Date` drops the microseconds that decide the
  * order (BS#3807).
@@ -1126,16 +1130,18 @@ const insertLateEntry = async (
   const closing = markers?.isClosing ?? sql`false`;
 
   const started = sql`(SELECT ${shows.start_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id})`;
-  const nextStart = sql`(SELECT ${shows.start_time} FROM ${shows}
-    WHERE (${shows.start_time}, ${shows.id}) > (${started}, ${entry.show_id})
-    ORDER BY ${shows.start_time}, ${shows.id} LIMIT 1)`;
+  // The later of the two records of the end; either can be missing, and `greatest` skips a NULL.
+  const endedAt = sql`greatest(
+    (SELECT ${shows.end_time} FROM ${shows} WHERE ${shows.id} = ${entry.show_id}), ${markers?.show_end_at ?? null}::timestamptz)`;
+  const nextStart = sql`(SELECT min(${shows.start_time}) FROM ${shows}
+    WHERE ${shows.start_time} >= ${endedAt} AND ${shows.id} <> ${entry.show_id})`;
   const [place] = await trx
     .select({
       // Two microseconds before the next show leaves one for the closing markers.
-      at: sql<string>`least(
+      at: sql<string>`greatest(${started}, least(
         coalesce(max(${flowsheet.add_time}) FILTER (WHERE NOT ${closing}), ${started}),
         ${nextStart} - interval '2 microseconds'
-      )::text`,
+      ))::text`,
       play_order: sql<number>`coalesce(max(${flowsheet.play_order}) FILTER (WHERE NOT ${closing}), 0)::int + 1`,
       closing_play_order: sql<number | null>`min(${flowsheet.play_order}) FILTER (WHERE ${closing})`,
     })
