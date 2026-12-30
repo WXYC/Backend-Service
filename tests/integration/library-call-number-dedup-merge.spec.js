@@ -161,6 +161,49 @@ describe('library-call-number-dedup — REAL merge functions (real PG)', () => {
     });
   });
 
+  // BS#3989. The song title and search text lists hold one row per title and per record, so counted as
+  // references they would outweigh plays and hand the slot to the copy with the longer tracklist.
+  describe('the survivor and the derived lists', () => {
+    it.each([
+      ['empty', false],
+      ['filled', true],
+    ])('is the played record with the lists %s', async (_state, filled) => {
+      const played = await seedAlbum({ title: 'On Your Own Love Again', codeNumber: 14 });
+      const tracked = await seedAlbum({ title: 'On Your Own Love Again', codeNumber: 14 });
+      await sql`
+        INSERT INTO ${sql(SCHEMA)}.flowsheet (album_id, play_order)
+        SELECT ${played}, n FROM generate_series(1, 10) n
+      `;
+      try {
+        await sql`
+          INSERT INTO ${sql(SCHEMA)}.library_track_data (library_id, source, tracks, fingerprint)
+          VALUES (${tracked}, 'override', '[]'::jsonb, 'abc')
+        `;
+        await sql`
+          INSERT INTO ${sql(SCHEMA)}.library_track_index (library_id, search_doc)
+          VALUES (${tracked}, to_tsvector('simple', 'back baby'))
+        `;
+        if (filled) {
+          await sql`
+            INSERT INTO ${sql(SCHEMA)}.library_song_title_record (library_id, title)
+            SELECT ${tracked}, 'back, baby ' || n FROM generate_series(1, 14) n
+          `;
+          await sql`
+            INSERT INTO ${sql(SCHEMA)}.library_search_text (library_id, search_doc)
+            SELECT id, to_tsvector('simple', 'jessica pratt') FROM ${sql(SCHEMA)}.library
+             WHERE id IN (${played}, ${tracked})
+          `;
+        }
+
+        const plan = (await merge.planSlots([await slotFor(14)]))[0];
+
+        expect(plan).toMatchObject({ kind: 'merge', survivorId: played, loserIds: [tracked] });
+      } finally {
+        await sql`DELETE FROM ${sql(SCHEMA)}.flowsheet WHERE album_id IN (${played}, ${tracked})`;
+      }
+    });
+  });
+
   describe('unique-key collisions', () => {
     it('drops the loser’s album_metadata when the survivor already has one (PK collision)', async () => {
       const a = await seedAlbum({ title: 'Sisa Pacha', codeNumber: 6 });
