@@ -1,7 +1,7 @@
 /**
  * The track hints (`matched_via`) of the shared catalog matcher's results: the tracks that show a DJ why a record
- * matched on a track level. One read of `library_track_data`, for the page's rows only, so its cost does not grow
- * with the number of matches.
+ * matched on a track level. One read of `library_track_data`, for the records asked about only: the page's rows, so its
+ * cost does not grow with the number of matches, or for a corrected song title the records that step found.
  *
  * The words are compared in SQL, by the text search that the track levels use on `library_track_index`: each track's
  * title and credits are folded and vectorized as `jobs/library-track-index` builds `search_doc`. Case, accents and
@@ -13,7 +13,7 @@ import { db, foldedTerm, foldedText, library, library_track_data } from '@wxyc/d
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 
 /** Enough for the DJ site to show its three chips and count the rest as "+N more", with the payload bounded. */
-const MAX_TRACK_HINTS = 10;
+export const MAX_TRACK_HINTS = 10;
 
 /**
  * Put between a track's title and each of its credits in what `to_tsvector` reads, then deleted from the vector, which
@@ -195,19 +195,20 @@ function hintsByRecord(rows: HintRow[]): Map<number, TrackMatchHint[]> {
 }
 
 /**
- * The songs that a record found through a corrected song title was found through, at most {@link MAX_TRACK_HINTS} a
- * record. For a record of the word correction they are the tracks whose title and credits hold every word of the
- * corrected query; for one of the title correction, the tracks with one of the corrected titles, closest title first.
- * Tracks with one title and credit give one hint. One read of `library_track_data`, for the records asked about only.
+ * Every song that a record found through a corrected song title was found through. There is no limit a record: the
+ * closest-spelling step scores all of them, and a caller shows at most {@link MAX_TRACK_HINTS}. For a record of the
+ * word correction they are the tracks whose title and credits hold every word of the corrected query; for one of the
+ * title correction, the tracks with one of the corrected titles, closest title first. Tracks with one title and credit
+ * are one song. One read of `library_track_data`, for the records asked about only.
  *
  * @param wordIds Records the word correction found.
  * @param titleIds Records the title correction found.
  * @param titles The corrected titles, folded, closest first.
  * @param alternatives One `tsquery` group for each typed word, such as `blue` or `nile | nil` or `zz:*`.
  * @param from What runs the read, so that a caller can bound it in a transaction.
- * @returns Hints by record id, with no entry for a record that has none.
+ * @returns Songs by record id, in the order to show them, with no entry for a record that has none.
  */
-export async function readCorrectedSongHints(
+export async function readCorrectedSongs(
   {
     wordIds,
     titleIds,
@@ -267,7 +268,6 @@ export async function readCorrectedSongHints(
         ORDER BY title, artist_credit, ${best}
       ) AS distinct_tracks
       ORDER BY ${best}
-      LIMIT ${MAX_TRACK_HINTS}
     ) AS hint
     WHERE ${library_track_data.library_id} IN (${valuesOf([...wordIds, ...titleIds])})
     ORDER BY ${library_track_data.library_id}, ${best}

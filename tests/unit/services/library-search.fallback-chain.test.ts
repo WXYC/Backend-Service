@@ -43,6 +43,7 @@ type Step =
   | 'titles'
   | 'title-rows'
   | 'songs'
+  | 'score'
   | 'compilation'
   | 'view'
   | 'count';
@@ -58,6 +59,9 @@ const stepOf = (statement: string): Step => {
   }
   if (statement.includes('AS word_row')) {
     return 'songs';
+  }
+  if (statement.includes('jsonb_to_recordset') && statement.includes('AS t(id int, text text)')) {
+    return 'score';
   }
   if (statement.includes('cta_track_title')) return 'compilation';
   if (statement.includes('MATERIALIZED')) return 'match';
@@ -445,6 +449,8 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
       'title-rows',
       'time-limit',
       'songs',
+      'time-limit',
+      'score',
     ]);
   });
 
@@ -457,34 +463,94 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
     expect(db.transaction).toHaveBeenCalled();
   });
 
-  it('lists name guesses first, without songs, then the records not already listed', async () => {
+  /** The scoring statement's answer. */
+  const scored = (scores: Record<number, number>) =>
+    Object.entries(scores).map(([id, score]) => ({ id: Number(id), score }));
+  const names = (...ids: number[]) => ids.map((id, i) => row(id, { album_rank: i + 1 }));
+
+  it.each<[string, Record<number, number>, number[]]>([
+    ['every corrected title is closer', { 4: 0.3, 5: 0.2, 2: 0.9, 6: 0.8 }, [2, 6, 4, 5]],
+    ['every name guess is closer', { 4: 0.9, 5: 0.8, 2: 0.3, 6: 0.2 }, [4, 5, 2, 6]],
+    ['the two kinds alternate', { 4: 0.6, 5: 0.4, 2: 0.7, 6: 0.5 }, [2, 4, 6, 5]],
+    ['a later name guess is closest', { 4: 0.3, 5: 0.9, 2: 0.5, 6: 0.4 }, [5, 2, 6, 4]],
+    ['all tie: name guesses first, each kind in its own order', { 4: 0.5, 5: 0.5, 2: 0.5, 6: 0.5 }, [4, 5, 2, 6]],
+  ])('lists name guesses and corrected titles as one list, closest first: %s', async (_label, scores, ids) => {
     enable();
     found = {
-      fuzzy: [row(4, { album_rank: 1 })],
+      fuzzy: names(4, 5),
       titles: ranking([
-        [4, false],
         [2, false],
+        [6, false],
       ]),
-      'title-rows': [row(2)],
+      'title-rows': [row(2), row(6)],
       songs: [hint(2)],
+      score: scored(scores),
     };
 
     const results = await search('back babby');
 
-    expect(results.map(({ id }) => id)).toEqual([4, 2]);
-    expect(results[0]).not.toHaveProperty('matched_via');
-    expect(results[1]).toHaveProperty('matched_via', [wireHint]);
-    expect(statementOf('title-rows')).not.toMatch(/ARRAY\[4/);
+    expect(results.map(({ id }) => id)).toEqual(ids);
+    expect(results.find(({ id }) => id === 2)).toHaveProperty('matched_via', [wireHint]);
+    expect(results.find(({ id }) => id === 4)).not.toHaveProperty('matched_via');
   });
 
-  it('does not run when the name guess fills the page', async () => {
+  it('lists a record found both ways once, scored on its names and songs, with its songs', async () => {
     enable();
-    found = { fuzzy: [1, 2, 3, 4, 5].map((id) => row(id, { album_rank: id })) };
+    found = {
+      fuzzy: names(4, 5),
+      titles: ranking([
+        [5, false],
+        [2, false],
+      ]),
+      'title-rows': [row(5), row(2)],
+      songs: [hint(5)],
+      score: scored({ 4: 0.6, 5: 0.9, 2: 0.3 }),
+    };
 
-    await search('back babby');
+    const results = await search('back babby');
 
-    expect(steps()).not.toContain('titles');
-    expect(events()).toEqual([]);
+    expect(results.map(({ id }) => id)).toEqual([5, 4, 2]);
+    expect(results[0]).toHaveProperty('matched_via', [wireHint]);
+    // One score a record, the highest over all its texts.
+    expect(statementOf('score')).toContain('max(similarity(');
+    expect(statementOf('score')).toContain('GROUP BY t.id');
+    const texts = JSON.parse(/(\[\{.*\}\])/.exec(statementOf('score'))[1]) as { id: number; text: string | null }[];
+    expect(texts.filter(({ id }) => id === 5).map(({ text }) => text)).toEqual([
+      'Stereolab',
+      'Album 5',
+      'Back, Baby',
+      null,
+    ]);
+  });
+
+  it('runs when the name guess fills the page, and cuts the page after the merge', async () => {
+    enable();
+    found = {
+      fuzzy: names(1, 2, 3, 4, 5),
+      titles: ranking([[9, false]]),
+      'title-rows': [row(9)],
+      songs: [hint(9)],
+      score: scored({ 1: 0.5, 2: 0.45, 3: 0.4, 4: 0.35, 5: 0.3, 9: 0.8 }),
+    };
+
+    const results = await search('back babby');
+
+    expect(results.map(({ id }) => id)).toEqual([9, 1, 2, 3, 4]);
+    expect(events()).toEqual([
+      expect.objectContaining({ properties: expect.objectContaining({ outcome: 'ok', title_rows: 1 }) }),
+    ]);
+  });
+
+  it('scores every song the step matched, and names at most ten', async () => {
+    enable();
+    const songs = Array.from({ length: 12 }, (_, i) => ({ ...hint(2), title: `Back, Baby ${i + 1}` }));
+    found = { titles: ranking([[2, true]], true), 'title-rows': [row(2)], songs };
+
+    const [result] = await search('back babby');
+
+    expect(statementOf('songs')).not.toContain('LIMIT');
+    expect(statementOf('score')).toContain('Back, Baby 12');
+    expect((result as { matched_via?: unknown[] }).matched_via).toHaveLength(10);
   });
 
   it('goes on to the later steps when it finds no record', async () => {
@@ -527,55 +593,44 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
         : Promise.resolve(found[at] ?? []);
     });
 
-  it.each<[Step]>([['time-limit'], ['threshold'], ['titles'], ['title-rows']])(
-    'answers as with the flag off when the %s statement fails',
-    async (step) => {
-      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-      for (const rows of [{ fuzzy: [row(4, { album_rank: 1 })] }, { compilation: compiled }]) {
-        found = { ...rows, titles: ranking([[2, false]]), 'title-rows': [row(2)] };
-        execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
-        enable(null);
-        execute.mockClear();
-        __resetTrackSearchCacheForTests();
-        const off = await search('back babby');
-        const offSteps = steps();
-        execute.mockClear();
-        mockCapture.mockClear();
-        __resetTrackSearchCacheForTests();
-
-        enable();
-        failing(step);
-
-        expect(await search('back babby')).toEqual(off);
-        // Every step that runs without it still runs.
-        expect(steps().filter((ran) => offSteps.includes(ran))).toEqual(offSteps);
-        expect(events()).toEqual([
-          expect.objectContaining({
-            properties: expect.objectContaining({ outcome: 'error', word_rows: 0, title_rows: 0 }),
-          }),
-        ]);
-      }
-      expect(warn.mock.calls.flat().join(' ')).toContain('57014');
-      expect(warn.mock.calls.flat().join(' ')).not.toContain('babby');
-      warn.mockRestore();
-    }
-  );
-
-  it('keeps the rows, without their songs, when the songs cannot be read', async () => {
+  it.each<[Step, string]>([
+    ['time-limit', 'ok'],
+    ['threshold', 'ok'],
+    ['titles', 'ok'],
+    ['title-rows', 'ok'],
+    ['songs', 'error'],
+    ['score', 'ok'],
+  ])('answers as with the flag off when the %s statement fails', async (step, hintsOutcome) => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    enable();
-    found = { fuzzy: [row(4, { album_rank: 1 })], titles: ranking([[2, false]]), 'title-rows': [row(2)] };
-    failing('songs');
+    for (const rows of [{ fuzzy: [row(4, { album_rank: 1 })] }, { compilation: compiled }]) {
+      found = { ...rows, titles: ranking([[2, false]]), 'title-rows': [row(2)], songs: [hint(2)] };
+      execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
+      enable(null);
+      execute.mockClear();
+      __resetTrackSearchCacheForTests();
+      const off = await search('back babby');
+      const offSteps = steps();
+      execute.mockClear();
+      mockCapture.mockClear();
+      __resetTrackSearchCacheForTests();
 
-    const results = await search('back babby');
+      enable();
+      failing(step);
 
-    expect(results.map(({ id }) => id)).toEqual([4, 2]);
-    expect(results[1]).not.toHaveProperty('matched_via');
-    expect(events()).toEqual([
-      expect.objectContaining({
-        properties: expect.objectContaining({ outcome: 'ok', hints_outcome: 'error', title_rows: 1 }),
-      }),
-    ]);
+      expect(await search('back babby')).toEqual(off);
+      // Every step that runs without it still runs.
+      expect(steps().filter((ran) => offSteps.includes(ran))).toEqual(offSteps);
+      expect(events()).toEqual([
+        expect.objectContaining({
+          properties: expect.objectContaining({
+            outcome: 'error',
+            hints_outcome: hintsOutcome,
+            word_rows: 0,
+            title_rows: 0,
+          }),
+        }),
+      ]);
+    }
     expect(warn.mock.calls.flat().join(' ')).toContain('57014');
     expect(warn.mock.calls.flat().join(' ')).not.toContain('babby');
     warn.mockRestore();
@@ -627,7 +682,7 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
 });
 
 describe('corrected song titles on a later page', () => {
-  it('reads songs for the rows of the page alone, and sends no event', async () => {
+  it('scores the whole list again, so that pages agree, and sends no event', async () => {
     process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
     process.env.CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED = 'true';
     resetAll();
@@ -657,7 +712,7 @@ describe('corrected song titles on a later page', () => {
     // The chain's answer holds no more than one page.
     expect(results).toEqual([]);
     expect(closest_spelling).toBe(true);
-    expect(steps()).not.toContain('songs');
+    expect(steps()).toContain('score');
     expect(mockCapture).not.toHaveBeenCalled();
   });
 });
