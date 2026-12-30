@@ -22,6 +22,7 @@ import { searchLibrary, searchLibraryViewRows } from '../../apps/backend/service
 import { searchLibraryByTrigramBoth } from '../../apps/backend/services/library.service.js';
 import {
   correctSongTitle,
+  rankByCloseness,
   songTitleTypoStatement,
 } from '../../apps/backend/services/library-song-title-typo.service.js';
 import { runDriver } from './run-driver.js';
@@ -61,11 +62,11 @@ const main = async (): Promise<void> => {
   let leaked;
   if (leak !== undefined) {
     const before = await nameGuess(leak);
-    const step = { limit: 5, listed: new Set<number>(), ranked: sql`TRUE`, shown: undefined };
+    const step = { limit: 5, ranked: sql`TRUE`, shown: undefined };
     // As many at once as the pool holds, so that every connection has run it.
     const runStep = async () => {
-      const { rows, songHints } = await correctSongTitle(leak, step);
-      await songHints(rows.map((row) => row.id));
+      const { rows, songs } = await correctSongTitle(leak, step);
+      await rankByCloseness(leak, [], rows, await songs(), step.limit);
     };
     await Promise.all(Array.from({ length: CONNECTIONS }, runStep));
     const settings = await Promise.all(

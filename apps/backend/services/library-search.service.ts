@@ -34,7 +34,8 @@ import { getConfig as getCatalogSearchAliasConfig } from '../config/catalogSearc
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
 import { getConfig as getTrackIndexConfig } from '../config/catalogTrackIndexMatch.js';
 import { getConfig as getSongTitleTypoConfig } from '../config/catalogSongTitleTypoMatch.js';
-import { correctSongTitle, type SongTitleCorrection } from './library-song-title-typo.service.js';
+import { correctSongTitle, rankByCloseness } from './library-song-title-typo.service.js';
+import { MAX_TRACK_HINTS } from './library-track-hints.service.js';
 import {
   fallbackFilter,
   planBranches,
@@ -786,25 +787,21 @@ async function withFallbacks<T extends SortableRow>(
       cache_hit: lml.cacheHit,
     });
   }
-  // One event a run, on the first page only, sent once it is known whether the songs could be read.
-  const countSongTitle = (hintsOutcome: 'ok' | 'error') => {
-    if (!songTitle || params.page !== 0) {
-      return;
-    }
-    const ran = songTitle === 'failed' ? undefined : songTitle;
+  const ran = songTitle && !('failed' in songTitle) ? songTitle : undefined;
+  // One event a run, on the first page only.
+  if (songTitle && params.page === 0) {
     captureSearchEvent('catalog_search_song_title_typo', {
       endpoint: format.endpoint,
       word_count: conditions.length,
       outcome: ran ? 'ok' : 'error',
-      hints_outcome: hintsOutcome,
+      hints_outcome: 'failed' in songTitle && songTitle.failed === 'song read' ? 'error' : 'ok',
       // Unknown for a run that failed.
       ...(ran && { word_correction: ran.wordCorrection }),
       word_rows: ran?.wordRows ?? 0,
       title_rows: ran?.titleRows ?? 0,
     });
-  };
+  }
   if (cascade.length === 0) {
-    countSongTitle('ok');
     return undefined;
   }
 
@@ -828,21 +825,8 @@ async function withFallbacks<T extends SortableRow>(
   const merged = [...exact, ...fallbacks, ...others.filter((row) => !fallbackById.has(row.id))];
   const offset = params.page * params.limit;
   const page = merged.slice(offset, offset + params.limit);
-  // Read last, for the rows that are returned and no others.
-  let songs: Map<number, TrackMatchHint[]> | undefined;
-  let hintsOutcome: 'ok' | 'error' = 'ok';
-  if (songTitle && songTitle !== 'failed') {
-    try {
-      songs = await songTitle.songHints(page.map((row) => row.id));
-    } catch (error) {
-      // The rows stand without their songs.
-      warnStepFailed('Song-title typo song read', error);
-      hintsOutcome = 'error';
-    }
-  }
-  countSongTitle(hintsOutcome);
   const results = page.map((row) => {
-    const matched_via = songs?.get(row.id);
+    const matched_via = ran?.songs.get(row.id)?.slice(0, MAX_TRACK_HINTS);
     return matched_via ? { ...row, matched_via } : row;
   });
   return { results, total: merged.length, ...report };
@@ -885,41 +869,32 @@ function guessText(params: LibraryQueryParams, conditions: SearchCondition<Catal
  * `params.limit` rows, ordered by the requested sort. Under `relevance`: fuzzy rows come closest first, then by plays
  * and `id`; the others by plays, then `id`. `closest_spelling` is set where the fuzzy rows are the answer.
  *
- * With song-title typo matching on, the fuzzy step is the name guesses followed by the records of a corrected song
- * title that are not among them (see `correctSongTitle`). `songTitle` is set when that correction ran; the caller reads
- * the `matched_via` of its records, for the rows it returns. A correction that throws is `failed`, and the chain goes on
- * as if it had found no record: it never makes a search worse than one without it.
+ * With song-title typo matching on, the fuzzy step is the name guesses and the records of a corrected song title as one
+ * list, closest to the typed text first (see `rankWithSongTitles`). `songTitle` is set when that correction ran; the
+ * caller adds the `matched_via` of its records to the rows it returns.
  */
 async function runFallbacks<T extends SortableRow>(
   params: LibraryQueryParams,
   conditions: SearchCondition<CatalogField>[],
   format: RowFormat<T>,
   onLml: CatalogFallback['onLml']
-): Promise<{ rows: T[]; songTitle?: SongTitleCorrection | 'failed' } & Pick<LibraryQueryResponse, 'closest_spelling'>> {
+): Promise<{ rows: T[]; songTitle?: SongTitleRun } & Pick<LibraryQueryResponse, 'closest_spelling'>> {
   if (params.missing === true || !isBareWordQuery(conditions)) {
     return { rows: [] };
   }
   const q = params.q.trim();
   const catalog = { filter: fallbackFilter(params) };
   const guessed = guessText(params, conditions);
-  let songTitle: SongTitleCorrection | 'failed' | undefined;
+  let songTitle: SongTitleRun | undefined;
   if (guessed !== undefined) {
-    const names = await searchLibraryByTrigramBoth(guessed, params.limit, undefined, catalog);
-    // Name guesses that fill the page leave it no room.
-    if (getSongTitleTypoConfig().enabled && getTrackIndexConfig().enabled && names.length < params.limit) {
-      try {
-        songTitle = await correctSongTitle(guessed, {
-          limit: params.limit,
-          listed: new Set(names.map((row) => row.id)),
-          ranked: recordFilter(params),
-          shown: catalog.filter,
-        });
-      } catch (error) {
-        warnStepFailed('Song-title typo step', error);
-        songTitle = 'failed';
-      }
+    let fuzzy = await searchLibraryByTrigramBoth(guessed, params.limit, undefined, catalog);
+    if (getSongTitleTypoConfig().enabled && getTrackIndexConfig().enabled) {
+      ({ rows: fuzzy, run: songTitle } = await rankWithSongTitles(guessed, fuzzy, {
+        limit: params.limit,
+        ranked: recordFilter(params),
+        shown: catalog.filter,
+      }));
     }
-    const fuzzy = songTitle && songTitle !== 'failed' ? [...names, ...songTitle.rows] : names;
     if (fuzzy.length > 0) {
       const rows = fuzzy.map(format.fromCascade);
       // They arrive closest first, which no in-memory sort can reproduce.
@@ -932,6 +907,45 @@ async function runFallbacks<T extends SortableRow>(
   }
   const later = passesCascadeGate(q, conditions) ? await runCascade(params, q, format, { ...catalog, onLml }) : [];
   return { rows: later, songTitle };
+}
+
+/** What the song-title typo step did in one run: what its caller adds to the page and counts, or where it failed. */
+type SongTitleRun =
+  | {
+      wordCorrection: boolean;
+      /** The records of the answer that each correction added to the name guesses. */
+      wordRows: number;
+      titleRows: number;
+      /** Every song of the corrections' records, by record id. */
+      songs: Map<number, TrackMatchHint[]>;
+    }
+  | { failed: 'step' | 'song read' | 'scoring' };
+
+/**
+ * The name guesses with the records of a corrected song title among them, closest first (see `correctSongTitle` and
+ * `rankByCloseness`). A part that throws leaves the name guesses as they were: the step never makes a search worse
+ * than one without it.
+ */
+async function rankWithSongTitles(
+  q: string,
+  names: TaggedLibraryViewEntry[],
+  options: Parameters<typeof correctSongTitle>[1]
+): Promise<{ rows: TaggedLibraryViewEntry[]; run: SongTitleRun }> {
+  let part: 'step' | 'song read' | 'scoring' = 'step';
+  try {
+    const { rows: corrected, wordCorrection, wordIds, songs: readSongs } = await correctSongTitle(q, options);
+    part = 'song read';
+    const songs = await readSongs();
+    part = 'scoring';
+    const rows = await rankByCloseness(q, names, corrected, songs, options.limit);
+    const guessed = new Set(names.map((row) => row.id));
+    const added = rows.filter((row) => !guessed.has(row.id));
+    const wordRows = added.filter((row) => wordIds.has(row.id)).length;
+    return { rows, run: { wordCorrection, wordRows, titleRows: added.length - wordRows, songs } };
+  } catch (error) {
+    warnStepFailed(`Song-title typo ${part}`, error);
+    return { rows: names, run: { failed: part } };
+  }
 }
 
 /** The compilation and LML arms. `catalog` is set for the shared matcher's chain. */

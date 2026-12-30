@@ -2,7 +2,8 @@
  * The records of a mistyped song title, for the closest-spelling step of the shared catalog matcher's fallback chain.
  * It reads the four lists `jobs/library-track-index` keeps. The typed text is corrected two ways: against whole song
  * titles by trigram similarity, and, when no title is close, word by word against the words of the song titles, one
- * edit away. The thresholds and where they were measured are in `docs/catalog-search/README.md`.
+ * edit away. The records found are listed with the name guesses, closest to the typed text first
+ * (`rankByCloseness`). The thresholds and where they were measured are in `docs/catalog-search/README.md`.
  */
 import { sql, type SQL } from 'drizzle-orm';
 import {
@@ -18,7 +19,7 @@ import {
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
 import { MAX_OPERANDS } from '../utils/tsquery.js';
 import { catalogRowsInOrder, type TaggedLibraryViewEntry } from './library.service.js';
-import { readCorrectedSongHints } from './library-track-hints.service.js';
+import { readCorrectedSongs } from './library-track-hints.service.js';
 
 /** The `pg_trgm` similarity a song title must reach to be a correction of the typed text. */
 const TITLE_SIMILARITY_THRESHOLD = 0.5;
@@ -165,28 +166,26 @@ type Ranking = {
 
 /** What one run of the step found. */
 export type SongTitleCorrection = {
-  /** The records to add to the name guesses, in the chain's row format, without `matched_via`. */
+  /** The corrections' records, in the chain's row format, without `matched_via`. Name guesses may be among them. */
   rows: TaggedLibraryViewEntry[];
   wordCorrection: boolean;
-  /** How many of `rows` each correction found. */
-  wordRows: number;
-  titleRows: number;
-  /** The `matched_via` of those of `ids` that are records of `rows`, by record id. Run it for a page's rows only. */
-  songHints: (ids: number[]) => Promise<Map<number, TrackMatchHint[]>>;
+  /** The ids of the records the word correction found. The title correction found the others. */
+  wordIds: ReadonlySet<number>;
+  /** Every song that each of `rows` was found through, by record id. One read. */
+  songs: () => Promise<Map<number, TrackMatchHint[]>>;
 };
 
 /**
  * Correct `q` against song titles and return the records that hold the corrections: those of the word correction
  * first, then those of the title correction.
  *
- * @param limit Maximum records of the whole step, name guesses included.
- * @param listed Records the name guess already lists, which are left out.
+ * @param limit Maximum records.
  * @param ranked The record filter applied ahead of the limit, on `library` alone (see `recordFilter`).
  * @param shown The same filter for the rows read, on `library` and its `rotation` rows (see `fallbackFilter`).
  */
 export async function correctSongTitle(
   q: string,
-  { limit, listed, ranked, shown }: { limit: number; listed: ReadonlySet<number>; ranked: SQL; shown: SQL | undefined }
+  { limit, ranked, shown }: { limit: number; ranked: SQL; shown: SQL | undefined }
 ): Promise<SongTitleCorrection> {
   // Local to the transaction: the name guess, on the same pooled connections, relies on the default threshold.
   const [found] = await withTimeLimit(async (tx) => {
@@ -195,30 +194,66 @@ export async function correctSongTitle(
     );
     return (await tx.execute(songTitleTypoStatement(q, limit, ranked))) as unknown as Ranking[];
   });
-  const records = (found?.records ?? []).filter(({ id }) => !listed.has(id)).slice(0, limit - listed.size);
+  const records = found?.records ?? [];
   const rows = await catalogRowsInOrder(
     records.map(({ id }) => id),
     shown
   );
-  const byWord = new Map(records.map(({ id, word }) => [id, word]));
-  const wordRows = rows.filter((row) => byWord.get(row.id)).length;
+  const wordIds = new Set(records.filter(({ word }) => word).map(({ id }) => id));
   return {
     rows,
     wordCorrection: found?.word_ran ?? false,
-    wordRows,
-    titleRows: rows.length - wordRows,
-    songHints: async (ids) => {
-      const added = ids.filter((id) => byWord.has(id));
-      if (added.length === 0) {
+    wordIds,
+    songs: async () => {
+      if (rows.length === 0) {
         return new Map();
       }
+      const ids = rows.map((row) => row.id);
       const read = {
-        wordIds: added.filter((id) => byWord.get(id)),
-        titleIds: added.filter((id) => !byWord.get(id)),
+        wordIds: ids.filter((id) => wordIds.has(id)),
+        titleIds: ids.filter((id) => !wordIds.has(id)),
         titles: found?.titles ?? [],
         alternatives: found?.alternatives ?? [],
       };
-      return withTimeLimit((tx) => readCorrectedSongHints(read, tx));
+      return withTimeLimit((tx) => readCorrectedSongs(read, tx));
     },
   };
+}
+
+/**
+ * The name guesses and the corrections' records as one list, closest to the typed text first, at most `limit`. A
+ * record's score is the highest `pg_trgm` similarity between the typed text and any one text it is known by here: its
+ * artist name, its album title, and the title and artist credit of each of its `songs`, all folded as the typed text
+ * is. The texts are compared whole and one at a time, so a match spread over several of them scores low. A record
+ * found both ways is listed once. On a tie, name guesses come first, then each kind in the order it came in. One
+ * statement, which reads no table.
+ */
+export async function rankByCloseness(
+  q: string,
+  names: TaggedLibraryViewEntry[],
+  corrected: TaggedLibraryViewEntry[],
+  songs: ReadonlyMap<number, TrackMatchHint[]>,
+  limit: number
+): Promise<TaggedLibraryViewEntry[]> {
+  const guessed = new Set(names.map((row) => row.id));
+  const rows = [...names, ...corrected.filter((row) => !guessed.has(row.id))];
+  if (rows.length === 0) {
+    return rows;
+  }
+  const texts = rows.flatMap(({ id, artist_name, album_title }) =>
+    [artist_name, album_title, ...(songs.get(id) ?? []).flatMap((song) => [song.title, song.artist_credit])].map(
+      (text) => ({ id, text })
+    )
+  );
+  const read = await withTimeLimit(
+    async (tx) =>
+      (await tx.execute(sql`
+        SELECT t.id, max(similarity(${foldedText(sql`t.text`)}, ${foldedText(sql`${q}::text`)}))::float8 AS score
+        FROM jsonb_to_recordset(${JSON.stringify(texts)}::text::jsonb) AS t(id int, text text)
+        GROUP BY t.id
+      `)) as unknown as { id: number; score: number | null }[]
+  );
+  const scores = new Map(read.map(({ id, score }) => [id, score ?? 0]));
+  // The sort is stable, which keeps the order above on a tie.
+  return rows.sort((a, b) => (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0)).slice(0, limit);
 }

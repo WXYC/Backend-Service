@@ -37,6 +37,8 @@ const RECORDS = [
   ['lie', 'Chuquimamani-Condori', 'Edits', ['Blue Lie']],
   // A name spelled like a mistyped title of another record, holding no song.
   ['decoy', 'Stereolab', 'Cross Bone Stylus', []],
+  // A song named much like the album of `ectoplasm`, and less like a mistyping of it.
+  ['likeNamed', 'Cat Power', 'You Are Free', ['Refried Ectoplasm Theme']],
 ];
 
 // [typed, record, the song named]
@@ -93,6 +95,9 @@ describe('shared catalog matcher song-title typo correction', () => {
   let filtered;
   let real;
   let classicGuess;
+  let onePlace;
+  let mistypedAlbum;
+  let classicAlbum;
   let timedOut;
   let off;
 
@@ -169,6 +174,9 @@ describe('shared catalog matcher song-title typo correction', () => {
         ...FILTERED.map(([, query]) => query),
         { q: 'back baby' },
         { q: 'cross bones stile', view: true },
+        { q: 'cross bones stile', limit: 1 },
+        { q: 'refried ectoplazm' },
+        { q: 'refried ectoplazm', view: true },
       ],
       leak: 'cross bones stile',
     });
@@ -177,7 +185,7 @@ describe('shared catalog matcher song-title typo correction', () => {
     classic = answers.splice(0, TYPOS.length);
     nothing = answers.splice(0, NOTHING.length);
     filtered = answers.splice(0, FILTERED.length);
-    [real, classicGuess] = answers;
+    [real, classicGuess, onePlace, mistypedAlbum, classicAlbum] = answers;
     ({ leaked } = answered);
     off = run({ queries }, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
 
@@ -258,15 +266,27 @@ describe('shared catalog matcher song-title typo correction', () => {
     expect(real.closest).toBeFalsy();
   });
 
-  test('name guesses come first, with no song, then the corrected titles', () => {
+  test('a corrected title closer than a name guess is listed first, and the name guess names no song', () => {
     const answer = modern[TYPOS.findIndex(([typed]) => typed === 'cross bones stile')];
 
-    expect(keys(answer)).toEqual(['decoy', 'moonPix']);
+    expect(keys(answer)).toEqual(['moonPix', 'decoy']);
     expect(rowOf(answer, 'decoy').hints).toBeNull();
   });
 
-  test('GET /library/ lists the name guess first too', () => {
-    expect(keys(classicGuess)).toEqual(['decoy', 'moonPix']);
+  test('GET /library/ lists them in the same order', () => {
+    expect(keys(classicGuess)).toEqual(['moonPix', 'decoy']);
+  });
+
+  test('a closer song title takes the place of a name guess that fills the page', () => {
+    expect(keys(onePlace)).toEqual(['moonPix']);
+  });
+
+  test('a mistyped album title stays first above a record that only holds a like-named song', () => {
+    expect(keys(mistypedAlbum)).toEqual(['ectoplasm', 'likeNamed']);
+    expect(rowOf(mistypedAlbum, 'likeNamed').hints).toEqual([
+      expect.objectContaining({ title: 'Refried Ectoplasm Theme' }),
+    ]);
+    expect(classicAlbum.rows).toEqual(mistypedAlbum.rows);
   });
 
   test('a step past its time limit leaves the answer the flag-off one', () => {
