@@ -47,13 +47,23 @@ type Step =
   | 'view'
   | 'count';
 const stepOf = (statement: string): Step => {
-  if (statement.includes('pg_trgm.similarity_threshold')) return 'threshold';
-  if (statement.includes("set_config('statement_timeout'")) return 'time-limit';
-  if (statement.includes('fix_title')) return 'titles';
-  if (statement.includes('AS word_row')) return 'songs';
+  if (statement.includes('pg_trgm.similarity_threshold')) {
+    return 'threshold';
+  }
+  if (statement.includes("set_config('statement_timeout'")) {
+    return 'time-limit';
+  }
+  if (statement.includes('fix_title')) {
+    return 'titles';
+  }
+  if (statement.includes('AS word_row')) {
+    return 'songs';
+  }
   if (statement.includes('cta_track_title')) return 'compilation';
   if (statement.includes('MATERIALIZED')) return 'match';
-  if (statement.includes('array_position') && statement.includes('album_rank')) return 'title-rows';
+  if (statement.includes('array_position') && statement.includes('album_rank')) {
+    return 'title-rows';
+  }
   if (statement.includes('AS album_score') && statement.includes('album_rank')) return 'fuzzy';
   if (statement.includes('AS "bandcamp_id"')) return 'view-only';
   return statement.includes('AS total') ? 'count' : 'view';

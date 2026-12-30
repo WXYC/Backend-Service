@@ -209,7 +209,9 @@ export async function correctSongTitle(
     titleRows: rows.length - wordRows,
     songHints: async (ids) => {
       const added = ids.filter((id) => byWord.has(id));
-      if (added.length === 0) return new Map();
+      if (added.length === 0) {
+        return new Map();
+      }
       const read = {
         wordIds: added.filter((id) => byWord.get(id)),
         titleIds: added.filter((id) => !byWord.get(id)),
