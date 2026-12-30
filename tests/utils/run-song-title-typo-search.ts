@@ -1,0 +1,84 @@
+/**
+ * Child-process driver for `tests/integration/library-query-song-title-typo.spec.js`, against the spec's database.
+ *
+ * Usage: `tsx run-song-title-typo-search.ts <JSON { tracks, queries, explain, leak }>`, each part optional and run in
+ * this order:
+ * - `tracks`: rows for `writeTrackRows`, after which the four typo lists are brought in line, both by
+ *   `jobs/library-track-index`'s own code.
+ * - `queries`: `searchLibrary` params, or with `view: true` the `q`, `limit` and `on_streaming` of
+ *   `searchLibraryViewRows`, `GET /library/`'s search. Each answers `{ closest, rows: [{ id, hints }] }`.
+ * - `explain`: typed texts, each answered with the lines of `EXPLAIN (ANALYZE)` of the ranking statement.
+ * - `leak`: a typed text. Answers the name guess's ids before and after the step ran for it on every pooled
+ *   connection, and each connection's similarity threshold afterwards.
+ *
+ * Prints one `SEARCH_RESULT:{ answers, plans, leaked }` line.
+ */
+
+import { closeDatabaseConnection, db } from '@wxyc/database';
+import { sql } from 'drizzle-orm';
+import { reconcileTypoLists } from '../../jobs/library-track-index/typo-lists.js';
+import { writeTrackRows, type TrackRow } from '../../jobs/library-track-index/query.js';
+import { searchLibrary, searchLibraryViewRows } from '../../apps/backend/services/library-search.service.js';
+import { searchLibraryByTrigramBoth } from '../../apps/backend/services/library.service.js';
+import {
+  correctSongTitle,
+  songTitleTypoStatement,
+} from '../../apps/backend/services/library-song-title-typo.service.js';
+import { runDriver } from './run-driver.js';
+
+type Query = Partial<Parameters<typeof searchLibrary>[0]> & { q: string; view?: boolean };
+/** What both searches' rows have. */
+type Row = Pick<Awaited<ReturnType<typeof searchLibraryViewRows>>[number], 'id' | 'matched_via'>;
+type Input = { tracks?: TrackRow[]; queries?: Query[]; explain?: string[]; leak?: string };
+
+const CONNECTIONS = 10;
+const nameGuess = async (q: string) => (await searchLibraryByTrigramBoth(q, 20, undefined, {})).map((row) => row.id);
+
+const main = async (): Promise<void> => {
+  const { tracks, queries = [], explain = [], leak } = JSON.parse(process.argv[2]) as Input;
+  if (tracks) {
+    await writeTrackRows(tracks, []);
+    await reconcileTypoLists(() => {});
+  }
+  const answers = [];
+  for (const { view, ...query } of queries) {
+    const answer = view
+      ? { results: await searchLibraryViewRows(query.q, query.limit ?? 5, query.on_streaming) }
+      : await searchLibrary({ page: 0, limit: 5, sort: 'relevance', order: 'asc', ...query });
+    answers.push({
+      closest: 'closest_spelling' in answer ? answer.closest_spelling : false,
+      rows: (answer.results as Row[]).map(({ id, matched_via }) => ({ id, hints: matched_via ?? null })),
+    });
+  }
+  const plans = [];
+  for (const q of explain) {
+    const lines = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT set_config('pg_trgm.similarity_threshold', '0.5', true)`);
+      return tx.execute(sql`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ${songTitleTypoStatement(q, 5, sql`TRUE`)}`);
+    });
+    plans.push([...lines].map((line) => line['QUERY PLAN'] as string));
+  }
+  let leaked;
+  if (leak !== undefined) {
+    const before = await nameGuess(leak);
+    const step = { limit: 5, listed: new Set<number>(), ranked: sql`TRUE`, shown: undefined };
+    // As many at once as the pool holds, so that every connection has run it.
+    await Promise.all(Array.from({ length: CONNECTIONS }, () => correctSongTitle(leak, step)));
+    const settings = await Promise.all(
+      Array.from({ length: CONNECTIONS }, () =>
+        db.execute(sql`SELECT pg_backend_pid() AS pid, similarity('a', 'a') AS loaded,
+          current_setting('pg_trgm.similarity_threshold') AS threshold, pg_sleep(0.1)`)
+      )
+    );
+    leaked = {
+      before,
+      after: await nameGuess(leak),
+      connections: new Set(settings.map(([row]) => row.pid)).size,
+      thresholds: [...new Set(settings.map(([row]) => row.threshold))],
+    };
+  }
+  console.log(`SEARCH_RESULT:${JSON.stringify({ answers, plans, leaked })}`);
+  await closeDatabaseConnection();
+};
+
+runDriver(main);

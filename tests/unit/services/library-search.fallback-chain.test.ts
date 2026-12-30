@@ -30,13 +30,19 @@ import { resetConfig as resetSharedMatcherConfig } from '../../../apps/backend/c
 import { resetConfig as resetAliasConfig } from '../../../apps/backend/config/catalogSearchAlias';
 import { resetConfig as resetTrackSearchConfig } from '../../../apps/backend/config/catalogTrackSearch';
 import { resetConfig as resetTrackIndexConfig } from '../../../apps/backend/config/catalogTrackIndexMatch';
+import { resetConfig as resetSongTitleTypoConfig } from '../../../apps/backend/config/catalogSongTitleTypoMatch';
 
 const execute = db.execute as unknown as jest.Mock<(query: unknown) => Promise<unknown[]>>;
 
-type Step = 'match' | 'view-only' | 'fuzzy' | 'compilation' | 'view' | 'count';
+type Step =
+  'match' | 'view-only' | 'fuzzy' | 'threshold' | 'titles' | 'title-rows' | 'songs' | 'compilation' | 'view' | 'count';
 const stepOf = (statement: string): Step => {
+  if (statement.includes('pg_trgm.similarity_threshold')) return 'threshold';
+  if (statement.includes('fix_title')) return 'titles';
+  if (statement.includes('AS word_row')) return 'songs';
   if (statement.includes('cta_track_title')) return 'compilation';
   if (statement.includes('MATERIALIZED')) return 'match';
+  if (statement.includes('array_position') && statement.includes('album_rank')) return 'title-rows';
   if (statement.includes('AS album_score') && statement.includes('album_rank')) return 'fuzzy';
   if (statement.includes('AS "bandcamp_id"')) return 'view-only';
   return statement.includes('AS total') ? 'count' : 'view';
@@ -75,6 +81,7 @@ const FLAGS = [
   'CATALOG_TRACK_SEARCH_CTA_ENABLED',
   'CATALOG_TRACK_SEARCH_DISCOGS_ENABLED',
   'CATALOG_TRACK_INDEX_MATCH_ENABLED',
+  'CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED',
 ] as const;
 const original = FLAGS.map((flag) => process.env[flag]);
 const resetAll = () => {
@@ -82,6 +89,7 @@ const resetAll = () => {
   resetAliasConfig();
   resetTrackSearchConfig();
   resetTrackIndexConfig();
+  resetSongTitleTypoConfig();
 };
 
 beforeEach(() => {
@@ -90,6 +98,7 @@ beforeEach(() => {
   process.env.CATALOG_TRACK_SEARCH_DISCOGS_ENABLED = 'true';
   delete process.env.CATALOG_SEARCH_ALIAS_ENABLED;
   delete process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED;
+  delete process.env.CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED;
   resetAll();
   __resetTrackSearchCacheForTests();
   found = {};
@@ -342,6 +351,211 @@ describe('closest_spelling on GET /library/query', () => {
     resetAll();
 
     expect(await answer('sterolab')).not.toHaveProperty('closest_spelling');
+  });
+});
+
+describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
+  const enable = (flag: string | null = 'true', trackIndex = 'true') => {
+    process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = trackIndex;
+    if (flag === null) {
+      delete process.env.CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED;
+    } else {
+      process.env.CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED = flag;
+    }
+    resetAll();
+  };
+  /** The one row of the ranking statement: records in order, each through word correction or not. */
+  const ranking = (records: [id: number, word: boolean][], wordRan = false) => [
+    {
+      word_ran: wordRan,
+      titles: ['back, baby'],
+      alternatives: wordRan ? ['back', 'baby'] : null,
+      records: records.length > 0 ? records.map(([id, word]) => ({ id, word })) : null,
+    },
+  ];
+  const hint = (id: number) => ({
+    id,
+    source: 'discogs_release',
+    title: 'Back, Baby',
+    position: 'A1',
+    artist_credit: null,
+  });
+  const wireHint = { title: 'Back, Baby', position: 'A1', artist_credit: null, source: 'discogs_release' };
+  const typoTables = /library_song_title|library_song_word|library_search_text/;
+  const songsRead = () => statementOf('songs');
+  const events = () =>
+    mockCapture.mock.calls
+      .map(([message]) => message as { event: string; properties: Record<string, unknown> })
+      .filter(({ event }) => event === 'catalog_search_song_title_typo');
+
+  it.each<[string, string | null, string]>([
+    ['unset', null, 'true'],
+    ['1', '1', 'true'],
+    ['TRUE', 'TRUE', 'true'],
+    ['on, but the track index off', 'true', 'false'],
+  ])("issues exactly today's statements with the flag %s", async (_label, flag, trackIndex) => {
+    enable(null, trackIndex);
+    await search('back babby');
+    const today = statements();
+    execute.mockClear();
+    __resetTrackSearchCacheForTests();
+
+    enable(flag, trackIndex);
+    found = { titles: ranking([[2, false]]) };
+    await search('back babby');
+
+    expect(statements()).toEqual(today);
+    expect(statements().filter((statement) => typoTables.test(statement))).toEqual([]);
+  });
+
+  it('lists the records after the name guess finds nothing, and runs no later step', async () => {
+    enable();
+    found = { titles: ranking([[2, false]]), 'title-rows': [row(2)], songs: [hint(2)] };
+
+    const results = await search('back babby');
+
+    expect(results).toEqual([expect.objectContaining({ id: 2, matched_via: [wireHint] })]);
+    expect(steps().filter((step) => step !== 'view-only')).toEqual([
+      'match',
+      'fuzzy',
+      'threshold',
+      'titles',
+      'title-rows',
+      'songs',
+    ]);
+  });
+
+  it('sets the threshold for its own transaction, never the session', async () => {
+    enable();
+
+    await search('back babby');
+
+    expect(statementOf('threshold')).toContain("set_config('pg_trgm.similarity_threshold', '0.5', true)");
+    expect(db.transaction).toHaveBeenCalled();
+  });
+
+  it('lists name guesses first, without songs, then the records not already listed', async () => {
+    enable();
+    found = {
+      fuzzy: [row(4, { album_rank: 1 })],
+      titles: ranking([
+        [4, false],
+        [2, false],
+      ]),
+      'title-rows': [row(2)],
+      songs: [hint(2)],
+    };
+
+    const results = await search('back babby');
+
+    expect(results.map(({ id }) => id)).toEqual([4, 2]);
+    expect(results[0]).not.toHaveProperty('matched_via');
+    expect(results[1]).toHaveProperty('matched_via', [wireHint]);
+    expect(statementOf('title-rows')).not.toMatch(/ARRAY\[4/);
+  });
+
+  it('does not run when the name guess fills the page', async () => {
+    enable();
+    found = { fuzzy: [1, 2, 3, 4, 5].map((id) => row(id, { album_rank: id })) };
+
+    await search('back babby');
+
+    expect(steps()).not.toContain('titles');
+    expect(events()).toEqual([]);
+  });
+
+  it('goes on to the later steps when it finds no record', async () => {
+    enable();
+    found = { titles: ranking([], true), compilation: compiled };
+
+    expect((await search('xqzvbn')).map(({ id }) => id)).toEqual([3]);
+    expect(steps().filter((step) => step !== 'view-only')).toEqual([
+      'match',
+      'fuzzy',
+      'threshold',
+      'titles',
+      'compilation',
+    ]);
+  });
+
+  it.each(['"back babby"', 'track:babby', 'back OR babby', 'back NOT babby', 'z', '~^'])(
+    'gets no records from the step for %j',
+    async (q) => {
+      enable();
+
+      await search(q);
+
+      expect(statements().filter((statement) => typoTables.test(statement))).toEqual([]);
+    }
+  );
+
+  it('sends one event with counts and no text', async () => {
+    enable();
+    found = {
+      titles: ranking(
+        [
+          [2, true],
+          [6, false],
+          [7, false],
+        ],
+        true
+      ),
+      'title-rows': [row(2), row(6), row(7)],
+    };
+
+    await search('back babby');
+
+    expect(events()).toEqual([
+      {
+        distinctId: 'backend',
+        event: 'catalog_search_song_title_typo',
+        properties: {
+          endpoint: endpoint === 'GET /library/' ? 'library' : 'query',
+          word_count: 2,
+          word_correction: true,
+          word_rows: 1,
+          title_rows: 2,
+          $process_person_profile: false,
+        },
+      },
+    ]);
+    expect(songsRead()).toContain('AS word_row');
+  });
+});
+
+describe('corrected song titles on a later page', () => {
+  it('reads songs for the rows of the page alone, and sends no event', async () => {
+    process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
+    process.env.CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED = 'true';
+    resetAll();
+    found = {
+      titles: [
+        {
+          word_ran: false,
+          titles: ['back, baby'],
+          alternatives: null,
+          records: [
+            { id: 21, word: false },
+            { id: 22, word: false },
+          ],
+        },
+      ],
+      'title-rows': [row(21), row(22)],
+    };
+
+    const { results, closest_spelling } = await searchLibrary({
+      q: 'back babby',
+      page: 1,
+      limit: 2,
+      sort: 'relevance',
+      order: 'asc',
+    });
+
+    // The chain's answer holds no more than one page.
+    expect(results).toEqual([]);
+    expect(closest_spelling).toBe(true);
+    expect(steps()).not.toContain('songs');
+    expect(mockCapture).not.toHaveBeenCalled();
   });
 });
 

@@ -10,9 +10,25 @@ Since 2026-12-28 production has the three settings below on. The code default of
 - `CATALOG_TRACK_INDEX_MATCH_ENABLED` adds track titles and credits to that matcher, and has no effect while the setting above is off.
 - `LIBRARY_TRACK_INDEX_REFRESH_ENABLED` lets the nightly `jobs/library-track-index` run fill the tables those track matches are read from.
 
+A fourth setting, `CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED`, adds [mistyped song titles](#mistyped-song-titles) to the closest-spelling step. It is off in production.
+
 The routing and ranker described in the rest of this document are the older path. It still serves the request line (including `GET /library/search`) and every other `GET /library` request, such as different text in the two fields or one field alone. With `CATALOG_SHARED_MATCHER_ENABLED` off, it serves every `GET /library` request. The shared matcher runs a closest-spelling (trigram) search too, for a query of bare words (two characters or more, with a letter or digit) that does not ask for missing records: when no name or track matches, and with `CATALOG_TRACK_INDEX_MATCH_ENABLED` on also beside song matches when no name matches. Both paths call `searchLibraryByTrigramBoth`, where the matcher takes the branch built on `spelledLike` and `spellingScore`, and its guess beside song matches is built on the same two helpers. With `CATALOG_SEARCH_ALIAS_ENABLED` on, the older path takes that function's alias-aware branch instead, which has its own match test and ordering.
 
 When no name or track matches and the closest-spelling step's rows are the answer, `GET /library/query` says so with `closest_spelling: true`, on every page, with or without alias records listed beside them. The property is absent otherwise, including for compilation-credit and metadata-lookup rows, for close spellings listed after real song matches, and on the older path. `GET /library` returns a bare array and reports nothing.
+
+## Mistyped song titles
+
+With `CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED` on (and the two matcher settings above), the closest-spelling step of the fallback chain also corrects the typed text against song titles (`apps/backend/services/library-song-title-typo.service.ts`). It runs under the name guess's conditions (bare words, two characters or more with a letter or digit, not missing records), with the request's filters applied ahead of its limit, and only when the name guesses leave room on the page. It does not run beside song matches. It reads the four lists `jobs/library-track-index` keeps: `library_song_title`, `library_song_title_record`, `library_song_word` and `library_search_text`.
+
+1. **Title correction.** The 5 distinct song titles most similar to the folded typed text, by `pg_trgm` `%` at a similarity threshold of 0.5 (set for that transaction only). Their records are ordered by the title's similarity, then plays, then `id`.
+2. **Word correction,** only when no title reaches 0.6. The typed text is split at anything that is not a letter or digit (the last 16 distinct words). A word in fewer than 50 records, or in none, is replaced by up to 5 words of the list that are the word itself or one edit from it (a deletion, a swap of neighbours, a replacement or an insertion of `a` to `z` or `0` to `9`), exact first, then the word in most records. Words under 3 or over 64 characters get no edits. A word with no alternative is matched as a prefix, and a word in 50 records or more as typed. Records of `library_search_text` must hold one alternative of every word; they are ordered by how many typed words they hold as typed, then plays, then `id`.
+3. **Order.** The name guesses, then the records of the word correction, then those of the title correction not already listed. `closest_spelling` is true. A chosen column sort reorders them as it does the name guesses.
+
+A record from this step carries `matched_via`, in the shape a real song match has: for a title correction, its songs with a corrected title; for a word correction, its songs whose title and credits hold every word of the corrected query. A record that holds those words only across its names and several songs carries none, and neither does a name guess. The songs are read after the page is cut, for the returned records only. No plan reads the whole word list: each lookup in `library_song_word` is a probe of its primary key.
+
+Each first-page run sends the PostHog event `catalog_search_song_title_typo`, with `endpoint`, `word_count`, `word_correction` (whether it ran), and `word_rows` and `title_rows` (the records each correction added), and no text.
+
+The thresholds (0.5, 0.6, 50 records, 5 alternatives, one edit) were measured on 2026-12-29 on a copy of the catalog (64,431 records, 168,446 distinct title words), over 20 mistyped song titles written for that study: with the step run on every search, the intended record was in the first five for 18, against 1 for the name guess alone. Recall under the trigger above, and the whole-search time, are to be measured before the flag is turned on (WXYC/Backend-Service#3988).
 
 ## Overview
 
