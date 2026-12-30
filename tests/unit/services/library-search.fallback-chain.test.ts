@@ -288,6 +288,63 @@ describe('the fuzzy step', () => {
   });
 });
 
+describe('closest_spelling on GET /library/query', () => {
+  const answer = (q: string, overrides: Record<string, unknown> = {}) =>
+    searchLibrary({ q, page: 0, limit: 1, sort: 'relevance', order: 'asc', ...overrides });
+  const closest = [row(2, { album_rank: 1 }), row(4, { album_rank: 2 })];
+
+  it.each([
+    [0, [2]],
+    [1, [4]],
+  ])('is true on page %i of the closest-spelling rows', async (page, ids) => {
+    found = { fuzzy: closest };
+
+    const { results, closest_spelling } = await answer('sterolab', { page });
+
+    expect(results.map((result) => result.id)).toEqual(ids);
+    expect(closest_spelling).toBe(true);
+  });
+
+  it('is true when alias records are listed with the closest spellings', async () => {
+    process.env.CATALOG_SEARCH_ALIAS_ENABLED = 'true';
+    resetAliasConfig();
+    found = { match: [row(1, { page_total: 1, page_found: 0, page_family: 1 })], fuzzy: [row(2)] };
+
+    expect((await answer('sterolab', { limit: 5 })).closest_spelling).toBe(true);
+  });
+
+  it.each<[string, string, Partial<Record<Step, object[]>>, number[]]>([
+    ['a real match', 'stereolab', { match: matched, fuzzy: closest }, [1]],
+    ['a compilation-credit answer', 'sterolab', { compilation: compiled }, [3]],
+    ['a fielded misspelling', 'artist:sterolab', { fuzzy: closest }, []],
+    ['a search nothing answers', 'sterolab', {}, []],
+  ])('is absent for %s', async (_label, q, rows, ids) => {
+    found = rows;
+
+    const result = await answer(q);
+
+    expect(result.results.map(({ id }) => id)).toEqual(ids);
+    expect(result).not.toHaveProperty('closest_spelling');
+  });
+
+  it('is absent when close spellings are listed after song matches', async () => {
+    process.env.CATALOG_TRACK_INDEX_MATCH_ENABLED = 'true';
+    resetAll();
+    found = {
+      match: [row(1, { page_total: 2, page_found: 1, page_level: 4 }), row(2, { page_total: 2, page_found: 1 })],
+    };
+
+    expect(await answer('sterolab', { limit: 5 })).not.toHaveProperty('closest_spelling');
+  });
+
+  it('is absent with the shared matcher off', async () => {
+    delete process.env.CATALOG_SHARED_MATCHER_ENABLED;
+    resetAll();
+
+    expect(await answer('sterolab')).not.toHaveProperty('closest_spelling');
+  });
+});
+
 describe('the compilation step', () => {
   it('chooses its rows by plays, then id, before the limit', async () => {
     await modern('zorbolan');

@@ -13,6 +13,7 @@ import {
   parseRotationBin,
   ROTATION_BINS,
 } from '@wxyc/database';
+import type { LibraryQueryResponse } from '@wxyc/shared/dtos';
 import { gunzipSync } from 'node:zlib';
 import { ReviewRequiredError, RotationNotEligibleError, type GateBasis } from '../utils/review-gate-basis.js';
 import * as libraryService from '../services/library.service.js';
@@ -3990,10 +3991,14 @@ export const ARTWORK_WARM_MAX_ROWS = 5;
  * alias-aware matching via `artist_search_alias`.
  *
  * Response shape: `{ results: AlbumSearchResultRow[], total, page,
- * totalPages }` — an offset-paginated page with a richer per-row shape than
+ * totalPages, closest_spelling? }` — an offset-paginated page with a richer per-row shape than
  * `GET /library/` (adds `label`, `rotation_bin`, `plays`,
  * `discogsUnavailable`, etc.). Contrast `GET /library/`'s bare array and
  * `GET /library/search`'s `{ success, results, total, query }` envelope.
+ * `closest_spelling` is `true`, on every page of the search, when no record
+ * matched in a name or a track and the rows are the closest-spelling step's
+ * (alias records may be listed with them); otherwise it is absent. It takes the
+ * shared matcher: with its flag off it is never set.
  *
  * Artwork: rows carry `artwork_url` (`library.artwork_url`, `null` until LML
  * has resolved one), and enrichment runs fire-and-forget after the response
@@ -4072,7 +4077,7 @@ export const searchLibraryQueryEndpoint: RequestHandler<object, unknown, unknown
   const formats = librarySearchService.parseEnumQueryList(req.query.formats, req.query.format);
   const rotation_bins = librarySearchService.parseRotationBinsQueryList(req.query.rotation_bins);
 
-  const { results, total } = await librarySearchService.searchLibrary({
+  const { results, total, closest_spelling } = await librarySearchService.searchLibrary({
     q,
     page,
     limit,
@@ -4085,7 +4090,15 @@ export const searchLibraryQueryEndpoint: RequestHandler<object, unknown, unknown
     rotation_bins,
   });
   const totalPages = Math.ceil(total / limit);
-  res.status(200).json({ results, total, page, totalPages });
+  // The rows stay this service's own shape; the rest of the envelope is the shared contract's.
+  const body: Omit<LibraryQueryResponse, 'results'> & { results: typeof results } = {
+    results,
+    total,
+    page,
+    totalPages,
+    closest_spelling,
+  };
+  res.status(200).json(body);
 
   // `searchForAlbum`'s fire-and-forget artwork warm (BS#1828), on this endpoint
   // too: off the response path so a slow/rate-limited LML is never
