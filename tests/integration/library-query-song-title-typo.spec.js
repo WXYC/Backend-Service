@@ -31,6 +31,8 @@ const RECORDS = [
   ['doga', 'Juana Molina', 'DOGA', ['la paradoja'], { source: 'album_metadata' }],
   ['maria', 'Hermanos Gutiérrez', 'El Bueno y el Malo', ['María También']],
   ['ptah', 'Alice Coltrane', 'Ptah, the El Daoud', ['Blue Nile'], { genre: JAZZ }],
+  // The same song again, filed Rock, so that the word correction holds it past the filter.
+  ['nileRock', 'Cat Power', 'Jukebox', ['Blue Nile']],
   // A title 0.58 similar to "blue nlie", under the strong threshold.
   ['lie', 'Chuquimamani-Condori', 'Edits', ['Blue Lie']],
   // A name spelled like a mistyped title of another record, holding no song.
@@ -73,6 +75,8 @@ const FILTERED = [
   ['format', { q: 'back babby', formats: ['vinyl'], limit: 1 }, 'prattSingle'],
   ['streaming', { q: 'back babby', on_streaming: false, limit: 1 }, 'prattSingle'],
   ['genre, word correction', { q: 'blue nlie', genres: ['Jazz'], limit: 1 }, 'ptah'],
+  // The excluded record ranks first: unfiltered, it would take the only place.
+  ['genre, word correction, excluding the first', { q: 'blue nlie', genres: ['Rock'], limit: 1 }, 'nileRock'],
 ];
 
 const FIVE_COMMON_WORDS = 'love baby blue kids mood';
@@ -88,6 +92,7 @@ describe('shared catalog matcher song-title typo correction', () => {
   let nothing;
   let filtered;
   let real;
+  let classicGuess;
   let timedOut;
   let off;
 
@@ -172,7 +177,7 @@ describe('shared catalog matcher song-title typo correction', () => {
     classic = answers.splice(0, TYPOS.length);
     nothing = answers.splice(0, NOTHING.length);
     filtered = answers.splice(0, FILTERED.length);
-    [real] = answers;
+    [real, classicGuess] = answers;
     ({ leaked } = answered);
     off = run({ queries }, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
 
@@ -258,6 +263,10 @@ describe('shared catalog matcher song-title typo correction', () => {
 
     expect(keys(answer)).toEqual(['decoy', 'moonPix']);
     expect(rowOf(answer, 'decoy').hints).toBeNull();
+  });
+
+  test('GET /library/ lists the name guess first too', () => {
+    expect(keys(classicGuess)).toEqual(['decoy', 'moonPix']);
   });
 
   test('a step past its time limit leaves the answer the flag-off one', () => {
