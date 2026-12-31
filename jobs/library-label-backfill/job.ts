@@ -36,6 +36,7 @@ import { createReadStream, existsSync, readFileSync, writeFileSync } from 'node:
 import { resolve as resolvePath, basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { loadCompanies } from './companies';
 import { iterTableRows } from './dump';
 import { companyIdOf, formatLabelEvidence, toEvidenceRow, type EvidenceRow } from './evidence';
 import { resolveCardLabel, summarize, type CardLabel, type Company, type RotationRow } from './resolve';
@@ -47,8 +48,6 @@ const FLOWSHEET_TABLE = 'FLOWSHEET_ENTRY_PROD';
 /** 0-based column positions, per each table's DDL in the dump. */
 const RR_ALTERNATE_LABEL_NAME = 8;
 const RR_LIBRARY_RELEASE_ID = 21;
-const CO_ID = 0;
-const CO_NAME = 1;
 const FS_LIBRARY_RELEASE_ID = 6;
 const FS_ROTATION_RELEASE_ID = 7;
 const FS_LABEL_NAME = 8;
@@ -89,20 +88,6 @@ async function sha256(path: string): Promise<string> {
   // eslint-disable-next-line security/detect-non-literal-fs-filename -- operator-supplied path; read-only
   for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
   return hash.digest('hex');
-}
-
-/** Load `COMPANY` into an id → row map, skipping rows with an empty NAME. */
-async function loadCompanies(dumpPath: string): Promise<{ companies: Map<number, Company>; totalRows: number }> {
-  const companies = new Map<number, Company>();
-  let totalRows = 0;
-  for await (const row of iterTableRows(dumpPath, COMPANY_TABLE)) {
-    totalRows++;
-    const id = Number(row[CO_ID]);
-    const name = (row[CO_NAME] ?? '').trim();
-    if (!Number.isInteger(id) || id <= 0 || name === '') continue;
-    companies.set(id, { id, name });
-  }
-  return { companies, totalRows };
 }
 
 interface RotationScan {
