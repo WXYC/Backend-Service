@@ -394,7 +394,7 @@ export const analyzeFlowsheet = async (): Promise<void> => {
  * standalone re-runnable query in the job README for a later re-check. See
  * the module docstring's "Enrichment residue guard" note: these rows'
  * `add_time` is April-dated, so `flowsheet-metadata-backfill`'s C6 sweep
- * (`BACKFILL_RECOVERY_WINDOW_HOURS`, default 6h) NEVER revisits a straggler
+ * (`BACKFILL_RECOVERY_WINDOW_HOURS`, default 30h) NEVER revisits a straggler
  * — the only automatic claimant is the live CDC worker, at insert time.
  */
 export const metadataStatusDistribution = async (ids: number[]): Promise<Record<string, number>> => {
