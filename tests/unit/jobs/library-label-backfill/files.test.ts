@@ -10,7 +10,7 @@ import { LABEL_REFERENCE_TABLES } from '../../../../jobs/library-label-backfill/
 
 const HEADER = 'legacy_release_id\tlabel_name\tcompany_id\tcompany_ids\trotation_rows\n';
 const EVIDENCE = 'legacy_release_id\trotation_release_id\tartist_name\talbum_title\n27\t1\tJuana Molina\tDOGA\n';
-const MAPPING_PATH = join(__dirname, '../../../../jobs/library-label-backfill/label-mapping.tsv');
+const JOB_DIR = join(__dirname, '../../../../jobs/library-label-backfill');
 
 describe('parseLabelMapping', () => {
   it('reads each record and its label', () => {
@@ -45,10 +45,10 @@ describe('parseFiles', () => {
 });
 
 describe('the recorded constants', () => {
-  it('hold the checksum of the committed mapping', () => {
-    const committed = readFileSync(MAPPING_PATH);
+  it('hold the checksums of the committed files', () => {
+    const [mapping, evidence] = ['label-mapping.tsv', 'label-evidence.tsv'].map((f) => readFileSync(join(JOB_DIR, f)));
 
-    expect(parseFiles(committed, Buffer.from(EVIDENCE)).checksums.mappingSha256).toBe(EXPECTED.mappingSha256);
+    expect(EXPECTED).toMatchObject(parseFiles(mapping, evidence).checksums);
   });
 });
 
