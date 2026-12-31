@@ -16,6 +16,7 @@
 
 import {
   foldCompanyName,
+  groupLabelNames,
   resolveCardLabel,
   summarize,
   type Company,
@@ -148,5 +149,30 @@ describe('summarize', () => {
 
   it('is empty-safe', () => {
     expect(summarize([])).toMatchObject({ cardsCovered: 0, cardsResolved: 0, cardsConflicted: 0, distinctLabels: 0 });
+  });
+});
+
+describe('groupLabelNames', () => {
+  it.each([
+    [
+      'the most-used spelling of a case group',
+      ['Drag City', 'DRAG CITY', 'Drag City'],
+      { 'DRAG CITY': 'Drag City', 'Drag City': 'Drag City' },
+    ],
+    ['a tie, first in code-point order', ['Sonamos', 'SONAMOS'], { Sonamos: 'SONAMOS', SONAMOS: 'SONAMOS' }],
+    [
+      'the self-released variants',
+      ['Self Released', '(self-released)', 'S/R', 'SELF-RELEASED'],
+      {
+        'Self Released': 'self-released',
+        '(self-released)': 'self-released',
+        'S/R': 'self-released',
+        'SELF-RELEASED': 'self-released',
+      },
+    ],
+    ['the blank names', ['no label', 'None'], { 'no label': null, None: null }],
+    ['punctuation kept apart', ['Sub Pop', 'Sub-Pop'], { 'Sub Pop': 'Sub Pop', 'Sub-Pop': 'Sub-Pop' }],
+  ])('resolves %s', (_why, names, expected) => {
+    expect(Object.fromEntries(groupLabelNames(names))).toEqual(expected);
   });
 });

@@ -35,7 +35,7 @@
  * differ only in letter case ("Atlantic" vs "atlantic"), which is why the fold
  * is case-insensitive rather than exact.
  *
- * That fold is the *only* text handling in this module, and it is a
+ * That fold is the *only* text handling in resolving a card, and it is a
  * case-insensitive comparison of curated foreign-key targets — not the
  * punctuation-stripping, suffix-dropping, diacritic-folding rule the free-text
  * route needed. The duplication is tubafrenzy's, and BS#2672 must collapse it
@@ -231,4 +231,40 @@ export function summarize(labels: readonly CardLabel[]): LabelSummary {
     distinctCompanyIds: ids.size,
     cardsWithDuplicateCompanyRows,
   };
+}
+
+/** Spellings of "no company released this", case-folded. */
+const SELF_RELEASED: ReadonlySet<string> = new Set(['self-released', '(self-released)', 'self released', 's/r']);
+/** Names that say there is no label to write, case-folded. */
+const BLANK_NAMES: ReadonlySet<string> = new Set(['no label', 'none']);
+
+/**
+ * Choose the text to write for each label name (BS#2672). Names differing only
+ * in case are one label, written as its most-used spelling (a tie goes to the
+ * first in code-point order). Self-released spellings are written
+ * `self-released`, and `no label` and `none` are written as nothing.
+ *
+ * @param names - one entry per record, so that use can be counted
+ * @returns each distinct input name mapped to the text to write, or `null`
+ */
+export function groupLabelNames(names: readonly string[]): Map<string, string | null> {
+  const groups = new Map<string, Map<string, number>>();
+  for (const name of names) {
+    const folded = foldCompanyName(name);
+    const key = SELF_RELEASED.has(folded) ? 'self-released' : folded;
+    const spellings = groups.get(key) ?? new Map<string, number>();
+    groups.set(key, spellings.set(name, (spellings.get(name) ?? 0) + 1));
+  }
+
+  const written = new Map<string, string | null>();
+  for (const [key, spellings] of groups) {
+    const [[mostUsed]] = [...spellings].sort(
+      (a, b) => b[1] - a[1] || Buffer.compare(Buffer.from(a[0]), Buffer.from(b[0]))
+    );
+    const text = key === 'self-released' ? key : BLANK_NAMES.has(key) ? null : mostUsed.trim();
+    for (const name of spellings.keys()) {
+      written.set(name, text);
+    }
+  }
+  return written;
 }
