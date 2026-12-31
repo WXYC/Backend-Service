@@ -88,6 +88,42 @@ describe('isUsable', () => {
     expect(isUsable(text)).toBe(false);
   });
 
+  // Terms written as two words.
+  it.each(
+    [
+      ['blow job', 'blow jobs', 'the blow job', 'hand job', 'Rim Job', 'foot job', 'gang bang', 'gang banging'],
+      ['jerk off', 'jerking off', 'jack off', 'circle jerk', 'jerkoff', 'camel toe', 'nut sack', 'ball sack'],
+      ['deep throat', 'china man', 'rag head', 'towel head', 'porch monkey', 'jungle bunny', 'gang-bang', 'jerk-off'],
+      // Ordinary English, so held only as the whole text or with a hyphen.
+      ['hard on', 'Hard Ons', 'strap on', 'hard-on', 'unicorn hard-on', 'the hard-ons', 'strap-ons', 'hardon'],
+    ].flat()
+  )('refuses %p', (text) => {
+    expect(isUsable(text)).toBe(false);
+  });
+
+  // Words and spellings the list has to name.
+  it.each(
+    [
+      ['niguh', 'niguhs', 'niguz', 'nigguh', 'nigguz', 'clits', 'chinaman', 'chinamen', 'kaffir', 'wigger'],
+      ['fukkin', 'fukk', 'fukking', 'motherfukka', 'muthafukka', 'muthafuka', 'phucking'],
+      // Letters run onto a spared phrase or reading.
+      ['honky-tonkass', 'honky tonkass', 'shitastic', 'shitoff', 'shitsuck'],
+      ['yamashit', 'takeshit', 'mashit', 'shitamachine'],
+    ].flat()
+  )('refuses %p', (text) => {
+    expect(isUsable(text)).toBe(false);
+  });
+
+  it.each(
+    [
+      ['too hard on me', 'so hard on us', 'strap on your boots', 'a good job', 'job blow', 'the rim of it'],
+      ['jerk chicken', 'china girl', 'fukkatsu', 'wiggins', 'honky tonkin', 'doo wops', 'yamashita tatsuro'],
+      ['matsushita', 'kinoshita', 'kazuashita', 'yoshitoshi', 'yoshitaka', 'takeshita', 'fushitsusha'],
+    ].flat()
+  )('takes %p', (text) => {
+    expect(isUsable(text)).toBe(true);
+  });
+
   it.each(['mother-fucker', 'blow-job', 'hand-job', 'butt-hole', 'ass-hole', "mind'fuck", 'shit-head'])(
     'refuses %p, joined or split at its punctuation',
     (text) => {

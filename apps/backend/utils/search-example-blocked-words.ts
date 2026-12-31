@@ -35,10 +35,13 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'butthead',
   'buttheads',
   'butts',
+  'chinaman',
+  'chinamen',
   'chink',
   'chinks',
   'clit',
   'clitoris',
+  'clits',
   'cock',
   'cocknoose',
   'cocks',
@@ -108,7 +111,6 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'fellates',
   'fellatio',
   'fisting',
-  'footjob',
   'fornicate',
   'fornicates',
   'fornicating',
@@ -116,8 +118,6 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'fuk',
   'fukin',
   'fuks',
-  'gangbang',
-  'gangbangs',
   'genital',
   'genitalia',
   'genitals',
@@ -128,6 +128,8 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'gypsies',
   'gypsy',
   'halfbreed',
+  'hardon',
+  'hardons',
   'heeb',
   'heebs',
   'hell',
@@ -157,6 +159,8 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'jigaboo',
   'jigaboos',
   'jizz',
+  'kaffir',
+  'kaffirs',
   'kike',
   'kikes',
   'kraut',
@@ -191,11 +195,17 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'mulatto',
   'naked',
   'necrophilia',
-  'negro',
   'necrophiliac',
+  'negro',
   'negroes',
   'nig',
   'nigg',
+  'nigguh',
+  'nigguhs',
+  'nigguz',
+  'niguh',
+  'niguhs',
+  'niguz',
   'nipple',
   'nipples',
   'nude',
@@ -219,7 +229,6 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'pedophiles',
   'phallic',
   'phallus',
-  'phuck',
   'pickaninny',
   'pimp',
   'pimped',
@@ -261,8 +270,6 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'retarded',
   'retarding',
   'retards',
-  'rimjob',
-  'rimjobs',
   'sambo',
   'sambos',
   'schlong',
@@ -310,6 +317,8 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'spics',
   'squaw',
   'squaws',
+  'strapon',
+  'strapons',
   'stripper',
   'strippers',
   'supersexy',
@@ -342,18 +351,53 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'wetbacks',
   'whoridas',
   'whoring',
+  'wigger',
+  'wiggers',
   'wop',
   'wops',
   'yid',
   'yids',
 ]);
 
-/** Stems no word of an example may hold. The exceptions spare `Scunthorpe`, Japanese names such as `Yamashita` and `pussycat`. */
+/**
+ * Terms written as one word or as two: matched against each word and each pair of neighbouring words, joined. Only
+ * these are read across a space, so that innocent neighbours are not held back.
+ */
+export const TWO_WORD_TERMS: ReadonlySet<string> = new Set(
+  [
+    ['ballsack', 'blowjob', 'blowjobs', 'cameltoe', 'chinaman', 'circlejerk', 'circlejerks', 'deepthroat', 'footjob'],
+    [
+      'footjobs',
+      'gangbang',
+      'gangbanged',
+      'gangbanging',
+      'gangbangs',
+      'halfbreed',
+      'handjob',
+      'handjobs',
+      'jackingoff',
+    ],
+    ['jackoff', 'jerkedoff', 'jerkingoff', 'jerkoff', 'jerkoffs', 'jerksoff', 'junglebunny', 'nutsack', 'porchmonkey'],
+    ['raghead', 'ragheads', 'rimjob', 'rimjobs', 'towelhead', 'towelheads', 'whackoff'],
+  ].flat()
+);
+
+/** Terms that are ordinary English inside a title (`too hard on me`): held only as the whole text, or hyphenated. */
+export const WHOLE_TEXT_TERMS: ReadonlySet<string> = new Set(['hard on', 'hard ons', 'strap on', 'strap ons']);
+
+/** Stems no word of an example may hold. Each exception names what it spares. */
 export const BLOCKED_STEMS: readonly RegExp[] = [
   /fuck/,
-  /shit(?!a|o|su)/,
+  /phuck/,
+  // The Japanese `fukkatsu` and `fukkou` are not the word.
+  /fukk(?!atsu|ou)/,
+  /(mother|mutha|motha|muther)fuk/,
+  // Japanese names: `Yamashita` and its like, `Yoshito`, `Yoshitaka`, `Fushitsusha`.
+  /(?<!(yama|kino|matsu|mori|miya|take|kazua)(?=shita)|yo(?=shit[ao])|fu(?=shitsu))shit(?!ake$|amachi$)/,
+  // `Scunthorpe`
   /^cunt|cunts?$|cuntz$/,
   /whore/,
+  // `pussycat`
   /pussy(?!cat)/,
   /nigga/,
   /nigger/,
@@ -376,4 +420,5 @@ export const BLOCKED_STEMS: readonly RegExp[] = [
 ];
 
 /** Ordinary names and genres that hold a listed word. They are set aside before the words are compared. */
-export const INNOCENT_PHRASES = /\b(van dykes?|(helado|gallo) negro|honky[ -]tonk[a-z]*|doo[ -]wop)\b/g;
+export const INNOCENT_PHRASES =
+  /\b(van dykes?|(helado|gallo) negro|honky[ -]tonk(s|y|ers?|in|ing)?|doo[ -]wop(s|pers?)?)\b/g;
