@@ -31,7 +31,7 @@ import { reviewGateCutoverDate } from '../utils/review-gate-cutover.js';
 import { mayFileItem } from '../utils/intake-filing-rule.js';
 import { lockReleaseRow } from '../utils/release-row-lock.js';
 import type { RecordSubject } from '../utils/record-subject.js';
-import { sameLabelName } from '../utils/label-name';
+import { sameLabelName } from '../utils/label-name.js';
 
 export { mayFileItem, lockReleaseRow };
 

@@ -45,6 +45,7 @@ import {
 } from '../utils/album-metadata-projection.js';
 import { rotationBinExpr } from '../utils/sql-rotation-bin.js';
 import { generateMissingBreakpoints, nearestStationHour, MAX_AUTO_BREAKPOINTS } from '../utils/breakpoint-generator.js';
+import { keepsLabelLink } from '../utils/label-name.js';
 import { getUpcomingShowsMapsCached } from './concerts.service.js';
 import { lookupCriticReviewsByAlbumIds } from './album-metadata-lookup.service.js';
 import { getConfig as getCriticReviewsConfig } from '../config/criticReviews.js';
@@ -1582,6 +1583,7 @@ export const updateEntry = async (
         entry_type: flowsheet.entry_type,
         artist_name: flowsheet.artist_name,
         album_title: flowsheet.album_title,
+        record_label: flowsheet.record_label,
         album_id: flowsheet.album_id,
         linkage_source: flowsheet.linkage_source,
         spotlight_role: flowsheet.spotlight_role,
@@ -1652,9 +1654,17 @@ export const updateEntry = async (
       }
     }
 
+    // A `label_id` the patch does not name must not outlive the text it belongs to (BS#4008).
+    const labelSet =
+      entry.record_label !== undefined &&
+      entry.label_id === undefined &&
+      !keepsLabelLink(current.record_label, entry.record_label)
+        ? { label_id: null }
+        : {};
+
     const response = await trx
       .update(flowsheet)
-      .set({ ...updateSet, ...linkSet })
+      .set({ ...updateSet, ...labelSet, ...linkSet })
       .where(eq(flowsheet.id, entry_id))
       .returning();
     return response[0];
