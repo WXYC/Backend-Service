@@ -36,6 +36,30 @@ Each first-page run sends the PostHog event `catalog_search_song_title_typo`, wi
 
 The thresholds (0.5, 0.6, 50 records, 5 alternatives, one edit) were measured on 2026-12-29 on a copy of the catalog (64,431 records, 168,446 distinct title words), over 20 mistyped song titles written for that study: with the step run on every search, the intended record was in the first five for 18, against 1 for the name guess alone. Under the trigger above, measured on 2026-12-30 before the flag was turned on (WXYC/Backend-Service#3988): over those 20 titles the intended record is in the first five for 12, against 1 without the step; database time over 250 flowsheet searches at 50 rows, on the classic endpoint with the flag on, is p50 44.5 ms and p95 124.1 ms.
 
+## Daily examples
+
+`GET /library/search-examples` (`catalog:read`) answers with example searches for the DJ site's "Things to try" panel: a `date` and, under `examples`, at most one each of `song`, `phrase`, `without` (NOT), `either` (OR) and `label`. A line with no good pick is absent. The set is built on the first request and kept in the API process (`apps/backend/services/library-search-examples.service.ts`; the rules without a database are in `apps/backend/utils/search-example-candidates.ts`). There is no stored set, job or table, and no flag of its own.
+
+- **Day.** The set changes at 6:00 AM Eastern, the station's zone. `date` is that station day.
+- **Plays.** Track entries linked to a record, with `add_time` in the seven days before that 6:00 AM. Plays after it wait for the next set. Records marked missing and compilations (Various Artists) are out.
+- **Same set after a restart.** Candidates are ordered by a hash of the day, the line and the candidate. A catalog edit during the day can still change a set after a restart.
+- **No artist two days running.** An artist is eligible only on days whose parity matches that of the hash of the artist id; the label line applies the same rule to the label word. No artist appears on two lines.
+- **Text** comes from the catalog, never from what was typed on the flowsheet, and is lower case. It has 3 to 30 characters of letters, digits, spaces, apostrophes and hyphens, at least one letter, and no word that reads as `AND`, `OR` or `NOT`.
+- **No inappropriate language.** No word of a song title, artist name, word after NOT or label may be on the list in `apps/backend/utils/search-example-blocked-words.ts` (swear words, slurs and sexually explicit words), compared whole, without case or accents. Search itself does not change.
+- **Checks.** Each candidate is searched as the DJ site would search it (first ten rows by relevance), and fails on no rows or on close spellings.
+
+| Line      | Candidate                                                                 | Passes when                                                       |
+| --------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `song`    | A title of two words or more that the record's `library_track_data` holds | The record is among the rows with a `matched_via` of that title   |
+| `phrase`  | An artist name of two words or more, in quotes                            | The first row is by that artist                                   |
+| `without` | `<artist> NOT <word>`, a word of four letters or more from the album      | The first row is by that artist and the total is below the name's |
+| `either`  | Two artists joined by `OR`                                                | The total is above that of each one alone                         |
+| `label`   | `label:<word>`, a label of one word, less `records` and the like          | Every row's label holds the word and the total is five or more    |
+
+The lines are filled in that order. Each tries at most five candidates (`either`, five pairs), and a build makes at most 20 searches: a count and not a time, so a slow day picks the same set. A build that fails is not tried again for 60 seconds.
+
+With `CATALOG_SHARED_MATCHER_ENABLED` off, `examples` is empty and nothing is read or searched. With only `CATALOG_TRACK_INDEX_MATCH_ENABLED` off, there is no `song`, since a bare title that matches no name could reach the metadata lookup.
+
 ## Overview
 
 DJs and music directors search the WXYC catalog (~64K library rows × ~24K artists) to find an album by artist, title, or both. The search has to feel instantaneous: the dj-site issues a query on every keystroke and routes the same string into both the `artist_name` and `album_title` fields ("Both mode"), which is the single most common shape and the one this design optimizes for.

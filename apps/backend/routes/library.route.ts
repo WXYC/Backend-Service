@@ -40,6 +40,9 @@ export const library_route = Router();
 // with one text in both fields and `GET /query` run the shared matcher instead,
 // and `GET /search` keeps the cascade above. As of this writing all three are live production
 // surfaces for distinct callers; none is a deprecated shim.
+//
+// `GET /search-examples` is not a fourth search: it answers with example queries for the
+// panel beside `GET /query`, taken from recent plays and checked through the same search.
 
 // Public library search endpoint (for request line feature)
 // Requires JWT auth but no specific role/permissions
@@ -48,6 +51,12 @@ library_route.get('/search', requirePermissions({}), trackActivity, requestLineC
 library_route.get('/', requirePermissions({ catalog: ['read'] }), libraryController.searchForAlbum);
 
 library_route.get('/query', requirePermissions({ catalog: ['read'] }), libraryController.searchLibraryQueryEndpoint);
+
+library_route.get(
+  '/search-examples',
+  requirePermissions({ catalog: ['read'] }),
+  libraryController.getLibrarySearchExamples
+);
 
 // Catalog bulk export (BS#1468 / Epic F, parent #1466). `conditionalGet` gates
 // `304` on the library_watermark so a client that has cloned the catalog
