@@ -2,16 +2,26 @@
   "name": "@wxyc/library-label-backfill",
   "job-type": "one-shot",
   "version": "1.0.0",
-  "description": "BS#2669 analysis (read-only, no database): resolve a canonical label per library card from the rotation records in the archived tubafrenzy dump, keyed on legacy_release_id. Emits the mapping, each supplying rotation row's artist and title (label-evidence.tsv), the conflict residue and a report. Applying the mapping is BS#2672.",
+  "description": "BS#2669 and BS#2672: resolve a label per library card from the rotation records in the archived tubafrenzy dump (job.ts, read-only, no database), then fill library.label and label_id where a machine check supports it (apply.ts; dry-run by default, --execute to write, --undo to reverse).",
   "type": "module",
   "private": true,
   "scripts": {
-    "build": "echo 'analysis job: run with tsx, no compile step'",
-    "start": "tsx job.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "start": "node dist/apply.js",
+    "build": "tsup --minify",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "docker:build": "docker build -t wxyc_library_label_backfill:ci -f ../../Dockerfile.library-label-backfill ../../"
   },
   "license": "PolyForm-Noncommercial-1.0.0",
   "devDependencies": {
     "typescript": "^6.0.3"
+  },
+  "main": "./dist/apply.js",
+  "dependencies": {
+    "@wxyc/database": "^1.0.0",
+    "postgres": "^3.4.9"
+  },
+  "peerDependencies": {
+    "drizzle-orm": "^0.45.0"
   }
 }

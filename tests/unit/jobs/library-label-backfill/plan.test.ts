@@ -71,7 +71,7 @@ describe('planFill', () => {
       { rotationHeld: 1, passing: 1 },
     ],
   ])('leaves %s alone', (_case, over, counts) => {
-    const plan = planFill(input(over as Partial<PlanInput>));
+    const plan = planFill(input(over));
 
     expect(plan.writes).toEqual([]);
     expect(plan.counts).toMatchObject({ ...counts, planned: 0 });
