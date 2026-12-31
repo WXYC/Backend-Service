@@ -750,6 +750,60 @@ describe('Update Flowsheet Entries', () => {
     });
   });
 
+  describe('label_id follows the label text (BS#4008)', () => {
+    const LABEL_NAME = 'Label Id Fixture Label';
+    let release;
+    let labelId;
+    let sql;
+
+    beforeAll(async () => {
+      sql = makeSql();
+      release = await seedLibraryRelease({
+        artist_name: 'Label Id Fixture Artist',
+        album_title: 'Label Id Fixture Album',
+      });
+      [{ id: labelId }] = await sql`
+        INSERT INTO ${sql(SCHEMA)}.labels (label_name) VALUES (${LABEL_NAME}) RETURNING id`;
+      await sql`
+        UPDATE ${sql(SCHEMA)}.library SET label = ${LABEL_NAME}, label_id = ${labelId} WHERE id = ${release.id}`;
+    });
+
+    afterAll(async () => {
+      await sql`UPDATE ${sql(SCHEMA)}.flowsheet SET label_id = NULL WHERE label_id = ${labelId}`;
+      await removeSeededLibraryReleases();
+      await sql`DELETE FROM ${sql(SCHEMA)}.labels WHERE id = ${labelId}`;
+      await sql.end();
+    });
+
+    const add = (extra) =>
+      request
+        .post('/flowsheet')
+        .set('Authorization', global.access_token)
+        .send({ album_id: release.id, track_title: 'Label Id Fixture Track', ...extra })
+        .expect(201);
+
+    test('a play added with other label text carries no label_id', async () => {
+      const created = await add({ record_label: 'Sonamos' });
+
+      expect(created.body.record_label).toBe('Sonamos');
+      expect(created.body.label_id).toBeNull();
+    });
+
+    test('an edit to other label text clears label_id', async () => {
+      const created = await add({});
+      expect(created.body.label_id).toBe(labelId);
+
+      const patched = await request
+        .patch('/flowsheet')
+        .set('Authorization', global.access_token)
+        .send({ entry_id: created.body.id, data: { record_label: 'Sonamos' } })
+        .expect(200);
+
+      expect(patched.body.record_label).toBe('Sonamos');
+      expect(patched.body.label_id).toBeNull();
+    });
+  });
+
   describe('text linkage on edit (BS#3065)', () => {
     let release;
     let sql;
