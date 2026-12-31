@@ -106,7 +106,7 @@ describe('the daily example searches', () => {
     const albumId = await addRecord(id, name, album, label, track, lost);
     await addRecord(id, name, `Zxother${code}`, label, null);
     if (playedAt) await addPlay(linked ? albumId : null, name, album, track, playedAt);
-    return { id, name: name.toLowerCase(), code };
+    return { id, name: name.toLowerCase(), code, albumId, album, track };
   };
 
   beforeAll(async () => {
@@ -131,12 +131,11 @@ describe('the daily example searches', () => {
         const at = wanted.indexOf(parity(artist.id));
         if (at >= 0) {
           wanted.splice(at, 1);
-          const albumId = albumIds[albumIds.length - 2];
           await addPlay(
-            rule.linked === false ? null : albumId,
+            rule.linked === false ? null : artist.albumId,
             artist.name,
-            `Zxharbor${artist.code}`,
-            `Zxnimbus${artist.code} Zxdawn`,
+            artist.album,
+            artist.track,
             rule.playedAt ?? IN_BOTH_WINDOWS
           );
           excluded.push(artist);
