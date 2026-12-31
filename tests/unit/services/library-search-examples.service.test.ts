@@ -29,7 +29,7 @@ const eligibleIds = (count: number, day = DAY): number[] => {
   return ids;
 };
 const [FIRST, SECOND] = eligibleIds(2);
-const LABEL = ['duophonic', 'sonamos', 'merge', 'domino', 'matador', 'kranky'].find((name) => eligibleOn(DAY, name))!;
+const LABEL = ['duophonic', 'sonamos', 'merge', 'domino', 'matador', 'kranky'].find((name) => eligibleOn(DAY, name));
 
 const play = (artistId: number, artistName: string, over: Partial<Play> = {}): Play => ({
   albumId: artistId + 1000,
@@ -259,7 +259,7 @@ describe('a whole set', () => {
   const plays = ids.map((id, i) =>
     play(id, artistNames[i], { albumTitle: `Harbor Album${i}`, label: LABEL, trackTitle: `Slow Morning ${i}` })
   );
-  const tracks = Object.fromEntries(plays.map((p) => [p.albumId, [p.trackTitle!]]));
+  const tracks = Object.fromEntries(plays.map((p) => [p.albumId, [p.trackTitle]]));
 
   /** A catalog in which every check passes. */
   const everythingPasses = () => {
@@ -267,11 +267,11 @@ describe('a whole set', () => {
       if (q.startsWith('label:')) {
         return Promise.resolve(answer([by(ids[0], { label: LABEL })], 5));
       }
-      const song = plays.find((p) => p.trackTitle!.toLowerCase() === q);
+      const song = plays.find((p) => p.trackTitle.toLowerCase() === q);
       if (song) {
-        return Promise.resolve(answer([by(song.artistId, { matched_via: [{ title: song.trackTitle! }] })]));
+        return Promise.resolve(answer([by(song.artistId, { matched_via: [{ title: song.trackTitle }] })]));
       }
-      const named = plays.find((p) => q.replaceAll('"', '').startsWith(p.artistName.toLowerCase()))!;
+      const named = plays.find((p) => q.replaceAll('"', '').startsWith(p.artistName.toLowerCase()));
       const total = q.includes(' OR ') ? 9 : q.includes(' NOT ') ? 1 : 3;
       return Promise.resolve(answer([by(named.artistId)], total));
     });
@@ -287,8 +287,8 @@ describe('a whole set', () => {
 
     expect(date).toBe(DAY);
     expect(Object.keys(examples).sort()).toEqual(['either', 'label', 'phrase', 'song', 'without']);
-    const texts = [examples.phrase!, examples.without!, examples.either!].join(' ');
-    const songArtist = plays.find((p) => p.trackTitle!.toLowerCase() === examples.song)!;
+    const texts = [examples.phrase, examples.without, examples.either].join(' ');
+    const songArtist = plays.find((p) => p.trackTitle.toLowerCase() === examples.song);
     const appearances = plays.map(
       (p) => texts.split(p.artistName.toLowerCase()).length - 1 + (p === songArtist ? 1 : 0)
     );
@@ -361,7 +361,7 @@ describe('a whole set', () => {
     ['a label', { label: 'Shit Records' }],
   ])('never searches or returns a blocked word in %s', async (_case, over) => {
     const spoiled = plays.map((p) => ({ ...p, ...over }));
-    seed(spoiled, Object.fromEntries(spoiled.map((p) => [p.albumId, [p.trackTitle!]])));
+    seed(spoiled, Object.fromEntries(spoiled.map((p) => [p.albumId, [p.trackTitle]])));
     answers({});
 
     const { examples } = await getSearchExamples(NOW);
