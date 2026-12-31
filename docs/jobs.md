@@ -298,6 +298,12 @@ Path: `jobs/break-glass-restore/`
 
 One-shot, dry-run by default (`--execute`), run by hand (BS#3827): given an email, makes that EXISTING account a working station manager in one transaction (clears the account ban on `auth_user`, never `banned_fingerprints`; upserts the default-organization membership to `stationManager`; sets `auth_user.role='admin'`, `email_verified`, `has_completed_onboarding`; sets a new random password through `hashAccountPassword` from `@wxyc/authentication`, creating the `credential` row if missing). The same transaction revokes the access the account already had (BS#3828): every `auth_session` row of the account or opened by it through impersonation (`impersonated_by`), every `auth_oauth_access_token` row, and its outstanding emailed tokens in `auth_verification` (reset and account-setup links by user id, emailed codes by email); `auth_oauth_consent` stays. The dry run prints the three counts. JWTs already issued stay valid until they expire. Then awaits one `account_audit_event` row (`job.break-glass-restore`, `source: 'job'`, NULL actor) and prints the password once. `--execute` refuses to run unless stdout is a terminal. Rebuild the image (Manual Build & Deploy, `rebuild=true`) before running; the command is in its README.
 
+### `@wxyc/library-label-backfill`
+
+Path: `jobs/library-label-backfill/`
+
+One-shot, dry-run by default, run by hand (BS#2672): fills blank `library.label` and `label_id` from the committed `label-mapping.tsv`, for records where a rotation row in `label-evidence.tsv` agrees with the live record's artist and title, and no active rotation row shows another label. No person reviews the run: it refuses on a changed input file, a share that passes more than 5 points from the measured one, a label name that would split, a blank or over-long label, or an empty plan on an unfilled catalog, and it refuses while any of those recorded values (`expected.ts`) is unknown. `--execute` writes in one transaction under `FOR NO KEY UPDATE` row locks, saves a manifest first, reads the rows back and runs `ANALYZE` after the commit. `--undo <manifest> --execute` reverses it. The generator (`job.ts`, BS#2669) is read-only, needs no database and is not part of the image. See its README.
+
 ### `@wxyc/compilation-credit-encoding-repair`
 
 Path: `jobs/compilation-credit-encoding-repair/`
