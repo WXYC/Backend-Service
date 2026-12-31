@@ -49,6 +49,13 @@ const RECORDS = [
   ['loveSong', 'Jessica Pratt', 'Here in the Pitch', ['Love Song']],
   // A song closer to "cta power" than the artist "Cat Power" is, that leaves the mistyped word out.
   ['powerSong', 'Stereolab', 'Dots and Loops', ['Power']],
+  // Name guesses for "coltrane sentimental mod" that hold none of its song.
+  ['coltrane', 'John Coltrane', 'Coltrane', []],
+  ['coltraneSound', 'John Coltrane', 'Coltrane Sound', []],
+  // Its song holds "moon" only inside a longer word.
+  ['moonshiner', 'Cat Power', 'Moon', ['Moonshiner']],
+  // Holds every word of "coltrane sentimental mod", over its names and two songs.
+  ['giant', 'John Coltrane', 'Giant Steps', ['Sentimental Journey', 'Mood Indigo']],
 ];
 
 // [typed, record, the song named]
@@ -119,6 +126,23 @@ const COVERAGE = [
   ['such a record, with no name guess', 'been searching walter gibbons', false, 'Stereolab', 'Been Searching', [2]],
 ];
 
+// [rule, album, the corrected words, the songs that show the record, the songs that only rank it], the record read as one
+// of the word correction.
+const DUKE = 'Duke Ellington & John Coltrane';
+const SONG_READS = [
+  ['a song holding every word', DUKE, ['sentimental', 'mood'], ['In a Sentimental Mood'], []],
+  [
+    "a song holding the words its record's names lack",
+    DUKE,
+    ['coltrane', 'sentimental'],
+    [],
+    ['In a Sentimental Mood'],
+  ],
+  ["no song, where the record's names hold every word", DUKE, ['coltrane', 'duke'], [], []],
+  ['no song holding a word only inside a longer one', 'Moon', ['cat', 'moon'], [], []],
+  ['no song, where a word is in neither', DUKE, ['coltrane', 'sentimental', 'journey'], [], []],
+];
+
 // [side folded, typed, the stored song, the other record's album]: the album is closer only if that side keeps its
 // accents.
 const ACCENTED = [
@@ -153,10 +177,13 @@ describe('shared catalog matcher song-title typo correction', () => {
   let timedOut;
   let off;
   let coverage;
+  let split;
+  let splitClassic;
+  let splitPlace;
+  let songReads;
   let omitted;
   let omittedClassic;
   let omittedPlace;
-  let throughArtist;
   let uncovered;
 
   const run = (input, env) =>
@@ -243,10 +270,13 @@ describe('shared catalog matcher song-title typo correction', () => {
         { q: 'cta power', limit: 20 },
         { q: 'cta power', view: true, limit: 20 },
         { q: 'cta power', limit: 1 },
-        { q: 'sterolab french disko' },
+        { q: 'coltrane sentimental mod', limit: 20 },
+        { q: 'coltrane sentimental mod', view: true, limit: 20 },
+        { q: 'coltrane sentimental mod', limit: 2 },
         { q: 'french diskko gibbons' },
       ],
       leak: 'cross bones stile',
+      songReads: SONG_READS.map(([, album, alternatives]) => ({ album, alternatives })),
       closeness: [
         ...ACCENTED.map(([, q, title, album]) => ({
           q,
@@ -269,7 +299,8 @@ describe('shared catalog matcher song-title typo correction', () => {
     filtered = answers.splice(0, FILTERED.length);
     [real, classicGuess, onePlace, mistypedAlbum, classicAlbum] = answers.splice(0, 5);
     [fullPage, nextPage, widerPage, classicFullPage, bothWays] = answers.splice(0, 5);
-    [omitted, omittedClassic, omittedPlace, throughArtist, uncovered] = answers;
+    [omitted, omittedClassic, omittedPlace, split, splitClassic, splitPlace, uncovered] = answers;
+    songReads = answered.songReads;
     leaked = answered.leaked;
     ranked = answered.ranked.slice(0, ACCENTED.length);
     coverage = answered.ranked.slice(ACCENTED.length);
@@ -409,10 +440,27 @@ describe('shared catalog matcher song-title typo correction', () => {
     expect(keys(omittedPlace)).not.toContain('powerSong');
   });
 
-  test("a mistyped artist and title find the song through the record's artist", () => {
-    expect(keys(throughArtist).slice(0, 5)).toContain('ectoplasm');
-    expect(rowOf(throughArtist, 'ectoplasm').hints).toContainEqual(expect.objectContaining({ title: 'French Disko' }));
+  test("a song covering the typed words together with its record's artist ranks the record first", () => {
+    expect(keys(split)[0]).toBe('duke');
+    expect(keys(splitPlace)).toContain('duke');
+    // The song only ranks the record: the response names none, as the word correction matched none.
+    expect(rowOf(split, 'duke').hints).toBeNull();
+    expect(splitClassic.rows).toEqual(split.rows);
   });
+
+  test('a record whose words are spread over several songs still comes after the name guesses', () => {
+    const answer = keys(split);
+
+    expect(answer.indexOf('giant')).toBeGreaterThan(answer.indexOf('coltraneSound'));
+    expect(keys(splitPlace)).not.toContain('giant');
+  });
+
+  test.each(SONG_READS.map(([rule, , words, shown, rankingOnly], index) => [rule, words, shown, rankingOnly, index]))(
+    'the song read finds %s: %j',
+    (_rule, _words, shown, rankingOnly, index) => {
+      expect(songReads[index]).toEqual({ matched: shown, rankingOnly });
+    }
+  );
 
   test('a corrected title with a typed word left over still answers when there is no name guess', () => {
     expect(keys(uncovered)).toContain('ectoplasm');

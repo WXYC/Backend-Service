@@ -11,6 +11,7 @@
 import { sql, type Column, type SQL } from 'drizzle-orm';
 import { db, foldedTerm, foldedText, library, library_track_data } from '@wxyc/database';
 import type { TrackMatchHint } from '@wxyc/shared/dtos';
+import { EXCEPTED_WORDS } from '../utils/typed-word-coverage.js';
 
 /** Enough for the DJ site to show its three chips and count the rest as "+N more", with the payload bounded. */
 export const MAX_TRACK_HINTS = 10;
@@ -199,14 +200,20 @@ function hintsByRecord(rows: HintRow[]): Map<number, TrackMatchHint[]> {
  * closest-spelling step scores all of them, and a caller shows at most {@link MAX_TRACK_HINTS}. They are the tracks
  * with one of the corrected titles, closest title first, and for a record of the word correction also the tracks whose
  * title and credits hold every word of the corrected query: the title correction may have found it too. Tracks with one
- * title and credit are one song. One read of `library_track_data`, for the records asked about only.
+ * title and credit are one song.
+ *
+ * The ranking also counts a track that needs its record's names to hold the corrected query. For a record of the word
+ * correction, these are the other tracks that hold at least one corrected word and hold, together with the artist name
+ * and album title, every one. The words that need no counterpart (`EXCEPTED_WORDS`) are not looked for here. These
+ * tracks show no record, so they are returned apart. One read of `library_track_data`, for the records asked about only.
  *
  * @param wordIds Records the word correction found.
  * @param titleIds Records the title correction alone found.
  * @param titles The corrected titles, folded, closest first.
  * @param alternatives One `tsquery` group for each typed word, such as `blue` or `nile | nil` or `zz:*`.
  * @param from What runs the read, so that a caller can bound it in a transaction.
- * @returns Songs by record id, in the order to show them, with no entry for a record that has none.
+ * @returns Songs by record id, with no entry for a record that has none: `matched`, those the record was found
+ * through, in the order to show them, and `rankingOnly`, those only the ranking counts.
  */
 export async function readCorrectedSongs(
   {
@@ -221,9 +228,9 @@ export async function readCorrectedSongs(
     alternatives: string[];
   },
   from: Pick<typeof db, 'execute'> = db
-): Promise<Map<number, TrackMatchHint[]>> {
+): Promise<{ matched: Map<number, TrackMatchHint[]>; rankingOnly: Map<number, TrackMatchHint[]> }> {
   if (wordIds.length === 0 && titleIds.length === 0) {
-    return new Map();
+    return { matched: new Map(), rankingOnly: new Map() };
   }
 
   const groups = alternatives.map((group) => group.split(' | ').map((word) => word.replace(/:\*$/, '')));
@@ -233,26 +240,48 @@ export async function readCorrectedSongs(
   const corrected = titles.length > 0 ? sql`${foldedTitle} IN (${valuesOf(titles)})` : sql`FALSE`;
   // Vectorizing is most of the read's cost, so a track of a word record must first have a corrected title or hold some
   // spelling of each word.
-  const mayHoldWords = sql.join(
-    groups.map(
-      (words) =>
-        sql`(${sql.join(
-          words.map((word) => sql`strpos(folded, ${word}) > 0`),
-          sql` OR `
-        )})`
-    ),
-    sql` AND `
-  );
-  const mayHold = groups.length > 0 ? sql`(${corrected}) OR (${wordRow} AND ${mayHoldWords})` : corrected;
+  const spelled = (words: string[], text: SQL) =>
+    sql`(${sql.join(
+      words.map((word) => sql`strpos(${text}, ${word}) > 0`),
+      sql` OR `
+    )})`;
+  const allOf = (tests: SQL[]) => sql.join(tests, sql` AND `);
+  const mayHoldWords = allOf(groups.map((words) => spelled(words, sql`folded`)));
   const holds =
     groups.length > 0 ? sql`(${corrected}) OR (${wordRow} AND doc @@ to_tsquery('simple', ${query}))` : sql`TRUE`;
+  // The groups a song and its record's names must hold between them: all but those of a word that needs no counterpart.
+  const counted = groups.flatMap((words, i) =>
+    EXCEPTED_WORDS.has(words[0]) ? [] : [{ words, group: `(${alternatives[i]})` }]
+  );
+  const withNames =
+    counted.length > 0
+      ? {
+          mayHold: sql`${spelled(
+            counted.flatMap(({ words }) => words),
+            sql`folded`
+          )} AND ${allOf(counted.map(({ words }) => spelled(words, sql`concat_ws(' ', names_text, folded)`)))}`,
+          holds: sql`doc @@ to_tsquery('simple', ${counted.map(({ group }) => group).join(' | ')})
+            AND (names_doc || doc) @@ to_tsquery('simple', ${counted.map(({ group }) => group).join(' & ')})`,
+        }
+      : { mayHold: sql`FALSE`, holds: sql`FALSE` };
+  const mayHold =
+    groups.length > 0 ? sql`(${corrected}) OR (${wordRow} AND (${mayHoldWords} OR (${withNames.mayHold})))` : corrected;
   const titlePlace =
     titles.length > 0 ? sql`array_position(ARRAY[${valuesOf(titles)}]::text[], ${foldedTitle})` : sql`NULL::int`;
   const best = sql`title_place ASC, (position IS NULL) ASC, position_key ASC, ord ASC`;
   const rows = (await from.execute(sql`
     SELECT ${library_track_data.library_id} AS id, ${library_track_data.source} AS source,
-           hint.title, hint.position, hint.artist_credit, ${wordRow} AS word_row
+           hint.title, hint.position, hint.artist_credit, hint.ranking_only, ${wordRow} AS word_row
     FROM ${library_track_data}
+    CROSS JOIN LATERAL (
+      -- The record's names, folded as its tracks are.
+      SELECT names_text, to_tsvector('simple', replace(names_text, '<', ' ')) AS names_doc
+      FROM (
+        SELECT ${foldedText(sql`concat_ws(' ', ${library.artist_name}, ${library.album_title})`)} AS names_text
+        FROM ${library} WHERE ${library.id} = ${library_track_data.library_id}
+        OFFSET 0
+      ) AS filed
+    ) AS names
     CROSS JOIN LATERAL (
       SELECT *
       FROM (
@@ -261,9 +290,9 @@ export async function readCorrectedSongs(
           SELECT track->>'title' AS title, track->>'position' AS position, credits.artist_credit, ord,
                  CASE WHEN ${library_track_data.source} = 'compilation'
                    THEN ${positionKey(sql`track->>'position'`)} END AS position_key,
-                 ${titlePlace} AS title_place
+                 ${titlePlace} AS title_place, (${holds}) IS NOT TRUE AS ranking_only
           FROM ${trackTexts(library_track_data.tracks, groups.flat(), mayHold)}
-          WHERE ${holds}
+          WHERE (${holds}) OR (${wordRow} AND ${withNames.holds})
         ) AS scored
         ORDER BY title, artist_credit, ${best}
       ) AS distinct_tracks
@@ -271,7 +300,10 @@ export async function readCorrectedSongs(
     ) AS hint
     WHERE ${library_track_data.library_id} IN (${valuesOf([...wordIds, ...titleIds])})
     ORDER BY ${library_track_data.library_id}, ${best}
-  `)) as unknown as HintRow[];
+  `)) as unknown as (HintRow & { ranking_only: boolean })[];
 
-  return hintsByRecord(rows);
+  return {
+    matched: hintsByRecord(rows.filter(({ ranking_only }) => !ranking_only)),
+    rankingOnly: hintsByRecord(rows.filter(({ ranking_only }) => ranking_only)),
+  };
 }

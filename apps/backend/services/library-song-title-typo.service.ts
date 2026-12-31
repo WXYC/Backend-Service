@@ -2,9 +2,9 @@
  * The records of a mistyped song title, for the closest-spelling step of the shared catalog matcher's fallback chain.
  * It reads the four lists `jobs/library-track-index` keeps. The typed text is corrected two ways: against whole song
  * titles by trigram similarity, and, when no title is close, word by word against the words of the song titles, one
- * edit away. The records found are listed with the name guesses, closest to the typed text first, those found
- * only through songs that leave a typed word out last (`rankByCloseness`). The thresholds and where they were measured
- * are in `docs/catalog-search/README.md`.
+ * edit away. The records found are listed with the name guesses, closest to the typed text first; those found only by
+ * a correction, with no song that accounts for every typed word, come last (`rankByCloseness`). The thresholds and
+ * where they were measured are in `docs/catalog-search/README.md`.
  */
 import { sql, type SQL } from 'drizzle-orm';
 import {
@@ -168,8 +168,11 @@ export type SongTitleCorrection = {
   wordCorrection: boolean;
   /** The ids of the records the word correction found. The title correction found the others. */
   wordIds: ReadonlySet<number>;
-  /** Every song that each of `rows` was found through, by record id. One read. */
-  songs: () => Promise<Map<number, TrackMatchHint[]>>;
+  /**
+   * Every song that each of `rows` was found through, and those only the ranking counts, by record id (see
+   * `readCorrectedSongs`). One read.
+   */
+  songs: () => ReturnType<typeof readCorrectedSongs>;
 };
 
 /**
@@ -204,7 +207,7 @@ export async function correctSongTitle(
     wordIds,
     songs: async () => {
       if (rows.length === 0) {
-        return new Map();
+        return { matched: new Map(), rankingOnly: new Map() };
       }
       const ids = rows.map((row) => row.id);
       const read = {
@@ -234,18 +237,19 @@ const highestScore = (texts: ScoredText[]): number => Math.max(0, ...texts.map((
  * The name guesses and the corrections' records as one list, closest to the typed text first, at most `limit`. A song
  * counts only when it accounts for every typed word, by its title, its artist credit and its record's artist name and
  * album title together (`typedWordCoverage`). A record's score is the highest `pg_trgm` similarity between the typed
- * text and any one of its artist name, its album title, and the title and artist credit of each of its `songs` that
- * counts, all folded as the typed text is. The texts are compared whole and one at a time, so a match spread over
- * several of them scores low. A record that is no name guess and has no song that counts is listed after all the
- * others, those by the highest similarity of all its texts. A record found both ways is listed once. On a tie, name
- * guesses come first, then each kind in the order it came in. One statement, which reads no table.
+ * text and any one of its artist name, its album title, and the title and artist credit of each of its `songs` and
+ * `rankingOnly` songs that counts, all folded as the typed text is. The texts are compared whole and one at a time, so
+ * a match spread over several of them scores low. A record that is no name guess and has no song that counts is listed
+ * after all the others, those by the highest similarity of its names and `songs`. A record found both ways is listed
+ * once. On a tie, name guesses come first, then each kind in the order it came in. One statement, which reads no table.
  */
 export async function rankByCloseness(
   q: string,
   names: TaggedLibraryViewEntry[],
   corrected: TaggedLibraryViewEntry[],
   songs: ReadonlyMap<number, TrackMatchHint[]>,
-  limit: number
+  limit: number,
+  rankingOnly: ReadonlyMap<number, TrackMatchHint[]> = new Map()
 ): Promise<TaggedLibraryViewEntry[]> {
   const guessed = new Set(names.map((row) => row.id));
   const rows = [...names, ...corrected.filter((row) => !guessed.has(row.id))];
@@ -254,7 +258,8 @@ export async function rankByCloseness(
   }
   const texts = rows.flatMap(({ id, artist_name, album_title }) => [
     ...[artist_name, album_title].map((text) => ({ id, song: null as number | null, text })),
-    ...(songs.get(id) ?? []).flatMap(({ title, artist_credit }, song) =>
+    // A record's `songs` come first, so a song's number tells which list it is from.
+    ...[...(songs.get(id) ?? []), ...(rankingOnly.get(id) ?? [])].flatMap(({ title, artist_credit }, song) =>
       [title, artist_credit].map((text) => ({ id, song, text }))
     ),
   ]);
@@ -287,7 +292,9 @@ export async function rankByCloseness(
     }
     const counted = [...ofSongs.values()].filter((song) => covers([...own, ...song].map(({ folded }) => folded)));
     const last = !guessed.has(row.id) && counted.length === 0;
-    return { row, last, score: highestScore(last ? scored : [...own, ...counted.flat()]) };
+    const matched = songs.get(row.id)?.length ?? 0;
+    const lastTexts = () => scored.filter(({ song }) => song === null || song < matched);
+    return { row, last, score: highestScore(last ? lastTexts() : [...own, ...counted.flat()]) };
   });
   // The sort is stable, which keeps the order above on a tie.
   ranked.sort((a, b) => Number(a.last) - Number(b.last) || b.score - a.score);
