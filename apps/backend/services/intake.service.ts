@@ -31,6 +31,7 @@ import { reviewGateCutoverDate } from '../utils/review-gate-cutover.js';
 import { mayFileItem } from '../utils/intake-filing-rule.js';
 import { lockReleaseRow } from '../utils/release-row-lock.js';
 import type { RecordSubject } from '../utils/record-subject.js';
+import { sameLabelName } from '../utils/label-name';
 
 export { mayFileItem, lockReleaseRow };
 
@@ -217,14 +218,6 @@ export const getIntakeItem = async (id: number, includePasses: boolean): Promise
 /** A `format_id`/`label_id` FK miss. A `logged_by` miss (the caller's own account is gone) is not the caller's input, so it stays a 500. */
 const isUnknownReference = (error: unknown) =>
   extractSqlState(error) === '23503' && !extractConstraintName(error)?.includes('logged_by');
-
-/**
- * Whether a stored label name and a sent `record_label` name the same label (BS#3583): case-insensitive, as the label search's `ILIKE` is,
- * on text trimmed in JavaScript. JS `trim()` strips every Unicode whitespace (tab, newline, NBSP), as `normalizeOptionalText` does to
- * `record_label`; Postgres `trim()` strips only spaces, so a name stored with a trailing NBSP would never match in SQL.
- */
-export const sameLabelName = (stored: string, sent: string) =>
-  stored.trim().toLowerCase() === sent.trim().toLowerCase();
 
 /** `true` or `false` for a label that exists; `undefined` when no label has the id, which the write then reports as `unknown_reference`. */
 export const labelNameMatches = async (labelId: number, recordLabel: string): Promise<boolean | undefined> => {
