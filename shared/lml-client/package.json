@@ -19,7 +19,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@wxyc/shared": "12.24.0"
+    "@wxyc/shared": "12.25.0"
   },
   "devDependencies": {
     "tsup": "^9.0.0",
