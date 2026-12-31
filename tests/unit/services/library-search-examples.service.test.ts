@@ -31,13 +31,14 @@ const eligibleIds = (count: number, day = DAY): number[] => {
 const [FIRST, SECOND] = eligibleIds(2);
 const LABEL = ['duophonic', 'sonamos', 'merge', 'domino', 'matador', 'kranky'].find((name) => eligibleOn(DAY, name));
 
-const play = (artistId: number, artistName: string, over: Partial<Play> = {}): Play => ({
+const play = (artistId: number, artistName: string, over: Partial<Play> & { codeLetters?: string } = {}) => ({
   albumId: artistId + 1000,
   artistId,
   artistName,
   albumTitle: 'ab',
   label: null,
   trackTitle: null,
+  codeLetters: 'ST',
   ...over,
 });
 
@@ -59,7 +60,7 @@ const read = (rows: () => Promise<unknown>) => {
   return chain;
 };
 
-const seed = (plays: Play[], tracks: Record<number, string[]> = {}) => {
+const seed = (plays: ReturnType<typeof play>[], tracks: Record<number, string[]> = {}) => {
   readPlays.mockImplementation(() => read(() => Promise.resolve(plays)));
   readTracks.mockImplementation(() =>
     read(() =>
@@ -234,10 +235,22 @@ describe('each line and its check', () => {
     expect(searched().filter((q) => q.startsWith('label:'))).toEqual([]);
   });
 
-  it('leaves compilations out of every line', async () => {
-    seed([play(FIRST, 'Various Artists', { albumTitle: 'Edits Volume', label: LABEL, trackTitle: 'Call Your Name' })], {
-      [FIRST + 1000]: ['Call Your Name'],
-    });
+  it.each([
+    ['a compilation by its name', 'Various Artists', 'ST'],
+    ['a soundtrack filing by its code letters', 'Soundtracks - P', 'V/A'],
+    ['a filing in the old code letters', 'Compilations Latin', 'Z-C'],
+  ])('leaves %s out of every line', async (_case, artistName, codeLetters) => {
+    seed(
+      [
+        play(FIRST, artistName, {
+          codeLetters,
+          albumTitle: 'Edits Volume',
+          label: LABEL,
+          trackTitle: 'Call Your Name',
+        }),
+      ],
+      { [FIRST + 1000]: ['Call Your Name'] }
+    );
 
     expect((await getSearchExamples(NOW)).examples).toEqual({});
     expect(search).not.toHaveBeenCalled();
