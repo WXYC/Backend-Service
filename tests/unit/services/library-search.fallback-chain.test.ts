@@ -60,7 +60,7 @@ const stepOf = (statement: string): Step => {
   if (statement.includes('AS word_row')) {
     return 'songs';
   }
-  if (statement.includes('jsonb_to_recordset') && statement.includes('AS t(id int, text text)')) {
+  if (statement.includes('jsonb_to_recordset') && statement.includes('AS t(id int, song int, text text)')) {
     return 'score';
   }
   if (statement.includes('cta_track_title')) return 'compilation';
@@ -88,6 +88,27 @@ const row = (id: number, overrides: Record<string, unknown> = {}) => ({
 });
 
 let found: Partial<Record<Step, object[]>>;
+
+/** A text the scoring statement is given: a name of record `id`, or with `song` one of that song's two. */
+type ScoredText = { id: number; song: number | null; text: string | null };
+/**
+ * The scoring statement's answer: each text it was given, folded only to lower case, with the score that `scores` holds
+ * for that text, else for its record.
+ */
+const scoreRows = (statement: string, scores: { id?: number; text?: string; score: number }[]) =>
+  (JSON.parse(/(\[\{.*\}\])/.exec(statement)[1]) as ScoredText[]).map(({ id, song, text }) => ({
+    id,
+    song,
+    folded: text?.toLowerCase() ?? null,
+    score: (scores.find((entry) => entry.text === text) ?? scores.find((entry) => entry.id === id))?.score ?? 0,
+    typed: 'back babby',
+  }));
+const answerTo = (query: unknown): object[] => {
+  const statement = renderSql(query);
+  const step = stepOf(statement);
+  const rows = found[step] ?? [];
+  return step === 'score' ? scoreRows(statement, rows as { id?: number; score: number }[]) : rows;
+};
 const statements = () => execute.mock.calls.map((call) => renderSql(call[0]).replace(/\s+/g, ' '));
 const steps = () => [...statements().map(stepOf), ...(mockLookupBySong.mock.calls.length > 0 ? ['lml' as const] : [])];
 const statementOf = (step: Step) => statements().find((statement) => stepOf(statement) === step) ?? '';
@@ -128,7 +149,7 @@ beforeEach(() => {
   __resetTrackSearchCacheForTests();
   found = {};
   execute.mockReset();
-  execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
+  execute.mockImplementation((query) => Promise.resolve(answerTo(query)));
   mockLookupBySong.mockReset();
   mockLookupBySong.mockResolvedValue({ results: [] });
   mockCapture.mockReset();
@@ -483,7 +504,7 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
         [6, false],
       ]),
       'title-rows': [row(2), row(6)],
-      songs: [hint(2)],
+      songs: [hint(2), hint(6)],
       score: scored(scores),
     };
 
@@ -503,7 +524,7 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
         [2, false],
       ]),
       'title-rows': [row(5), row(2)],
-      songs: [hint(5)],
+      songs: [hint(5), hint(2)],
       score: scored({ 4: 0.6, 5: 0.9, 2: 0.3 }),
     };
 
@@ -511,9 +532,9 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
 
     expect(results.map(({ id }) => id)).toEqual([5, 4, 2]);
     expect(results[0]).toHaveProperty('matched_via', [wireHint]);
-    // One score a record, the highest over all its texts.
-    expect(statementOf('score')).toContain('max(similarity(');
-    expect(statementOf('score')).toContain('GROUP BY t.id');
+    // Both sides are folded the same way, and each text is scored by itself.
+    expect(statementOf('score').match(/fold_artist_name/g)).toHaveLength(2);
+    expect(statementOf('score')).toContain('similarity(t.folded, q.folded)');
     const texts = JSON.parse(/(\[\{.*\}\])/.exec(statementOf('score'))[1]) as { id: number; text: string | null }[];
     expect(texts.filter(({ id }) => id === 5).map(({ text }) => text)).toEqual([
       'Stereolab',
@@ -521,6 +542,97 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
       'Back, Baby',
       null,
     ]);
+  });
+
+  /** A matched song of record `id`, by title. */
+  const song = (id: number, title: string) => ({ ...hint(id), title });
+
+  it.each<[string, object[], number[], number[]]>([
+    ['a song that leaves a typed word out does not count', [song(2, 'Back')], [4, 2], [2]],
+    ['a song with every typed word counts', [song(2, 'Back, Baby')], [2, 4], [2]],
+    ['one of two songs is enough', [song(2, 'Back'), song(2, 'Back, Baby')], [2, 4], [2]],
+  ])('%s', async (_label, songs, ids, named) => {
+    enable();
+    found = {
+      fuzzy: names(4),
+      titles: ranking([[2, false]]),
+      'title-rows': [row(2, { artist_name: 'Juana Molina' })],
+      songs,
+      score: [
+        { id: 4, score: 0.4 },
+        { id: 2, score: 0.5 },
+      ],
+    };
+
+    const results = await search('back babby');
+
+    expect(results.map(({ id }) => id)).toEqual(ids);
+    expect(results.filter((result) => 'matched_via' in result).map(({ id }) => id)).toEqual(named);
+  });
+
+  it('counts the words of the record names toward a song', async () => {
+    enable();
+    found = {
+      fuzzy: names(4),
+      titles: ranking([[2, false]]),
+      'title-rows': [row(2, { artist_name: 'Back Yard' })],
+      songs: [song(2, 'Baby')],
+      score: [
+        { id: 4, score: 0.4 },
+        { id: 2, score: 0.5 },
+      ],
+    };
+
+    expect((await search('back babby')).map(({ id }) => id)).toEqual([2, 4]);
+  });
+
+  it('scores a record on the songs that count, and a name guess on its names', async () => {
+    enable();
+    found = {
+      fuzzy: names(4, 5),
+      titles: ranking([
+        [4, false],
+        [2, false],
+      ]),
+      'title-rows': [row(4), row(2)],
+      songs: [song(4, 'Back'), song(2, 'Back, Baby'), song(2, 'Babby')],
+      // The songs that leave a word out score highest, and neither lifts its record.
+      score: [
+        { text: 'Back', score: 0.9 },
+        { text: 'Babby', score: 0.9 },
+        { text: 'Back, Baby', score: 0.5 },
+        { id: 4, score: 0.4 },
+        { id: 5, score: 0.6 },
+        { id: 2, score: 0.1 },
+      ],
+    };
+
+    expect((await search('back babby')).map(({ id }) => id)).toEqual([5, 2, 4]);
+  });
+
+  it.each<[string, number[], number[]]>([
+    ['after every name guess', [4], [6, 4, 7, 2]],
+    ['as the answer when there is no name guess', [], [6, 7, 2]],
+  ])('lists records with no song that counts by their score, %s', async (_label, guesses, ids) => {
+    enable();
+    found = {
+      fuzzy: names(...guesses),
+      titles: ranking([
+        [2, false],
+        [7, false],
+        [6, false],
+      ]),
+      'title-rows': [row(2), row(7), row(6)],
+      songs: [song(2, 'Back'), song(6, 'Back, Baby')],
+      score: [
+        { id: 4, score: 0.1 },
+        { id: 2, score: 0.8 },
+        { id: 6, score: 0.2 },
+        { id: 7, score: 0.9 },
+      ],
+    };
+
+    expect((await search('back babby')).map(({ id }) => id)).toEqual(ids);
   });
 
   it('runs when the name guess fills the page, and cuts the page after the merge', async () => {
@@ -602,7 +714,7 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
               cause: { code: '57014' },
             })
           )
-        : Promise.resolve(found[at] ?? []);
+        : Promise.resolve(answerTo(query));
     });
 
   it.each<[Step, string]>([
@@ -616,7 +728,7 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     for (const rows of [{ fuzzy: [row(4, { album_rank: 1 })] }, { compilation: compiled }]) {
       found = { ...rows, titles: ranking([[2, false]]), 'title-rows': [row(2)], songs: [hint(2)] };
-      execute.mockImplementation((query) => Promise.resolve(found[stepOf(renderSql(query))] ?? []));
+      execute.mockImplementation((query) => Promise.resolve(answerTo(query)));
       enable(null);
       execute.mockClear();
       __resetTrackSearchCacheForTests();
@@ -741,6 +853,15 @@ describe('a merged list longer than the page', () => {
       fuzzy: [1, 2, 3, 4, 5].map((id) => row(id, { album_rank: id })),
       titles: [{ word_ran: false, titles: ['back, baby'], alternatives: null, records: [{ id: 9, word: false }] }],
       'title-rows': [row(9)],
+      songs: [
+        {
+          id: 9,
+          source: 'discogs_release',
+          title: 'Back, Baby',
+          position: 'A1',
+          artist_credit: null,
+        },
+      ],
       score: [1, 2, 3, 4, 5, 9].map((id) => ({ id, score: id === 9 ? 0.8 : 0.5 - id / 100 })),
     };
 
