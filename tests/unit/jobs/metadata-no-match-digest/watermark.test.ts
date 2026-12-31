@@ -76,9 +76,9 @@ describe('resolveWindowStart', () => {
 describe('resolvePlayAgeCutoff', () => {
   const runStart = new Date('2026-07-31T15:07:00Z');
 
-  it('defaults to DIGEST_MAX_PLAY_AGE_HOURS_DEFAULT (48h) when the env var is unset', () => {
+  it('defaults to DIGEST_MAX_PLAY_AGE_HOURS_DEFAULT (72h) when the env var is unset', () => {
     const cutoff = resolvePlayAgeCutoff(runStart, undefined);
-    expect(DIGEST_MAX_PLAY_AGE_HOURS_DEFAULT).toBe(48);
+    expect(DIGEST_MAX_PLAY_AGE_HOURS_DEFAULT).toBe(72);
     expect(cutoff.getTime()).toBe(runStart.getTime() - DIGEST_MAX_PLAY_AGE_HOURS_DEFAULT * 60 * 60 * 1000);
   });
 

@@ -75,6 +75,7 @@ import {
   type LookupFn,
   type StampDeadLetterFn,
 } from '../../../../jobs/flowsheet-metadata-backfill/orchestrate';
+import { countStrandedPastRecoveryWindow } from '../../../../jobs/flowsheet-metadata-backfill/worklist';
 import type {
   BuildSelfHealCandidatesFn,
   BuildWorkListFn,
@@ -702,13 +703,13 @@ describe('resolveGraceMinutes (BS#895 / Epic C C6)', () => {
 });
 
 describe('resolveRecoveryWindowHours (BS#895 / Epic C C6, 2026-07-23 design constraint)', () => {
-  it('falls back to RECOVERY_WINDOW_HOURS_DEFAULT (6) when env var is unset or empty', () => {
-    // 6 hours: covers a deploy/restart/CDC-event-loss window with margin,
-    // while staying orders of magnitude below the age of the ~748k-row
-    // undrained historical backlog #1011 left at metadata_status='pending'.
-    expect(RECOVERY_WINDOW_HOURS_DEFAULT).toBe(6);
-    expect(resolveRecoveryWindowHours(undefined)).toBe(6);
-    expect(resolveRecoveryWindowHours('')).toBe(6);
+  it('falls back to RECOVERY_WINDOW_HOURS_DEFAULT (30) when env var is unset or empty', () => {
+    // 30 hours: the 24-hour show edit window plus 6 hours of missed-event
+    // margin, while staying far below the age of the undrained historical
+    // backlog #1011 left at metadata_status='pending'.
+    expect(RECOVERY_WINDOW_HOURS_DEFAULT).toBe(30);
+    expect(resolveRecoveryWindowHours(undefined)).toBe(30);
+    expect(resolveRecoveryWindowHours('')).toBe(30);
   });
 
   it('accepts 0 (disables the ceiling — historical catch-up runs only)', () => {
@@ -723,6 +724,52 @@ describe('resolveRecoveryWindowHours (BS#895 / Epic C C6, 2026-07-23 design cons
     expect(() => resolveRecoveryWindowHours('-1')).toThrow(/BACKFILL_RECOVERY_WINDOW_HOURS/);
     expect(() => resolveRecoveryWindowHours('0.5')).toThrow(/BACKFILL_RECOVERY_WINDOW_HOURS/);
     expect(() => resolveRecoveryWindowHours('abc')).toThrow(/BACKFILL_RECOVERY_WINDOW_HOURS/);
+  });
+});
+
+describe('default recovery window, as bound into the sweep and stranded-count statements', () => {
+  const boundParams = (value: unknown): unknown[] => {
+    const obj = value as { sql?: string[]; values?: unknown[]; raw?: string } | null | undefined;
+    if (obj == null) return [];
+    if (typeof obj.raw === 'string') return [];
+    if (Array.isArray(obj.sql)) return (obj.values ?? []).flatMap(boundParams);
+    return [value];
+  };
+
+  const savedEnv = process.env.BACKFILL_RECOVERY_WINDOW_HOURS;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    delete process.env.BACKFILL_RECOVERY_WINDOW_HOURS;
+  });
+
+  afterAll(() => {
+    if (savedEnv !== undefined) {
+      process.env.BACKFILL_RECOVERY_WINDOW_HOURS = savedEnv;
+    }
+  });
+
+  it('reaches a row 25 hours old but not one older than 30 hours, with the same boundary for both', async () => {
+    (db.execute as unknown as jest.Mock<() => Promise<unknown>>)
+      .mockResolvedValueOnce([{ stranded_total: 0 }])
+      .mockResolvedValueOnce([{ pending_total: 0 }]);
+
+    await runBackfill({
+      lookup: jest.fn<LookupFn>(),
+      enrich: jest.fn<EnrichFn>(),
+      throttleMs: 0,
+      liveActivityLookbackSeconds: 0,
+      breakerProbeIntervalMs: 0,
+      graceMinutes: 15,
+      countStrandedPastRecoveryWindow,
+    });
+
+    const [strandedCall, pendingCall] = (db.execute as jest.Mock).mock.calls;
+    const strandedHours = boundParams(strandedCall?.[0]).at(-1) as number;
+    const sweepHours = boundParams(pendingCall?.[0]).at(-1) as number;
+    expect(sweepHours).toBeGreaterThan(25);
+    expect(sweepHours).toBeLessThanOrEqual(30);
+    expect(strandedHours).toBe(sweepHours);
   });
 });
 

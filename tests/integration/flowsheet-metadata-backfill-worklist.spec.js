@@ -79,7 +79,7 @@ async function countScopedPending(sql, { graceMinutes = GRACE_MINUTES, recoveryW
  * AND/OR in the omitted shapes). Arm order mirrors production too — free
  * comparisons before the correlated EXISTS, which probes the join-bound
  * p.artist_norm. `recoveryWindowHours` defaults to 0 (disabled) here,
- * opposite of production's live-cron default (6) — this spec's fixture
+ * opposite of production's live-cron default (30) — this spec's fixture
  * rows are deliberately 30 days old to exercise the BS#1591 play-priority
  * matrix, unrelated to the recovery-window ceiling.
  */

@@ -24,7 +24,8 @@
  *     freshly-inserted row before the sweep spends an LML call on it —
  *     replaces the old 60-second guard, which existed only to dodge the
  *     — now-removed (Epic C C5 / #894) — runtime fire-and-forget writer.
- *   - `recoveryWindowHours` (default 6) is the design constraint from the
+ *   - `recoveryWindowHours` (default 30, see
+ *     `RECOVERY_WINDOW_HOURS_DEFAULT`) is the design constraint from the
  *     2026-07-23 comment on #895: #1011 retired the historical daily drain
  *     WITHOUT draining it, so ~748k rows sit at `metadata_status='pending'`
  *     far older than any grace window. Without this ceiling the hourly
@@ -306,12 +307,14 @@ export const resolveGraceMinutes = (raw: string | undefined = process.env.BACKFI
  * `metadata_status='pending'` far older than any grace window, and without
  * this ceiling the hourly sweep would match the whole undrained backlog on
  * its first run instead of the "tens of rows/hour" the C6 sizing assumes,
- * false-triggering the "thousands → consumer leak" alarm. 6 hours covers a
- * deploy, a restart, or a full evening's CDC event-loss window (the
- * scenarios #895's body names) with comfortable margin, while staying two
- * orders of magnitude below the age of the undrained backlog.
+ * false-triggering the "thousands → consumer leak" alarm. 30 hours is the
+ * 24 hours a show's DJs may still add to it (`SHOW_EDIT_WINDOW_MS` in
+ * `apps/backend/utils/may-edit-show.ts`), because a late song takes the
+ * `add_time` of the show's last entry, plus 6 hours for a deploy, a restart,
+ * or a CDC event-loss window (the scenarios #895's body names). It stays far
+ * below the age of the undrained backlog.
  */
-export const RECOVERY_WINDOW_HOURS_DEFAULT = 6;
+export const RECOVERY_WINDOW_HOURS_DEFAULT = 30;
 
 /**
  * Resolve `BACKFILL_RECOVERY_WINDOW_HOURS` (BS#895). `0` disables the

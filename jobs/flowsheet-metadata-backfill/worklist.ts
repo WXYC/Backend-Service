@@ -27,8 +27,8 @@
  *     consumer-missed rows of below-floor artists stay sweepable.
  *     `recencyDays = 0` disables the exemption. In practice, once BS#895's
  *     `recoveryWindowHours` ceiling (below) is active, every candidate row
- *     is already far younger than `recencyDays` (default 30 days vs. a
- *     handful of hours), so this exemption arm is always satisfied and the
+ *     is already far younger than `recencyDays` (default 30 days vs. 30
+ *     hours), so this exemption arm is always satisfied and the
  *     play-floor/library-eligibility machinery effectively becomes a no-op
  *     for the live hourly cron — kept intact rather than removed because it
  *     still gates the historical-catch-up shape (`recoveryWindowHours=0`).
