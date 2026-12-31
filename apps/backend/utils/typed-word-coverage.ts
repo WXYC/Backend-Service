@@ -12,7 +12,7 @@ export const MAX_EDITED_LENGTH = 32;
 /** The `pg_trgm` similarity of two words at which one stands for the other. */
 const WORD_SIMILARITY_THRESHOLD = 0.5;
 /** Typed words that need no counterpart. */
-const EXCEPTED_WORDS: ReadonlySet<string> = new Set(['the', 'a', 'an', 'and', 'of', 'to', 'in', 'on']);
+export const EXCEPTED_WORDS: ReadonlySet<string> = new Set(['the', 'a', 'an', 'and', 'of', 'to', 'in', 'on']);
 
 const words = (text: string): string[] => text.split(/[^\p{L}\p{N}]+/u).filter((word) => word !== '');
 

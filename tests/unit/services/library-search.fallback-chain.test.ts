@@ -570,6 +570,52 @@ describe.each(ENDPOINTS)('corrected song titles on %s', (endpoint, search) => {
     expect(results.filter((result) => 'matched_via' in result).map(({ id }) => id)).toEqual(named);
   });
 
+  /** A song the read returns for the ranking alone. */
+  const unnamed = (id: number, title: string) => ({ ...song(id, title), ranking_only: true });
+
+  it('ranks a record by a song read for the ranking alone, and names none of those', async () => {
+    enable();
+    found = {
+      fuzzy: names(4),
+      titles: ranking([
+        [2, true],
+        [6, true],
+      ]),
+      'title-rows': [row(2), row(6)],
+      songs: [unnamed(2, 'Back, Baby'), song(6, 'Back, Baby'), unnamed(6, 'Baby Back')],
+      score: [
+        { id: 4, score: 0.4 },
+        { id: 2, score: 0.5 },
+        { id: 6, score: 0.6 },
+      ],
+    };
+
+    const results = await search('back babby');
+
+    expect(results.map(({ id }) => id)).toEqual([6, 2, 4]);
+    expect(results[0]).toHaveProperty('matched_via', [wireHint]);
+    expect(results[1]).not.toHaveProperty('matched_via');
+  });
+
+  it('orders the records with no song that counts without the songs read for the ranking alone', async () => {
+    enable();
+    found = {
+      titles: ranking([
+        [2, true],
+        [6, true],
+      ]),
+      'title-rows': [row(2), row(6)],
+      songs: [unnamed(2, 'Back'), song(6, 'Baby')],
+      score: [
+        { text: 'Back', score: 0.9 },
+        { id: 2, score: 0.1 },
+        { id: 6, score: 0.5 },
+      ],
+    };
+
+    expect((await search('back babby')).map(({ id }) => id)).toEqual([6, 2]);
+  });
+
   it('counts the words of the record names toward a song', async () => {
     enable();
     found = {

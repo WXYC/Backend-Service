@@ -935,9 +935,9 @@ async function rankWithSongTitles(
   try {
     const { rows: corrected, wordCorrection, wordIds, songs: readSongs } = await correctSongTitle(q, options);
     part = 'song read';
-    const songs = await readSongs();
+    const { matched: songs, rankingOnly } = await readSongs();
     part = 'scoring';
-    const rows = await rankByCloseness(q, names, corrected, songs, options.limit);
+    const rows = await rankByCloseness(q, names, corrected, songs, options.limit, rankingOnly);
     const guessed = new Set(names.map((row) => row.id));
     const added = rows.filter((row) => !guessed.has(row.id));
     const wordRows = added.filter((row) => wordIds.has(row.id)).length;
