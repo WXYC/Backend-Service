@@ -303,6 +303,34 @@ describe('updateEntry — text re-match on an artist/album edit', () => {
   });
 });
 
+describe('updateEntry — label_id follows the label text (BS#4008)', () => {
+  it.each<[string, string | null, Record<string, unknown>, Record<string, unknown>]>([
+    ['keeps label_id on the same text', 'Sonamos', { record_label: 'Sonamos' }, {}],
+    ['keeps label_id on a difference of case only', 'Sonamos', { record_label: 'SONAMOS' }, {}],
+    ['keeps label_id on a difference of outer spacing only', 'Sonamos', { record_label: '  Sonamos ' }, {}],
+    ['clears label_id on different text', 'Sonamos', { record_label: 'Drag City' }, { label_id: null }],
+    ['clears label_id on blank text', 'Sonamos', { record_label: '   ' }, { label_id: null }],
+    ['keeps label_id on empty text over empty text', '', { record_label: '' }, {}],
+    ['keeps label_id on empty text over a row with none', null, { record_label: '' }, {}],
+    ['keeps label_id on null over a row with none', null, { record_label: null }, {}],
+    ['keeps label_id on spaces over a row with none', null, { record_label: '   ' }, {}],
+    ['keeps label_id on null over blank text', '   ', { record_label: null }, {}],
+    ['clears label_id on null over text', 'Sonamos', { record_label: null }, { label_id: null }],
+    ['keeps label_id on a number naming the same text', '4', { record_label: 4 }, {}],
+    ['clears label_id on a number over other text', 'Sonamos', { record_label: 4 }, { label_id: null }],
+    ['clears label_id on a number over a row with none', null, { record_label: 4 }, { label_id: null }],
+    ['clears label_id when the row had no text', null, { record_label: 'Sonamos' }, { label_id: null }],
+    ['leaves label_id alone without a record_label', 'Sonamos', { track_title: 'x' }, {}],
+    ['writes a sent label_id beside different text', 'Sonamos', { record_label: 'Drag City', label_id: 7 }, {}],
+    ['writes a sent null label_id beside the same text', 'Sonamos', { record_label: 'Sonamos', label_id: null }, {}],
+  ])('%s', async (_name, stored, patch, cleared) => {
+    mockPreRead.mockReturnValue([track({ record_label: stored })]);
+    await updateEntry(7, patch, null);
+    expect(setArg()).toEqual({ ...patch, ...cleared });
+    expect(mockPreRead).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('updateEntry — transaction shape', () => {
   it('runs the re-match lookup on a savepoint of the transaction, never on the pool db', async () => {
     // A pool read while the transaction holds its connection wedges the pool once every connection is held

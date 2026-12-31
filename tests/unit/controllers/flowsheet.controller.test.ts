@@ -1953,6 +1953,54 @@ describe('flowsheet.controller', () => {
     });
   });
 
+  describe('addEntry with album_id: label_id follows the label text (BS#4008)', () => {
+    const activeShow = { id: 42, end_time: null };
+
+    beforeEach(() => {
+      mockGetLatestShow.mockResolvedValue(activeShow);
+      mockResolveDjNameForShow.mockResolvedValue('DJ Stardust');
+      mockAddTrack.mockResolvedValue({ id: 1, show_id: activeShow.id, entry_type: 'track' });
+    });
+
+    it.each<[string, string | null, Record<string, unknown>, string | null, number | null]>([
+      ['the same text', 'Sonamos', { record_label: 'Sonamos' }, 'Sonamos', 99],
+      ['a difference of case only', 'Sonamos', { record_label: 'SONAMOS' }, 'SONAMOS', 99],
+      ['a difference of outer spacing only', 'Sonamos', { record_label: '  Sonamos ' }, '  Sonamos ', 99],
+      ['different text', 'Sonamos', { record_label: 'Drag City' }, 'Drag City', null],
+      ['blank text', 'Sonamos', { record_label: '   ' }, '   ', null],
+      ['empty text over an empty record label', '', { record_label: '' }, '', 99],
+      ['empty text over a record with none', null, { record_label: '' }, '', 99],
+      ['null over a record with none', null, { record_label: null }, null, 99],
+      ['spaces over a record with none', null, { record_label: '   ' }, '   ', 99],
+      ['null over a blank record label', '   ', { record_label: null }, null, 99],
+      ['null over text', 'Sonamos', { record_label: null }, null, null],
+      ['a number naming the same text', '4', { record_label: 4 }, 4 as unknown as string, 99],
+      ['a number over other text', 'Sonamos', { record_label: 4 }, 4 as unknown as string, null],
+      ['a number over a record with none', null, { record_label: 4 }, 4 as unknown as string, null],
+      ['text for a record with none', null, { record_label: 'Sonamos' }, 'Sonamos', null],
+      ['no record_label', 'Sonamos', {}, 'Sonamos', 99],
+      [
+        'different text with a label_id sent, which this path ignores',
+        'Sonamos',
+        { record_label: 'Drag City', label_id: 7 },
+        'Drag City',
+        null,
+      ],
+    ])('%s', async (_name, catalogLabel, sent, record_label, label_id) => {
+      mockGetAlbumFromDB.mockResolvedValue({
+        artist_name: 'Juana Molina',
+        album_title: 'DOGA',
+        record_label: catalogLabel,
+        label_id: 99,
+      });
+      const req = { body: { album_id: 100, track_title: 'la paradoja', ...sent } } as unknown as Request;
+
+      await addEntry(req, createMockRes() as Response, mockNext);
+
+      expect(mockAddTrack).toHaveBeenCalledWith(expect.objectContaining({ record_label, label_id }));
+    });
+  });
+
   describe('addEntry free-form branch (BS#1099)', () => {
     const activeShow = { id: 42, end_time: null };
 

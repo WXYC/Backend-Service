@@ -34,6 +34,7 @@ import { parseBoundedInt, parseInt4BodyId } from '../utils/query-params.js';
 import { codePointLength, normalizeOptionalText, validateEnumField } from '../utils/text-fields.js';
 import { BREAKPOINT_SUFFIX, nearestStationHour } from '../utils/breakpoint-generator.js';
 import { FsEvents, Topics, serverEventsMgr } from '../utils/serverEvents.js';
+import { keepsLabelLink } from '../utils/label-name.js';
 import type { SpecialtyShowRef } from '../services/flowsheet/specialty-ref.js';
 import { assertSpecialtyTaggable, getSpecialtyShowRef } from '../services/specialty-shows.service.js';
 
@@ -1064,6 +1065,11 @@ export const addEntry: RequestHandler = async (req: Request<object, object, FSEn
     }
 
     if (body.record_label !== undefined) {
+      // The record's `label_id` goes with the record's text, not with whatever the DJ typed over it (BS#4008). This path
+      // never writes `body.label_id`, so sending one does not keep the record's.
+      if (!keepsLabelLink(albumInfo.record_label, body.record_label)) {
+        albumInfo.label_id = null;
+      }
       albumInfo.record_label = body.record_label;
     }
 
