@@ -3,7 +3,7 @@
  * acquisition record.
  *
  * READ-ONLY. This job opens no database connection of any kind. It reads a
- * gzipped mysqldump off local disk and writes two TSVs plus a Markdown report
+ * gzipped mysqldump off local disk and writes three TSVs plus a Markdown report
  * into this directory. Applying the mapping to `wxyc_schema.library` is
  * BS#2672 and deliberately lives behind a separate review.
  *
@@ -37,6 +37,7 @@ import { resolve as resolvePath, basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { iterTableRows } from './dump';
+import { companyIdOf, formatLabelEvidence, toEvidenceRow, type EvidenceRow } from './evidence';
 import { resolveCardLabel, summarize, type CardLabel, type Company, type RotationRow } from './resolve';
 
 const ROTATION_TABLE = 'ROTATION_RELEASE';
@@ -44,7 +45,6 @@ const COMPANY_TABLE = 'COMPANY';
 const FLOWSHEET_TABLE = 'FLOWSHEET_ENTRY_PROD';
 
 /** 0-based column positions, per each table's DDL in the dump. */
-const RR_COMPANY_ID = 7;
 const RR_ALTERNATE_LABEL_NAME = 8;
 const RR_LIBRARY_RELEASE_ID = 21;
 const CO_ID = 0;
@@ -118,12 +118,15 @@ interface RotationScan {
   /** Cards reachable ONLY via `ALTERNATE_LABEL_NAME`. */
   cardsAlternateOnly: Set<number>;
   byCard: Map<number, RotationRow[]>;
+  /** Linked rows with a resolvable company, for `label-evidence.tsv`. */
+  evidence: EvidenceRow[];
 }
 
 /** Single pass over `ROTATION_RELEASE`, grouping rows by the card they name. */
 async function scanRotation(dumpPath: string, companies: ReadonlyMap<number, Company>): Promise<RotationScan> {
   const byCard = new Map<number, RotationRow[]>();
   const cardsAlternateOnly = new Set<number>();
+  const evidence: EvidenceRow[] = [];
   let totalRows = 0;
   let linkedRows = 0;
   let rowsWithCompany = 0;
@@ -136,15 +139,13 @@ async function scanRotation(dumpPath: string, companies: ReadonlyMap<number, Com
     if (!Number.isInteger(legacyReleaseId) || legacyReleaseId <= 0) continue;
     linkedRows++;
 
-    const rawCompanyId = row[RR_COMPANY_ID];
-    const parsed = rawCompanyId === null ? Number.NaN : Number(rawCompanyId);
-    const resolvable = Number.isInteger(parsed) && parsed > 0 && companies.has(parsed);
-    const companyId = resolvable ? parsed : null;
+    const companyId = companyIdOf(row, companies);
     const alternateLabelName = (row[RR_ALTERNATE_LABEL_NAME] ?? '').trim();
 
     if (alternateLabelName !== '') rowsWithAlternate++;
     if (companyId !== null) {
       rowsWithCompany++;
+      evidence.push(toEvidenceRow(row, legacyReleaseId));
       const bucket = byCard.get(legacyReleaseId);
       if (bucket) bucket.push({ legacyReleaseId, companyId, alternateLabelName });
       else byCard.set(legacyReleaseId, [{ legacyReleaseId, companyId, alternateLabelName }]);
@@ -167,6 +168,7 @@ async function scanRotation(dumpPath: string, companies: ReadonlyMap<number, Com
     rowsAlternateOnly,
     cardsAlternateOnly,
     byCard,
+    evidence,
   };
 }
 
@@ -320,6 +322,9 @@ async function main(): Promise<void> {
     ]);
   }
   writeFileSync(join(args.out, 'label-conflicts.tsv'), tsv(conflictRows));
+
+  const resolvedIds = new Set(resolved.map((l) => l.legacyReleaseId));
+  writeFileSync(join(args.out, 'label-evidence.tsv'), formatLabelEvidence(rotation.evidence, resolvedIds));
 
   // ---- clone cross-check (informational) ---------------------------------
 
@@ -528,7 +533,7 @@ BS#2672. Because \`company_id\` is carried through, BS#2672 can populate
       `  excluded DJ-typed: ${num(census.djCards)} cards, ${num(census.djCardsNotCovered)} not otherwise covered`
     );
   }
-  console.log(`\nWrote label-mapping.tsv, label-conflicts.tsv, REPORT.md to ${args.out}`);
+  console.log(`\nWrote label-mapping.tsv, label-conflicts.tsv, label-evidence.tsv, REPORT.md to ${args.out}`);
 }
 
 main().catch((err: unknown) => {
