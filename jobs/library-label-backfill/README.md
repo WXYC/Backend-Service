@@ -2,7 +2,7 @@
 
 Resolves a canonical record label per library card from tubafrenzy's acquisition record ([BS#2669](https://github.com/WXYC/Backend-Service/issues/2669)).
 
-**This job writes nothing.** It opens no database connection at all — not even a read-only one. It reads a gzipped `mysqldump` off local disk and emits two TSVs plus `REPORT.md` into this directory. Applying the mapping to `wxyc_schema.library` is [BS#2672](https://github.com/WXYC/Backend-Service/issues/2672).
+**This job writes nothing.** It opens no database connection at all — not even a read-only one. It reads a gzipped `mysqldump` off local disk and emits three TSVs plus `REPORT.md` into this directory. Applying the mapping to `wxyc_schema.library` is [BS#2672](https://github.com/WXYC/Backend-Service/issues/2672).
 
 ## Why it exists
 
@@ -12,9 +12,13 @@ The gap is load-bearing in three places: `library-search.service.ts`'s `buildAll
 
 ## The source: `ROTATION_RELEASE`, not the flowsheet
 
-`ROTATION_RELEASE` records something the station acquired. It carries `LIBRARY_RELEASE_ID` **directly** and a `COMPANY_ID` foreign key into `COMPANY`, whose `NAME` is the label. Reading those two tables — 21,641 + 7,246 rows — covers 17,175 cards and resolves 17,088 of them.
+`ROTATION_RELEASE` records something the station acquired. It carries a `LIBRARY_RELEASE_ID` column and a `COMPANY_ID` foreign key into `COMPANY`, whose `NAME` is the label. Reading those two tables — 21,641 + 7,246 rows — covers 17,175 cards and resolves 17,088 of them.
 
 Because the label arrives as a **foreign key rather than free text**, this route needs no spelling normalization, no modal vote and no unanimity rule, and it supplies `library.label_id` directly instead of matching strings against `wxyc_schema.labels`. It also dissolves the compound-label problem, since `COMPANY_ID` is singular where a copied string is `Honest Jons/Astralwerks`.
+
+### The link to the library record is not curated
+
+The label on a rotation row comes from the acquisition record, but the row's `LIBRARY_RELEASE_ID` is not itself an acquisition fact: 17,794 of the 17,795 linked rows were last modified on 2026-03-29, which suggests a script made the links, and some are wrong. So the mapping alone is not enough to write a label. `label-evidence.tsv` carries each supplying row's own artist and title, and a later step ([BS#2672](https://github.com/WXYC/Backend-Service/issues/2672)) compares them with the live record.
 
 ### The one piece of text handling, and why
 
@@ -74,9 +78,16 @@ gzip -dc <dump>.sql.gz | sed '/^--/d; /^$/d' | shasum -a 256
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `label-mapping.tsv`   | The mapping. `legacy_release_id` → `label_name` + `company_id`, plus every duplicate `COMPANY` id behind that name and the rotation-row count. |
 | `label-conflicts.tsv` | Cards whose re-adds name two or more different labels. **No value** — see above.                                                               |
+| `label-evidence.tsv`  | One line per rotation row behind `label-mapping.tsv`: the row's own artist and title. See below.                                               |
 | `REPORT.md`           | Coverage, the `COMPANY` duplication finding, `ALTERNATE_LABEL_NAME` handling, the excluded DJ-typed population, and all 87 conflicts in full.  |
 
-TSV rather than CSV so no field needs quoting: a `COMPANY.NAME` cannot contain a tab, and the conflicts file's JSON column nests cleanly without doubling quotes. Keys are `legacy_release_id` (tubafrenzy `LIBRARY_RELEASE_ID`), never `library.id` — resolving to `library.id` needs production and belongs to BS#2672.
+TSV rather than CSV so no field needs quoting. In the mapping and conflicts files nothing is escaped: a `COMPANY.NAME` cannot contain a tab, and the conflicts file's JSON column nests cleanly without doubling quotes. Keys are `legacy_release_id` (tubafrenzy `LIBRARY_RELEASE_ID`), never `library.id` — resolving to `library.id` needs production and belongs to BS#2672.
+
+### `label-evidence.tsv`
+
+Columns: `legacy_release_id`, `rotation_release_id` (`ROTATION_RELEASE.ID`), `artist_name` (`ARTIST_PRESENTATION_NAME`), `album_title` (`TITLE`). A row is written when its record is in `label-mapping.tsv` (so never for a conflicted one) and its own `COMPANY_ID` resolves to a named `COMPANY` row. Lines are sorted by `legacy_release_id`, then `rotation_release_id`. NULL text is an empty field, and text is not trimmed.
+
+The two text fields are typed by hand in tubafrenzy, so a backslash, tab, line feed or carriage return in them is written as `\\`, `\t`, `\n` or `\r`. Read the file with `parseLabelEvidence` from `evidence.ts`, which reverses this and throws on a truncated or malformed file.
 
 ## `ALTERNATE_LABEL_NAME`
 
@@ -97,4 +108,4 @@ The two mitigations for "hand-rolled is fragile":
 npx jest --config jest.unit.config.ts tests/unit/jobs/library-label-backfill
 ```
 
-`dump.ts` and `resolve.ts` are covered there and are type-checked in CI as a side effect (ts-jest compiles them through `tests/tsconfig.json`). `job.ts` — argument parsing, the census pass and file writing — is not imported by any test; the repo's root `typecheck` skips `jobs/**` by convention, but CI's `Type check: jobs` step covers it. To check locally after editing it, run `npm run typecheck --workspace=jobs/library-label-backfill`.
+`dump.ts`, `resolve.ts` and `evidence.ts` are covered there and are type-checked in CI as a side effect (ts-jest compiles them through `tests/tsconfig.json`). `job.ts` — argument parsing, the census pass and file writing — is not imported by any test; the repo's root `typecheck` skips `jobs/**` by convention, but CI's `Type check: jobs` step covers it. To check locally after editing it, run `npm run typecheck --workspace=jobs/library-label-backfill`.
