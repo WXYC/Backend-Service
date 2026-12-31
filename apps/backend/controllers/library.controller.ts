@@ -41,6 +41,7 @@ import {
 } from '../services/library-filing.service.js';
 import type { LibraryFilingRequestBody, NewArtistRequest } from '../services/library-filing.service.js';
 import * as librarySearchService from '../services/library-search.service.js';
+import { getSearchExamples } from '../services/library-search-examples.service.js';
 import { getConfig as getCatalogSharedMatcherConfig } from '../config/catalogSharedMatcher.js';
 import type { CatalogSort, CatalogOrder } from '../services/library-search.service.js';
 import { checkStreamingAvailability, isLmlConfigured } from '@wxyc/lml-client';
@@ -4247,4 +4248,13 @@ export const printReleaseSlip: RequestHandler<{ id: string }> = async (req, res)
   if (result.outcome === 'not_found') throw new WxycError('Album not found', 404);
   if (result.outcome === 'bad_review') throw new WxycError(PRINT_REVIEW_REFUSAL, 400);
   res.json(result.slip);
+};
+
+/**
+ * `GET /library/search-examples` — one example search per kind, taken from the last seven days of plays and each
+ * checked against the catalog search. The same answer for every caller until 6:00 AM Eastern; see
+ * `library-search-examples.service.ts`.
+ */
+export const getLibrarySearchExamples: RequestHandler = async (_req, res) => {
+  res.status(200).json(await getSearchExamples());
 };

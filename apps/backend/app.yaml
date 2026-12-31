@@ -3277,6 +3277,47 @@ paths:
                     type: string
                     example: A search can have at most 16 words or terms. Shorten it and try again.
 
+  /library/search-examples:
+    get:
+      summary: Today's example catalog searches, taken from recent plays
+      description: >-
+        One example search per kind, taken from the tracks played in the seven days before 6:00 AM America/New_York and each checked against the catalog search. The same for every caller until the next 6:00 AM. examples is empty while CATALOG_SHARED_MATCHER_ENABLED is off, and has no song while CATALOG_TRACK_INDEX_MATCH_ENABLED is off. No example holds a swear word, a slur or a sexually explicit word.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: The station day and its examples. A line with no good pick is absent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [date, examples]
+                properties:
+                  date:
+                    type: string
+                    format: date
+                    description: The station day the set belongs to. It changes at 6:00 AM America/New_York.
+                  examples:
+                    type: object
+                    properties:
+                      song:
+                        type: string
+                        description: A song title.
+                      phrase:
+                        type: string
+                        description: Words in quotes, which keeps them together.
+                      without:
+                        type: string
+                        description: NOT leaves something out.
+                      either:
+                        type: string
+                        description: OR takes either one.
+                      label:
+                        type: string
+                        description: 'label: searches labels.'
+        '401':
+          description: Missing or invalid token
+
   /library/{id}:
     patch:
       summary: Partially update an album (only provided fields are written)
