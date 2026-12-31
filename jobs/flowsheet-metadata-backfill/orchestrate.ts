@@ -311,8 +311,10 @@ export const resolveGraceMinutes = (raw: string | undefined = process.env.BACKFI
  * 24 hours a show's DJs may still add to it (`SHOW_EDIT_WINDOW_MS` in
  * `apps/backend/utils/may-edit-show.ts`), because a late song takes the
  * `add_time` of the show's last entry, plus 6 hours for a deploy, a restart,
- * or a CDC event-loss window (the scenarios #895's body names). It stays far
- * below the age of the undrained backlog.
+ * or a CDC event-loss window (the scenarios #895's body names). The edit
+ * window counts from the show's end, so a sign-off long after the last entry
+ * eats into those 6 hours. It stays far below the age of the undrained
+ * backlog.
  */
 export const RECOVERY_WINDOW_HOURS_DEFAULT = 30;
 
