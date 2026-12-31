@@ -7,6 +7,7 @@ import {
   ranked,
   stationDay,
 } from '../../../apps/backend/utils/search-example-candidates';
+import { BLOCKED_STEMS } from '../../../apps/backend/utils/search-example-blocked-words';
 
 describe('stationDay', () => {
   it.each([
@@ -62,7 +63,63 @@ describe('isUsable', () => {
     expect(isUsable(text)).toBe(false);
   });
 
-  it.each(['scunthorpe', 'hancock'])('takes %p, which only contains a blocked word', (text) => {
+  // Whole words of the list, with their inflections.
+  it.each(
+    [
+      ['the butts', 'the vibrators', 'easy hoes', 'rapeman', 'dickwad', 'dickcheese', 'sexual', 'sexuality', 'erotic'],
+      ['erotica', 'orgy', 'orgies', 'nipples', 'stripper', 'prostitute', 'pimps', 'pimping', 'mofo', 'bugger'],
+      ['badasses', 'dumbasses', 'jackasses', 'bitching', 'pissing', 'wanked', 'boobs', 'turds', 'scumbags'],
+      ['ejaculates', 'fisting', 'dry humping', 'minge'],
+    ].flat()
+  )('refuses %p', (text) => {
+    expect(isUsable(text)).toBe(false);
+  });
+
+  // Compounds no list could hold, caught by a stem.
+  it.each(
+    [
+      ['butthole surfers', 'fuckemos', 'goatwhore', 'shitmat', 'junglepussy', 'starfuckers', 'crucifucks', 'mindfuck'],
+      ['goreshit', 'whorehouse', 'whoredom', 'cuntz', 'goddammit', 'bullshits', 'motherfucka', 'bassholes', 'fucked'],
+      ['shitting', 'shittiest', 'bitches', 'pornography', 'orgasmatron', 'bastardsong', 'scunthorpe cunts'],
+    ].flat()
+  )('refuses %p', (text) => {
+    expect(isUsable(text)).toBe(false);
+  });
+
+  it.each(['mother-fucker', 'blow-job', 'hand-job', 'butt-hole', 'ass-hole', "mind'fuck", 'shit-head'])(
+    'refuses %p, joined or split at its punctuation',
+    (text) => {
+      expect(isUsable(text)).toBe(false);
+    }
+  );
+
+  it.each(BLOCKED_STEMS.map((stem) => stem.source).filter((source) => /^[a-z]+$/.test(source)))(
+    'refuses any word holding the stem %p',
+    (stem) => {
+      expect(isUsable(`xx${stem}xx`)).toBe(false);
+    }
+  );
+
+  it.each(
+    [
+      [
+        'scunthorpe',
+        'hancock',
+        'peacock',
+        'buzzcocks',
+        'essex',
+        'ron sexsmith',
+        'dickinson',
+        'cockburn',
+        'butterfield',
+      ],
+      ['grape', 'therapist', 'classic', 'bass', 'john lee hooker', 'the shaggs', 'supersuckers', 'the homosexuals'],
+      // Ordinary names and genres that hold a listed word.
+      ['van dyke parks', 'helado negro', 'sonido gallo negro', 'honky tonk heroes', 'honky-tonk man', 'doo wop gold'],
+      ['doo-wop'],
+      ['yamashita', 'fushitsusha', 'yoshitomo', 'pussycat dolls', 'heterotic', 'phoenix', 'cucumber', 'nightingale'],
+    ].flat()
+  )('takes %p', (text) => {
     expect(isUsable(text)).toBe(true);
   });
 });
