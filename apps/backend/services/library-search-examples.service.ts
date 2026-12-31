@@ -21,6 +21,7 @@ import {
 } from '../utils/search-example-candidates.js';
 import { searchLibrary } from './library-search.service.js';
 import { isVariousArtistsName } from './library.service.js';
+import { isVariousArtists } from './requestLine/types.js';
 
 type Examples = LibrarySearchExamplesResponse['examples'];
 type Answer = Awaited<ReturnType<typeof searchLibrary>>;
@@ -41,6 +42,10 @@ const distinct = <T>(items: T[], key: (item: T) => string | number): T[] => [
   ...new Map(items.map((item) => [key(item), item])).values(),
 ];
 
+/**
+ * The window's plays. Records filed under a compilation or soundtrack heading are dropped: those are filing names, not
+ * artists. The code letters catch `Soundtracks - P` and its like, which a name does not.
+ */
 async function readPlays(day: string): Promise<Play[]> {
   const { from, to } = playWindow(day);
   const rows = await db
@@ -48,6 +53,7 @@ async function readPlays(day: string): Promise<Play[]> {
       albumId: library.id,
       artistId: artists.id,
       artistName: artists.artist_name,
+      codeLetters: artists.code_letters,
       albumTitle: library.album_title,
       label: library.label,
       trackTitle: flowsheet.track_title,
@@ -64,7 +70,7 @@ async function readPlays(day: string): Promise<Play[]> {
         sql`NOT (${missingSql()})`
       )
     );
-  return rows.filter((play) => !isVariousArtistsName(play.artistName));
+  return rows.filter((play) => !isVariousArtistsName(play.artistName) && !isVariousArtists(play.codeLetters));
 }
 
 /** The titles of each record's track list, as the texts they would be searched as. */

@@ -56,10 +56,10 @@ describe('the daily example searches', () => {
   let answers;
   let again;
 
-  const addArtist = async (name, index) => {
+  const addArtist = async (name, index, codeLetters) => {
     const [{ id }] = await sql`
       INSERT INTO ${sql(SCHEMA)}.artists (artist_name, alphabetical_name, code_letters)
-      VALUES (${name}, ${name}, 'QX') RETURNING id`;
+      VALUES (${name}, ${name}, ${codeLetters}) RETURNING id`;
     artistIds.push(id);
     await sql`
       INSERT INTO ${sql(SCHEMA)}.genre_artist_crossreference (artist_id, genre_id, artist_genre_code)
@@ -98,8 +98,8 @@ describe('the daily example searches', () => {
   const seedArtist = async (index, overrides = {}) => {
     const code = letters(index);
     const name = `Zxa${code} Zxb${code}`;
-    const id = await addArtist(name, index);
-    const { playedAt = IN_BOTH_WINDOWS, linked = true, lost = null } = overrides;
+    const { playedAt = IN_BOTH_WINDOWS, linked = true, lost = null, codeLetters = 'QX' } = overrides;
+    const id = await addArtist(name, index, codeLetters);
     const label = `${LABELS[index % LABELS.length]} Records`;
     const album = `Zxharbor${code}`;
     const track = `Zxnimbus${code} Zxdawn`;
@@ -118,7 +118,12 @@ describe('the daily example searches', () => {
     }
 
     // One artist for each rule that keeps a play out, on each parity, so that eligibility alone keeps neither out.
-    const rules = [{ playedAt: AFTER_CUTOFF }, { linked: false }, { lost: '2040-01-01T00:00:00Z' }];
+    const rules = [
+      { playedAt: AFTER_CUTOFF },
+      { linked: false },
+      { lost: '2040-01-01T00:00:00Z' },
+      { codeLetters: 'V/A' },
+    ];
     for (const rule of rules) {
       const wanted = rule.playedAt ? [DAY_PARITY] : [0, 1];
       while (wanted.length > 0) {
@@ -193,7 +198,7 @@ describe('the daily example searches', () => {
     expect(again).toEqual(answers);
   });
 
-  test('uses no play after the cutoff, unlinked, or of a lost record', () => {
+  test('uses no play after the cutoff, unlinked, of a lost record, or under a filing heading', () => {
     const texts = answers.flatMap(({ examples }) => Object.values(examples)).join(' ');
 
     for (const { name, code } of excluded) {
