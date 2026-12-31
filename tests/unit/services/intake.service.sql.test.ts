@@ -47,8 +47,8 @@ import {
   memberAccount,
   sentLinkChanged,
   withBandcampEntered,
-  sameLabelName,
 } from '../../../apps/backend/services/intake.service';
+import { sameLabelName } from '../../../apps/backend/utils/label-name';
 
 const SCHEMA = process.env.WXYC_SCHEMA_NAME || 'wxyc_schema';
 const render = (opts: Parameters<typeof buildIntakeSelect>[0]) => buildIntakeSelect(opts).toSQL();
