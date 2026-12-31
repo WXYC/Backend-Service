@@ -89,6 +89,33 @@ Columns: `legacy_release_id`, `rotation_release_id` (`ROTATION_RELEASE.ID`), `ar
 
 The two text fields are typed by hand in tubafrenzy, so a backslash, tab, line feed or carriage return in them is written as `\\`, `\t`, `\n` or `\r`. Read the file with `parseLabelEvidence` from `evidence.ts`, which reverses this and throws on a truncated or malformed file.
 
+## The rule, and measuring it
+
+`corroborate.ts` decides whether a rotation row supports writing its label onto a record ([BS#2672](https://github.com/WXYC/Backend-Service/issues/2672)). A record passes when one of its rows passes all four checks:
+
+1. **Artist**: the row's artist is the record's artist, alternate artist or album artist, or one of the two names is part of the other, two words or more. Every word of a name counts apart from `the` and `and`, and both names give the same numbers. A various-artists credit matches only another.
+2. **Title**: both are the same title, allowing a typo in a long word, or one is the other followed by a subtitle set off by punctuation. Words that name another version (instrumental, dub, clean and the like) are on both or neither.
+3. **Live and remix**: both titles say so or neither does.
+4. **Numbers**: both titles give the same numbers and lone letters in the same order, apart from format sizes and year ranges. Digits, number words and Roman numerals are read alike.
+
+A self-titled record, marked `s/t` or named for its artist, asks more of the artist, because its title is no separate evidence: the row must name that artist exactly, apart from accents, case, punctuation and `the`, with no typo and not as part of a longer name. Elsewhere a typo in the artist is allowed. A marked row matches only a record that is marked too or titled with its artist's name, and a mark on a compilation is no evidence.
+
+Text in another script, or with letters that have no plain form, matches only the same text. Anything with nothing left to compare passes nothing.
+
+`resolve.ts`'s `groupLabelNames` chooses the text to write: one spelling per name regardless of case, the self-released spellings as `self-released`, and nothing for `no label` and `none`.
+
+To print the share of listed records that pass, run this from the repository root against the dump named under "Which artefact was used":
+
+```bash
+npm run build --workspace=@wxyc/database
+DB_HOST=unused DB_NAME=unused DB_USERNAME=unused DB_PASSWORD=unused \
+  npx tsx jobs/library-label-backfill/measure.ts --dump /path/to/wxycmusic-backup-<date>.sql.gz
+```
+
+The build and the four placeholder variables are needed because the fold and the various-artists check are imported through `@wxyc/database`, which refuses to load without them. Nothing connects to a database.
+
+A record not in the dump counts in neither side of the share. A record is counted by these four checks alone: the share ignores the rule that holds back records in active rotation, and the blank names. **Measured 2026-12-31 on the archived dump: 14,797 of the 17,082 records found pass, 86.62%.** The other 2,285 stay blank; by the checks each one's closest row missed (a record can count under several), 704 on the artist, 1,538 on the title, 50 on live or remix and 694 on numbers.
+
 ## `ALTERNATE_LABEL_NAME`
 
 Ignored. Of the 17,795 card-linked rotation rows, 13 carry one, and **none** of those lack a resolvable `COMPANY_ID` — so using it as a fallback would add **0 cards**. It is free text rather than an identity, so it is not worth reintroducing text handling for zero coverage. The job recomputes that count on every run, so if a future capture changes it the report will say so.
@@ -108,4 +135,4 @@ The two mitigations for "hand-rolled is fragile":
 npx jest --config jest.unit.config.ts tests/unit/jobs/library-label-backfill
 ```
 
-`dump.ts`, `resolve.ts` and `evidence.ts` are covered there and are type-checked in CI as a side effect (ts-jest compiles them through `tests/tsconfig.json`). `job.ts` — argument parsing, the census pass and file writing — is not imported by any test; the repo's root `typecheck` skips `jobs/**` by convention, but CI's `Type check: jobs` step covers it. To check locally after editing it, run `npm run typecheck --workspace=jobs/library-label-backfill`.
+`dump.ts`, `resolve.ts`, `evidence.ts`, `corroborate.ts`, `measure-rule.ts` and `archive.ts` are covered there and are type-checked in CI as a side effect (ts-jest compiles them through `tests/tsconfig.json`). `job.ts` (argument parsing, the census pass and file writing) and `measure.ts` are not imported by any test; the repo's root `typecheck` skips `jobs/**` by convention, but CI's `Type check: jobs` step covers it. To check locally after editing it, run `npm run typecheck --workspace=jobs/library-label-backfill`.
