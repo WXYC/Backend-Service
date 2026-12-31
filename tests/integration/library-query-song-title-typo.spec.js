@@ -47,6 +47,8 @@ const RECORDS = [
     [`Love Tunnel ${n}`, `Song Cycle ${n}`],
   ]),
   ['loveSong', 'Jessica Pratt', 'Here in the Pitch', ['Love Song']],
+  // A song closer to "cta power" than the artist "Cat Power" is, that leaves the mistyped word out.
+  ['powerSong', 'Stereolab', 'Dots and Loops', ['Power']],
 ];
 
 // [typed, record, the song named]
@@ -94,6 +96,29 @@ const FILTERED = [
   ],
 ];
 
+// Song-title corrections against the name guess "Cat Power": [rule, typed, the guess listed, the corrected record's
+// artist, its song, the ids in order]. The guess is record 1.
+const COVERAGE = [
+  ['a song that leaves a typed word out', 'cta power', true, 'Stereolab', 'Power', [1, 2]],
+  [
+    "a song whose missing word is in its record's names",
+    'sterolab french disko',
+    true,
+    'Stereolab',
+    'French Disko',
+    [2, 1],
+  ],
+  [
+    'a record with no song that counts, last',
+    'been searching walter gibbons',
+    true,
+    'Stereolab',
+    'Been Searching',
+    [1, 2],
+  ],
+  ['such a record, with no name guess', 'been searching walter gibbons', false, 'Stereolab', 'Been Searching', [2]],
+];
+
 // [side folded, typed, the stored song, the other record's album]: the album is closer only if that side keeps its
 // accents.
 const ACCENTED = [
@@ -127,6 +152,12 @@ describe('shared catalog matcher song-title typo correction', () => {
   let ranked;
   let timedOut;
   let off;
+  let coverage;
+  let omitted;
+  let omittedClassic;
+  let omittedPlace;
+  let throughArtist;
+  let uncovered;
 
   const run = (input, env) =>
     runTsxDriver('tests/utils/run-song-title-typo-search.ts', [JSON.stringify(input)], {
@@ -209,14 +240,27 @@ describe('shared catalog matcher song-title typo correction', () => {
         { q: 'lovve songg', limit: 10 },
         { q: 'lovve songg', view: true },
         { q: 'cros bonez style cat' },
+        { q: 'cta power', limit: 20 },
+        { q: 'cta power', view: true, limit: 20 },
+        { q: 'cta power', limit: 1 },
+        { q: 'sterolab french disko' },
+        { q: 'french diskko gibbons' },
       ],
       leak: 'cross bones stile',
-      closeness: ACCENTED.map(([, q, title, album]) => ({
-        q,
-        names: [{ id: 1, artist_name: 'Stereolab', album_title: album }],
-        corrected: [{ id: 2, artist_name: 'Hermanos Gutiérrez', album_title: 'El Bueno y el Malo' }],
-        songs: [[2, [{ title, artist_credit: null }]]],
-      })),
+      closeness: [
+        ...ACCENTED.map(([, q, title, album]) => ({
+          q,
+          names: [{ id: 1, artist_name: 'Stereolab', album_title: album }],
+          corrected: [{ id: 2, artist_name: 'Hermanos Gutiérrez', album_title: 'El Bueno y el Malo' }],
+          songs: [[2, [{ title, artist_credit: null }]]],
+        })),
+        ...COVERAGE.map(([, q, guessed, artist, title]) => ({
+          q,
+          names: guessed ? [{ id: 1, artist_name: 'Cat Power', album_title: 'Moon Pix' }] : [],
+          corrected: [{ id: 2, artist_name: artist, album_title: 'Refried Ectoplasm' }],
+          songs: [[2, [{ title, artist_credit: null }]]],
+        })),
+      ],
     });
     const answers = [...answered.answers];
     modern = answers.splice(0, TYPOS.length);
@@ -224,8 +268,11 @@ describe('shared catalog matcher song-title typo correction', () => {
     nothing = answers.splice(0, NOTHING.length);
     filtered = answers.splice(0, FILTERED.length);
     [real, classicGuess, onePlace, mistypedAlbum, classicAlbum] = answers.splice(0, 5);
-    [fullPage, nextPage, widerPage, classicFullPage, bothWays] = answers;
-    ({ leaked, ranked } = answered);
+    [fullPage, nextPage, widerPage, classicFullPage, bothWays] = answers.splice(0, 5);
+    [omitted, omittedClassic, omittedPlace, throughArtist, uncovered] = answers;
+    leaked = answered.leaked;
+    ranked = answered.ranked.slice(0, ACCENTED.length);
+    coverage = answered.ranked.slice(ACCENTED.length);
     off = run({ queries }, { CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED: 'false' }).answers;
 
     // The title list, locked, holds the step's statement until its time limit. The connection's own limit is far longer.
@@ -348,6 +395,33 @@ describe('shared catalog matcher song-title typo correction', () => {
     'closeness folds the %s: %j against %j',
     (_side, _q, _title, index) => {
       expect(ranked[index]).toEqual([2, 1]);
+    }
+  );
+
+  test('a song that leaves the mistyped word out does not outrank the name guess that corrects it', () => {
+    const answer = keys(omitted);
+
+    // Every Cat Power record the name guess found comes first.
+    expect(answer.slice(0, -1)).toContain('moonPix');
+    expect(answer.at(-1)).toBe('powerSong');
+    expect(rowOf(omitted, 'powerSong').hints).toEqual([expect.objectContaining({ title: 'Power' })]);
+    expect(omittedClassic.rows).toEqual(omitted.rows);
+    expect(keys(omittedPlace)).not.toContain('powerSong');
+  });
+
+  test("a mistyped artist and title find the song through the record's artist", () => {
+    expect(keys(throughArtist).slice(0, 5)).toContain('ectoplasm');
+    expect(rowOf(throughArtist, 'ectoplasm').hints).toContainEqual(expect.objectContaining({ title: 'French Disko' }));
+  });
+
+  test('a corrected title with a typed word left over still answers when there is no name guess', () => {
+    expect(keys(uncovered)).toContain('ectoplasm');
+  });
+
+  test.each(COVERAGE.map(([rule, q, , , , order], index) => [rule, q, order, index]))(
+    'ranks %s: %j as %j',
+    (_rule, _q, order, index) => {
+      expect(coverage[index]).toEqual(order);
     }
   );
 
