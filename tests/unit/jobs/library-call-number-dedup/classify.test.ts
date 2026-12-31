@@ -32,6 +32,10 @@ describe('titleKey', () => {
     expect(titleKey(a)).toBe(titleKey(b));
   });
 
+  it('keeps a word that names an Object property as itself', () => {
+    expect(titleKey('Constructor')).toBe('constructor');
+  });
+
   it('keeps volume numbers distinct — they name different records', () => {
     expect(titleKey('Ethiopiques vol. 21')).not.toBe(titleKey('Ethiopiques vol. 22'));
     expect(titleKey('UP&down Club Sessions Vol. 1')).not.toBe(titleKey('UP&down Club Sessions Vol. 2'));
@@ -143,6 +147,10 @@ describe('classifySlot', () => {
       ]);
       expect(v).toMatchObject({ kind: 'merge', unresolvedIds: [] });
     });
+  });
+
+  it('does not merge two titles for sharing the word constructor', () => {
+    expect(classifySlot([member(1, 'Constructor Red', 5), member(2, 'Constructor Blue', 1)]).kind).toBe('renumber');
   });
 
   it('never merges a title that folds to nothing into a real one', () => {
