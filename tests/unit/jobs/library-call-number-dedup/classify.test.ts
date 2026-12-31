@@ -14,6 +14,7 @@ import {
   hasTwinElsewhere,
   similarity,
   titleKey,
+  titleTokens,
   type SlotMember,
 } from '../../../../jobs/library-call-number-dedup/classify';
 
@@ -62,6 +63,51 @@ describe('titleKey', () => {
   it('returns empty for a title that is nothing but decoration', () => {
     expect(titleKey('[EP]')).toBe('');
     expect(titleKey('the')).toBe('');
+  });
+});
+
+// Exact results, so a change to the folding steps cannot pass by moving both
+// sides of a comparison together.
+describe('titleKey results', () => {
+  it.each([
+    ['DOGA', 'doga'],
+    ['On Your Own Love Again', 'onyourownloveagain'],
+    ['Edits 12"', 'edits'],
+    ["Edits 7''", 'edits'],
+    ['Edits 10”', 'edits'],
+    ['Edits 12″', 'edits'],
+    ['Edits 7 inch', 'edits'],
+    ['Edits 10-inch', 'edits'],
+    ['Edits 12 inches', 'edits'],
+    ['Edits 12" x 2', 'edits'],
+    ['Edits 12', 'edits12'],
+    ['Edits 45"', 'edits45'],
+    ['one two three four five', '12345'],
+    ['Six Seven Eight Nine Ten', '678910'],
+    ['Eleven Stone', 'elevenstone'],
+    ['The Lp of a Maxi Single (Remastered)', ''],
+    ['[CD] [EP] bonus tracks', ''],
+    ['Nilüfer Yanya', 'nilferyanya'],
+    ['Хиты', ''],
+    ['坂本龍一 Vol. 2', 'vol2'],
+    ['!!! ???', ''],
+    ['', ''],
+  ])('%j folds to %j', (title, key) => {
+    expect(titleKey(title)).toBe(key);
+  });
+});
+
+describe('titleTokens', () => {
+  it.each([
+    ['On Your Own Love Again', ['on', 'your', 'own', 'love', 'again']],
+    ['Volume One', ['volume', '1']],
+    ['The Edits 12" (Remastered)', ['edits']],
+    ['Nilüfer Yanya', ['nil', 'fer', 'yanya']],
+    ['Constructor', ['constructor']],
+    ['[CD] [EP]', []],
+    ['', []],
+  ])('%j splits into %j', (title, tokens) => {
+    expect(titleTokens(title)).toEqual(tokens);
   });
 });
 
