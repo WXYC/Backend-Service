@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { nyCalendarDate, nyWallClockToUtc } from '@wxyc/database';
-import { BLOCKED_WORDS } from './search-example-blocked-words.js';
+import { BLOCKED_STEMS, BLOCKED_WORDS, INNOCENT_PHRASES } from './search-example-blocked-words.js';
 
 /** When the set changes, on the station's clock. */
 const CHANGE_AT = '06:00';
@@ -43,13 +43,21 @@ export function playWindow(day: string): { from: Date; to: Date } {
   };
 }
 
-/** Lower case, without accents, split at anything that is not a letter or digit. */
-const plainWords = (text: string): string[] =>
-  text
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u);
+const ANY_BUT_LETTERS_AND_DIGITS = /[^\p{L}\p{N}]+/gu;
+
+/**
+ * The words the block list is asked about, lower case and without accents: the text split at anything that is not a
+ * letter or digit, and each spaced part with its punctuation taken out, so that a hyphen does not hide a compound.
+ */
+const plainWords = (text: string): string[] => {
+  const plain = text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(INNOCENT_PHRASES, ' ');
+  return [
+    ...plain.split(ANY_BUT_LETTERS_AND_DIGITS),
+    ...plain.split(' ').map((part) => part.replace(ANY_BUT_LETTERS_AND_DIGITS, '')),
+  ];
+};
+
+const isBlocked = (word: string): boolean => BLOCKED_WORDS.has(word) || BLOCKED_STEMS.some((stem) => stem.test(word));
 
 const USABLE_CHARACTERS = /^[\p{L}\p{N} '’-]+$/u;
 const OPERATOR_WORD = /^(and|or|not)$/i;
@@ -67,7 +75,7 @@ export function isUsable(text: string): boolean {
     USABLE_CHARACTERS.test(composed) &&
     /\p{L}/u.test(composed) &&
     !composed.split(' ').some((word) => OPERATOR_WORD.test(word)) &&
-    !plainWords(composed).some((word) => BLOCKED_WORDS.has(word))
+    !plainWords(composed).some(isBlocked)
   );
 }
 
