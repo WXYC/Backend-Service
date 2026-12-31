@@ -32,8 +32,10 @@
  * removal destroys it. Stripping the bare digit instead folds `vol. 7` into
  * `vol. 12`, merging two real records; 7, 10 and 12 are all ordinary volume
  * numbers as well as disc sizes.
+ *
+ * It is global, so `.test()` and `.exec()` on it are stateful.
  */
-const FORMAT_MARKING = /\b(?:7|10|12)\s*(?:"|''|”|″|-?\s*inch(?:es)?)\s*(?:x\s*\d+)?/gi;
+export const FORMAT_MARKING = /\b(?:7|10|12)\s*(?:"|''|”|″|-?\s*inch(?:es)?)\s*(?:x\s*\d+)?/gi;
 
 /**
  * Word decoration that names a *pressing* rather than a *work*: format,
@@ -48,7 +50,7 @@ const DECORATION =
   /^(?:cd|lp|ep|single|singles|maxi|remix|rmx|clean|dirty|lyric|version|reissue|remastered|extended|live|vinyl|bonus|tracks?|disc|promo|missing|double|fulllength)$|^(?:the|a|an|of|with|w|and)$/;
 
 /** `Volume One` and `Volume 1` are the same record typed two ways. */
-const NUMBER_WORDS: ReadonlyMap<string, string> = new Map([
+export const NUMBER_WORDS: ReadonlyMap<string, string> = new Map([
   ['one', '1'],
   ['two', '2'],
   ['three', '3'],
@@ -62,12 +64,12 @@ const NUMBER_WORDS: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
- * Fold a title to the work it names: drop format markings, lower-case, drop
- * punctuation, spell numbers as digits, then drop word decoration. Returns ''
- * when a title is nothing but decoration, which callers must treat as "no
- * evidence" rather than as a match.
+ * The words of the work a title names, in order: drop format markings,
+ * lower-case, drop punctuation, spell numbers as digits, then drop word
+ * decoration. Only a-z and 0-9 survive, so any other character (an accented
+ * letter included) ends a word. Returns [] when nothing is left.
  */
-export const titleKey = (title: string): string =>
+export const titleTokens = (title: string): string[] =>
   title
     .toLowerCase()
     .replace(FORMAT_MARKING, ' ')
@@ -75,8 +77,14 @@ export const titleKey = (title: string): string =>
     .trim()
     .split(/\s+/)
     .map((t) => NUMBER_WORDS.get(t) ?? t)
-    .filter((t) => t.length > 0 && !DECORATION.test(t))
-    .join('');
+    .filter((t) => t.length > 0 && !DECORATION.test(t));
+
+/**
+ * Fold a title to the work it names: its `titleTokens`, run together. Returns ''
+ * when a title is nothing but decoration, which callers must treat as "no
+ * evidence" rather than as a match.
+ */
+export const titleKey = (title: string): string => titleTokens(title).join('');
 
 /**
  * Character-level similarity in [0,1], used only to catch typos that survive
