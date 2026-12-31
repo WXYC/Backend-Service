@@ -189,7 +189,7 @@ A pin's batch can be `md-<user id>`. Changing such a pin can remove the record's
 
 ## Typo lists
 
-While `LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED` is strictly `true`, the job keeps four tables that catalog search will use to correct a mistyped song title. Nothing reads them yet. The statements are in `typo-lists.ts`.
+While `LIBRARY_TRACK_INDEX_TYPO_LISTS_ENABLED` is strictly `true`, the job keeps four tables that catalog search reads to correct a mistyped song title, while `CATALOG_SONG_TITLE_TYPO_MATCH_ENABLED` is on. Production has had the lists switch set to `true` since 2026-12-29, and the search setting on since 2026-12-30. The statements are in `typo-lists.ts`.
 
 | Table                       | One row per                            | Holds                                                                                                     |
 | --------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
