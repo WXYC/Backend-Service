@@ -48,18 +48,18 @@ const DECORATION =
   /^(?:cd|lp|ep|single|singles|maxi|remix|rmx|clean|dirty|lyric|version|reissue|remastered|extended|live|vinyl|bonus|tracks?|disc|promo|missing|double|fulllength)$|^(?:the|a|an|of|with|w|and)$/;
 
 /** `Volume One` and `Volume 1` are the same record typed two ways. */
-const NUMBER_WORDS: Readonly<Record<string, string>> = {
-  one: '1',
-  two: '2',
-  three: '3',
-  four: '4',
-  five: '5',
-  six: '6',
-  seven: '7',
-  eight: '8',
-  nine: '9',
-  ten: '10',
-};
+const NUMBER_WORDS: ReadonlyMap<string, string> = new Map([
+  ['one', '1'],
+  ['two', '2'],
+  ['three', '3'],
+  ['four', '4'],
+  ['five', '5'],
+  ['six', '6'],
+  ['seven', '7'],
+  ['eight', '8'],
+  ['nine', '9'],
+  ['ten', '10'],
+]);
 
 /**
  * Fold a title to the work it names: drop format markings, lower-case, drop
@@ -74,7 +74,7 @@ export const titleKey = (title: string): string =>
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .split(/\s+/)
-    .map((t) => NUMBER_WORDS[t] ?? t)
+    .map((t) => NUMBER_WORDS.get(t) ?? t)
     .filter((t) => t.length > 0 && !DECORATION.test(t))
     .join('');
 
