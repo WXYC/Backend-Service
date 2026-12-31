@@ -95,6 +95,7 @@ Jobs under `jobs/<name>/` (full text per job in [`docs/jobs.md`](docs/jobs.md)):
 | `@wxyc/auth-log-prune` | Daily cron `27 15 * * *`: prune signup-attempt and account-audit tables. |
 | `@wxyc/comp-letter-backfill` | One-shot, dry-run default (`--apply`): set `code_comp_letter` on 52 compilation slots. |
 | `@wxyc/break-glass-restore` | One-shot, dry-run default (`--execute`, terminal only): make an existing account, by email, a working station manager, and delete its sessions, OIDC tokens and emailed tokens. |
+| `@wxyc/library-label-backfill` | One-shot, dry-run default (`--execute`, `--undo`): fill blank `library.label` / `label_id` from the rotation records where a rule agrees; automatic gates, no human step (BS#2669, BS#2672). |
 | `@wxyc/compilation-credit-encoding-repair` | One-shot, dry-run default (`--execute` with the reviewed counts): undo double-encoded text in `compilation_track_artist`, mostly by deleting duplicates (BS#1996). |
 
 ### API Server (`apps/backend`)

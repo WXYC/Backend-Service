@@ -1,8 +1,11 @@
 # library-label-backfill
 
-Resolves a canonical record label per library card from tubafrenzy's acquisition record ([BS#2669](https://github.com/WXYC/Backend-Service/issues/2669)).
+Resolves a canonical record label per library card from tubafrenzy's acquisition record ([BS#2669](https://github.com/WXYC/Backend-Service/issues/2669)), then fills `wxyc_schema.library.label` and `.label_id` where a machine check supports it ([BS#2672](https://github.com/WXYC/Backend-Service/issues/2672)).
 
-**This job writes nothing.** It opens no database connection at all — not even a read-only one. It reads a gzipped `mysqldump` off local disk and emits three TSVs plus `REPORT.md` into this directory. Applying the mapping to `wxyc_schema.library` is [BS#2672](https://github.com/WXYC/Backend-Service/issues/2672).
+Two halves, run separately:
+
+- **The generator** (`job.ts`, run with tsx) writes nothing to any database. It opens no connection at all. It reads a gzipped `mysqldump` off local disk and emits three TSVs plus `REPORT.md` into this directory.
+- **The fill** (`apply.ts`, the Docker image) applies `label-mapping.tsv` and `label-evidence.tsv` to the catalog. See [Filling the catalog](#filling-the-catalog). No person reviews the list, the counts or the run; the automatic gates stand in.
 
 ## Why it exists
 
@@ -38,7 +41,7 @@ The cost asymmetry settles it. A **missing** label makes `label_match` abstain, 
 
 If the trade is revisited, the DJ-typed route belongs in a **separate, separately-reviewed mapping with its own confidence column** — not merged into this one, where it would be indistinguishable from an acquisition record.
 
-## Running it
+## Running the generator
 
 ```bash
 npx tsx jobs/library-label-backfill/job.ts --dump /path/to/wxycmusic-backup-<date>.sql.gz
@@ -116,6 +119,37 @@ The build and the four placeholder variables are needed because the fold and the
 
 A record not in the dump counts in neither side of the share. A record is counted by these four checks alone: the share ignores the rule that holds back records in active rotation, and the blank names. **Measured 2026-12-31 on the archived dump: 14,797 of the 17,082 records found pass, 86.62%.** The other 2,285 stay blank; by the checks each one's closest row missed (a record can count under several), 704 on the artist, 1,538 on the title, 50 on live or remix and 694 on numbers.
 
+## Filling the catalog
+
+```bash
+docker run --rm --env-file .env -v <folder>:/out <image> --manifest /out/dry-run.jsonl
+docker run --rm --env-file .env -v <folder>:/out <image> --execute --manifest /out/before.jsonl
+```
+
+Run the second command only if the first exits 0. Run between 2:00 and 2:45 AM Pacific or at another quiet time: the transaction holds the catalog watermark row, so other catalog edits wait for it (new plays do not wait on its row locks), and the `cdc_library` trigger sends one notification per row in one commit. 3:00 AM Pacific is taken by the nightly backup. The image holds the two TSVs, so build it from a commit that has both.
+
+| argument            | meaning                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------- |
+| `--manifest <path>` | Plan, check the gates and save the manifest. A file that exists is never overwritten. |
+| `--execute`         | Write. Without it nothing in the database changes.                                    |
+| `--undo <manifest>` | Reverse the run that saved this manifest. Also needs `--execute` to write.            |
+
+**What is written.** A listed record is filled when it has no label, one of its rotation rows passes [the rule](#the-rule-and-measuring-it) against its live text, its name is not `no label` or `none`, and no active rotation row of it shows a different label of its own (ignoring case). Ids of 1,000,000 and up are the Backend's own and are skipped. Each name goes to one `labels` row: the one spelled like the group's most-used spelling, else the lowest-id one equal without regard to case, else a new one. `library.label` is that row's `label_name`.
+
+**Gates**, checked in both modes; a failed one exits 1 and writes nothing:
+
+- A checksum or the measured share in `expected.ts` is still `null`.
+- Either TSV differs from its recorded checksum.
+- The share of found listed records that pass the rule (already labelled ones included) is more than 5 points from the recorded share.
+- A label name would end on two `labels` rows, or a planned label is blank or over 128 characters.
+- Nothing is planned although the share of found records already labelled is not within those 5 points. After a full fill this passes, so a second run writes nothing and exits 0. If records held back by rotation or a blank name ever exceeded the tolerance, a second run would refuse; nothing is written either way.
+
+After the writes and before the commit the rows are read back, and the run rolls back unless every planned record holds what was planned and as many other listed records are labelled as before.
+
+**Locks.** `labels` is locked against other writers for the transaction, and the planned records are locked in id order with `FOR NO KEY UPDATE`, then read and planned again, so an edit made in between is judged as it now stands. `FOR UPDATE` would make a new play of any of these records wait on its foreign key.
+
+**Undo** clears `label` and `label_id` only where both still hold what was written. A `labels` row the run created is removed only when it still has that name and no `library`, `rotation`, `flowsheet` or `intake_items` row and no child label points at it; a play added since keeps its label and so keeps the row.
+
 ## `ALTERNATE_LABEL_NAME`
 
 Ignored. Of the 17,795 card-linked rotation rows, 13 carry one, and **none** of those lack a resolvable `COMPANY_ID` — so using it as a fallback would add **0 cards**. It is free text rather than an identity, so it is not worth reintroducing text handling for zero coverage. The job recomputes that count on every run, so if a future capture changes it the report will say so.
@@ -135,4 +169,4 @@ The two mitigations for "hand-rolled is fragile":
 npx jest --config jest.unit.config.ts tests/unit/jobs/library-label-backfill
 ```
 
-`dump.ts`, `resolve.ts`, `evidence.ts`, `corroborate.ts`, `measure-rule.ts` and `archive.ts` are covered there and are type-checked in CI as a side effect (ts-jest compiles them through `tests/tsconfig.json`). `job.ts` (argument parsing, the census pass and file writing) and `measure.ts` are not imported by any test; the repo's root `typecheck` skips `jobs/**` by convention, but CI's `Type check: jobs` step covers it. To check locally after editing it, run `npm run typecheck --workspace=jobs/library-label-backfill`.
+`dump.ts`, `resolve.ts`, `evidence.ts`, `corroborate.ts`, `measure-rule.ts`, `archive.ts`, `plan.ts`, `manifest.ts`, `args.ts` and `files.ts` are covered there and are type-checked in CI as a side effect (ts-jest compiles them through `tests/tsconfig.json`). `run.ts` is covered by `tests/integration/library-label-backfill.spec.js`, which loads the built `dist/run.cjs` (`npm run build --workspace=@wxyc/library-label-backfill`). `job.ts` (argument parsing, the census pass and file writing), `measure.ts` and `apply.ts` are not imported by any test; the repo's root `typecheck` skips `jobs/**` by convention, but CI's `Type check: jobs` step covers it. To check locally after editing it, run `npm run typecheck --workspace=jobs/library-label-backfill`.
