@@ -191,6 +191,7 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'mulatto',
   'naked',
   'necrophilia',
+  'negro',
   'necrophiliac',
   'negroes',
   'nig',
