@@ -16,10 +16,8 @@ import { db, cronjob_runs, requirePositiveInt } from '@wxyc/database';
 export const FIRST_RUN_WINDOW_HOURS = 24;
 
 /** Default play-age ceiling: a no-match whose play (`add_time`) is older than this is a
- *  backfill re-touch, not a new play, and is excluded from the digest. 72h is the default
- *  30h C6 gap-recovery window (BACKFILL_RECOVERY_WINDOW_HOURS, itself tied to the show
- *  edit window) plus one ~24h digest cadence plus 18h of margin, so a legitimately-new
- *  play the CDC worker missed and C6 recovered still surfaces. */
+ *  backfill re-touch, not a new play, and is excluded from the digest. 72h = the 30h
+ *  recovery window + one ~24h digest cadence + 18h margin. */
 export const DIGEST_MAX_PLAY_AGE_HOURS_DEFAULT = 72;
 
 /** Lower bound on `flowsheet.add_time` (play recency) for the digest window. */

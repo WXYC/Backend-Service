@@ -185,3 +185,14 @@ export function renderSql(value: unknown): string {
 
   throw unrecognizedShapeError('renderSql', value);
 }
+
+/**
+ * The bound parameters of a `{ sql, values }` chunk, depth-first and in order: nested fragments are walked, `sql.raw` chunks and `null`/`undefined` contribute nothing, and everything else (strings included) is returned as a bound value. It knows only those two shapes, so a `sql.join` or `sql.identifier` chunk comes back as if it were a param.
+ */
+export function collectParams(value: unknown): unknown[] {
+  if (value === null || typeof value === 'undefined') return [];
+  const obj = value as SqlLikeShape;
+  if (typeof obj.raw === 'string') return [];
+  if (Array.isArray(obj.sql)) return (obj.values ?? []).flatMap(collectParams);
+  return [value];
+}
