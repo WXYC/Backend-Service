@@ -51,6 +51,7 @@ import { requireNonNegativeInt } from '../../shared/database/src/env-parsers.js'
 
 type MockQueryChain = {
   select: jest.Mock;
+  selectDistinct: jest.Mock;
   selectDistinctOn: jest.Mock;
   from: jest.Mock;
   where: jest.Mock;
@@ -78,6 +79,7 @@ export function createMockQueryChain(resolvedValue: unknown = []): MockQueryChai
 
   const chainMethods = [
     'select',
+    'selectDistinct',
     'selectDistinctOn',
     'from',
     'where',
@@ -121,6 +123,7 @@ export function createMockDb() {
   const mockChain = createMockQueryChain();
   const mockDb = {
     select: mockChain.select,
+    selectDistinct: mockChain.selectDistinct,
     selectDistinctOn: mockChain.selectDistinctOn,
     insert: mockChain.insert,
     update: mockChain.update,
