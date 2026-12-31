@@ -25,6 +25,8 @@ import { isVariousArtists } from './requestLine/types.js';
 
 type Examples = LibrarySearchExamplesResponse['examples'];
 type Answer = Awaited<ReturnType<typeof searchLibrary>>;
+type Song = { albumId: number; artistId: number; title: string };
+type LeftOut = { artistId: number; name: string; word: string };
 
 /** Candidates a line tries, pairs for `either`. */
 const MAX_TRIES = 5;
@@ -159,7 +161,7 @@ async function buildExamples(day: string): Promise<Examples> {
   // A bare title that matches no name could reach the LML fallback, so only titles on the record's track list, which
   // the track index normally holds, are searched.
   if (getTrackIndexConfig().enabled) {
-    const songKey = (song: { albumId: number; title: string }) => `${song.albumId}|${song.title}`;
+    const songKey = (song: Song) => `${song.albumId}|${song.title}`;
     const songs = distinct(
       eligiblePlays.flatMap(({ albumId, artistId, name, albumTitle, trackTitle }) => {
         const title = asText(trackTitle ?? '');
@@ -203,7 +205,7 @@ async function buildExamples(day: string): Promise<Examples> {
     used.add(phrase.candidate.artistId);
   }
 
-  const leftOutKey = (item: { artistId: number; word: string }) => `${item.artistId}|${item.word}`;
+  const leftOutKey = (item: LeftOut) => `${item.artistId}|${item.word}`;
   const leavingOut = distinct(
     unused(eligiblePlays)
       .filter((play) => usableArtists.has(play.artistId))
