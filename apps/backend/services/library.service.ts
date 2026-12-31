@@ -2360,8 +2360,7 @@ export async function resolveRotationPickerSource(rotationId: number): Promise<R
  * LML's fuzzy matching and surfaces unrelated compilations instead of the
  * actual release. LML's /lookup orchestrator supports the album-only path.
  *
- * Exported for the unit-test parity matrix; not part of the public service
- * surface.
+ * Also used by the daily example searches, to leave compilation filing names out.
  */
 export function isVariousArtistsName(name: string): boolean {
   const trimmed = name.trim().toLowerCase();

@@ -106,7 +106,7 @@ function leftOutWords(albumTitle: string, artistName: string): string[] {
   return asText(albumTitle)
     .split(/[^\p{L}\p{N}'’-]+/u)
     .map((word) => word.replace(/^['’-]+|['’-]+$/g, ''))
-    .filter((word) => (word.match(/\p{L}/gu)?.length ?? 0) >= 4 && isUsable(word) && !artistName.includes(word));
+    .filter((word) => (word.match(/\p{L}/gu)?.length ?? 0) >= 4 && !artistName.includes(word) && isUsable(word));
 }
 
 /** A day's searches, counted: what each check asks of the catalog. */
@@ -146,27 +146,30 @@ async function buildExamples(day: string): Promise<Examples> {
   const used = new Set<number>();
   const examples: Examples = {};
 
-  const usablePlays = plays
+  const eligiblePlays = plays
     .filter((play) => eligibleOn(day, play.artistId))
     .map((play) => ({ ...play, name: asText(play.artistName) }));
   const artistList = distinct(
-    usablePlays.filter((play) => isUsable(play.name)).map(({ artistId, name }) => ({ artistId, name })),
+    eligiblePlays.map(({ artistId, name }) => ({ artistId, name })),
     (artist) => artist.artistId
-  );
+  ).filter((artist) => isUsable(artist.name));
+  const usableArtists = new Set(artistList.map((artist) => artist.artistId));
   const unused = <T extends { artistId: number }>(items: T[]): T[] => items.filter((item) => !used.has(item.artistId));
 
-  // A bare title that matches no name could reach the LML fallback, so only titles the track index holds are searched.
+  // A bare title that matches no name could reach the LML fallback, so only titles on the record's track list, which
+  // the track index normally holds, are searched.
   if (getTrackIndexConfig().enabled) {
+    const songKey = (song: { albumId: number; title: string }) => `${song.albumId}|${song.title}`;
     const songs = distinct(
-      usablePlays.flatMap(({ albumId, artistId, name, albumTitle, trackTitle }) => {
+      eligiblePlays.flatMap(({ albumId, artistId, name, albumTitle, trackTitle }) => {
         const title = asText(trackTitle ?? '');
         const isSong = isUsable(title) && /\s/.test(title) && title !== name && title !== asText(albumTitle);
         return isSong ? [{ albumId, artistId, title }] : [];
       }),
-      (song) => `${song.albumId}|${song.title}`
+      songKey
     );
-    const first = ranked(day, 'song', songs, (song) => `${song.albumId}|${song.title}`).slice(0, SONG_PLAYS);
-    const titles = await readTrackTitles(distinct(first, (song) => song.albumId).map((song) => song.albumId));
+    const first = ranked(day, 'song', songs, songKey).slice(0, SONG_PLAYS);
+    const titles = await readTrackTitles([...new Set(first.map((song) => song.albumId))]);
     const pick = await firstPassing(
       first.filter((song) => titles.get(song.albumId)?.has(song.title)),
       async ({ albumId, title }) => {
@@ -200,16 +203,17 @@ async function buildExamples(day: string): Promise<Examples> {
     used.add(phrase.candidate.artistId);
   }
 
+  const leftOutKey = (item: { artistId: number; word: string }) => `${item.artistId}|${item.word}`;
   const leavingOut = distinct(
-    unused(usablePlays)
-      .filter((play) => isUsable(play.name))
+    unused(eligiblePlays)
+      .filter((play) => usableArtists.has(play.artistId))
       .flatMap(({ artistId, name, albumTitle }) =>
         leftOutWords(albumTitle, name).map((word) => ({ artistId, name, word }))
       ),
-    (item) => `${item.artistId}|${item.word}`
+    leftOutKey
   );
   const without = await firstPassing(
-    ranked(day, 'without', leavingOut, (item) => `${item.artistId}|${item.word}`),
+    ranked(day, 'without', leavingOut, leftOutKey),
     async ({ artistId, name, word }) => {
       const example = `${name} NOT ${word}`;
       const answer = await search(example);
@@ -239,13 +243,14 @@ async function buildExamples(day: string): Promise<Examples> {
     either.candidate.forEach((artist) => used.add(artist.artistId));
   }
 
-  const labels = distinct(
-    plays.flatMap((play) => {
-      const word = labelWord(play);
-      return word !== undefined && isUsable(word) && eligibleOn(day, word) ? [word] : [];
-    }),
-    (word) => word
-  );
+  const labels = [
+    ...new Set(
+      plays.flatMap((play) => {
+        const word = labelWord(play);
+        return word !== undefined && isUsable(word) && eligibleOn(day, word) ? [word] : [];
+      })
+    ),
+  ];
   const label = await firstPassing(
     ranked(day, 'label', labels, (word) => word),
     async (word) => {

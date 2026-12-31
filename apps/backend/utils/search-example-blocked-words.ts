@@ -350,7 +350,6 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
   'wiggers',
   'wop',
   'wops',
-  'xxx',
   'yid',
   'yids',
 ]);
@@ -359,42 +358,50 @@ export const BLOCKED_WORDS: ReadonlySet<string> = new Set([
  * Terms written as one word or as two: matched against each word and each pair of neighbouring words, joined. Only
  * these are read across a space, so that innocent neighbours are not held back.
  */
-export const TWO_WORD_TERMS: ReadonlySet<string> = new Set(
-  [
-    ['ballsack', 'blowjob', 'blowjobs', 'cameltoe', 'chinaman', 'circlejerk', 'circlejerks', 'deepthroat', 'footjob'],
-    [
-      'footjobs',
-      'gangbanger',
-      'gangbangers',
-      'gangbang',
-      'gangbanged',
-      'gangbanging',
-      'gangbangs',
-      'halfbreed',
-      'halfbreeds',
-      'handjob',
-      'handjobs',
-      'jackingoff',
-      'jackedoff',
-      'jacksoff',
-    ],
-    [
-      'jackoff',
-      'jerkedoff',
-      'jerkingoff',
-      'jerkoff',
-      'jerkoffs',
-      'jerksoff',
-      'junglebunnies',
-      'junglebunny',
-      'nutsack',
-      'nutsacks',
-      'porchmonkey',
-      'porchmonkeys',
-    ],
-    ['raghead', 'ragheads', 'rimjob', 'rimjobs', 'towelhead', 'towelheads', 'whackoff'],
-  ].flat()
-);
+export const TWO_WORD_TERMS: ReadonlySet<string> = new Set([
+  'ballsack',
+  'blowjob',
+  'blowjobs',
+  'cameltoe',
+  'chinaman',
+  'circlejerk',
+  'circlejerks',
+  'deepthroat',
+  'footjob',
+  'footjobs',
+  'gangbang',
+  'gangbanged',
+  'gangbanger',
+  'gangbangers',
+  'gangbanging',
+  'gangbangs',
+  'halfbreed',
+  'halfbreeds',
+  'handjob',
+  'handjobs',
+  'jackedoff',
+  'jackingoff',
+  'jackoff',
+  'jacksoff',
+  'jerkedoff',
+  'jerkingoff',
+  'jerkoff',
+  'jerkoffs',
+  'jerksoff',
+  'junglebunnies',
+  'junglebunny',
+  'nutsack',
+  'nutsacks',
+  'porchmonkey',
+  'porchmonkeys',
+  'raghead',
+  'ragheads',
+  'rimjob',
+  'rimjobs',
+  'towelhead',
+  'towelheads',
+  'whackoff',
+]);
 
 /** Terms that are ordinary English inside a title (`too hard on me`): held only as the whole text, or hyphenated. */
 export const WHOLE_TEXT_TERMS: ReadonlySet<string> = new Set([
@@ -416,7 +423,7 @@ export const BLOCKED_STEMS: readonly RegExp[] = [
   // Japanese names: `Yamashita` and its like, `Yoshito`, `Yoshitaka`, `Fushitsusha`.
   /(?<!(yama|kino|matsu|mori|miya|take|kazua)(?=shita)|yo(?=shit[ao])|fu(?=shitsu))shit(?!ake$|amachi$)/,
   // `Scunthorpe`
-  /^cunt|cunts?$|cuntz$/,
+  /^cunt|cunt[sz]?$/,
   /whore/,
   // `pussycat`
   /puss+y(?!cat)/,
