@@ -44,6 +44,7 @@ import {
   pendingPredicate,
   SELF_HEAL_MAX_CANDIDATES,
 } from '../../../../jobs/flowsheet-metadata-backfill/worklist';
+import { collectParams } from '../../../utils/render-sql';
 import { resolvePartitionFilter } from '../../../../jobs/flowsheet-metadata-backfill/orchestrate';
 
 /**
@@ -62,15 +63,6 @@ const renderDeep = (value: unknown): string => {
     return obj.sql.map((chunk, i) => chunk + (i < values.length ? renderDeep(values[i]) : '')).join('');
   }
   return '';
-};
-
-/** Collect bound (non-fragment) params depth-first. */
-const collectParams = (value: unknown): unknown[] => {
-  if (value == null) return [];
-  const obj = value as { sql?: string[]; values?: unknown[]; raw?: string };
-  if (typeof obj.raw === 'string') return [];
-  if (Array.isArray(obj.sql)) return (obj.values ?? []).flatMap(collectParams);
-  return [value];
 };
 
 const execCall = (index: number): unknown => (db.execute as jest.Mock).mock.calls[index]?.[0];

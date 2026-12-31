@@ -76,6 +76,7 @@ import {
   type StampDeadLetterFn,
 } from '../../../../jobs/flowsheet-metadata-backfill/orchestrate';
 import { countStrandedPastRecoveryWindow } from '../../../../jobs/flowsheet-metadata-backfill/worklist';
+import { collectParams } from '../../../utils/render-sql';
 import type {
   BuildSelfHealCandidatesFn,
   BuildWorkListFn,
@@ -704,9 +705,6 @@ describe('resolveGraceMinutes (BS#895 / Epic C C6)', () => {
 
 describe('resolveRecoveryWindowHours (BS#895 / Epic C C6, 2026-07-23 design constraint)', () => {
   it('falls back to RECOVERY_WINDOW_HOURS_DEFAULT (30) when env var is unset or empty', () => {
-    // 30 hours: the 24-hour show edit window plus 6 hours of missed-event
-    // margin, while staying far below the age of the undrained historical
-    // backlog #1011 left at metadata_status='pending'.
     expect(RECOVERY_WINDOW_HOURS_DEFAULT).toBe(30);
     expect(resolveRecoveryWindowHours(undefined)).toBe(30);
     expect(resolveRecoveryWindowHours('')).toBe(30);
@@ -728,14 +726,6 @@ describe('resolveRecoveryWindowHours (BS#895 / Epic C C6, 2026-07-23 design cons
 });
 
 describe('default recovery window, as bound into the sweep and stranded-count statements', () => {
-  const boundParams = (value: unknown): unknown[] => {
-    const obj = value as { sql?: string[]; values?: unknown[]; raw?: string } | null | undefined;
-    if (obj == null) return [];
-    if (typeof obj.raw === 'string') return [];
-    if (Array.isArray(obj.sql)) return (obj.values ?? []).flatMap(boundParams);
-    return [value];
-  };
-
   const savedEnv = process.env.BACKFILL_RECOVERY_WINDOW_HOURS;
 
   beforeEach(() => {
@@ -765,8 +755,8 @@ describe('default recovery window, as bound into the sweep and stranded-count st
     });
 
     const [strandedCall, pendingCall] = (db.execute as jest.Mock).mock.calls;
-    const strandedHours = boundParams(strandedCall?.[0]).at(-1) as number;
-    const sweepHours = boundParams(pendingCall?.[0]).at(-1) as number;
+    const strandedHours = collectParams(strandedCall?.[0]).at(-1) as number;
+    const sweepHours = collectParams(pendingCall?.[0]).at(-1) as number;
     expect(sweepHours).toBeGreaterThan(25);
     expect(sweepHours).toBeLessThanOrEqual(30);
     expect(strandedHours).toBe(sweepHours);

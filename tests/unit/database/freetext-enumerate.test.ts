@@ -27,6 +27,7 @@ jest.mock('../../../shared/database/src/client.js', () => jest.requireActual('..
 });
 
 import { db } from '../../mocks/database.mock';
+import { collectParams } from '../../utils/render-sql';
 import { enumerateFreetextPairs } from '../../../shared/database/src/freetext-enumerate';
 
 // drizzle-orm is auto-mocked repo-wide for ts-jest unit tests
@@ -36,13 +37,13 @@ import { enumerateFreetextPairs } from '../../../shared/database/src/freetext-en
 // mock's `sql` tagged template returns `{ sql: TemplateStringsArray, values }`
 // — literal text segments in `sql`, interpolated values (bound params AND
 // nested `sql` fragments alike) in `values` — and `sql.raw(s)` returns
-// `{ raw: s }`. `renderSql`/`collectParams` below mirror
+// `{ raw: s }`. `renderSql` below mirrors
 // tests/unit/jobs/flowsheet-metadata-backfill/worklist.test.ts's
-// `renderDeep`/`collectParams` for the identical mock shape: a nested `sql``
+// `renderDeep` for the identical mock shape: a nested `sql``
 // fragment (e.g. the BS#1822 floor predicate, itself interpolated via
 // `${floorPredicate}`) recurses via the `Array.isArray(obj.sql)` branch; a
 // bound param (e.g. `${minPlays}`) renders as `''` in `renderSql` (asserted
-// separately via `collectParams`) since it's neither `{raw}` nor `{sql,values}`.
+// separately via `collectNonStringParams`) since it's neither `{raw}` nor `{sql,values}`.
 type SqlLike = { sql?: readonly string[]; values?: unknown[]; raw?: string };
 
 const renderSql = (value: unknown): string => {
@@ -59,17 +60,9 @@ const renderSql = (value: unknown): string => {
 const findExecuteCallMatching = (pattern: RegExp): unknown[] | undefined =>
   (db.execute as jest.Mock).mock.calls.find((call) => pattern.test(renderSql(call[0])));
 
-/** Collect bound (non-fragment, non-raw) parameter VALUES depth-first — the
- * counterpart to `renderSql` above, which deliberately renders a bound param
- * as `''`. Used to assert the BS#1822 floor's exact bound value, since
- * `renderSql` can't show it inline. */
-const collectParams = (value: unknown): unknown[] => {
-  if (value == null || typeof value === 'string') return [];
-  const obj = value as SqlLike;
-  if (typeof obj.raw === 'string') return [];
-  if (Array.isArray(obj.sql)) return (obj.values ?? []).flatMap(collectParams);
-  return [value];
-};
+/** The bound parameter values that aren't strings, to assert the BS#1822 floor's exact bound value, which `renderSql` above can't show inline. */
+const collectNonStringParams = (value: unknown): unknown[] =>
+  collectParams(value).filter((param) => typeof param !== 'string');
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -180,14 +173,14 @@ describe('enumerateFreetextPairs — play floor + play-descending drain (BS#1822
     await enumerateFreetextPairs(); // bare call — no floor arg
     const bareCall = findExecuteCallMatching(/SELECT\s+DISTINCT\s+ON/i);
     expect(renderSql(bareCall?.[0])).not.toMatch(/WHERE\s+"total_plays"/i);
-    expect(collectParams(bareCall?.[0])).toEqual([]);
+    expect(collectNonStringParams(bareCall?.[0])).toEqual([]);
 
     jest.clearAllMocks();
     (db.execute as jest.Mock).mockResolvedValue([]);
     await enumerateFreetextPairs(300_000, 0); // explicit 0 — same as disabled
     const zeroCall = findExecuteCallMatching(/SELECT\s+DISTINCT\s+ON/i);
     expect(renderSql(zeroCall?.[0])).not.toMatch(/WHERE\s+"total_plays"/i);
-    expect(collectParams(zeroCall?.[0])).toEqual([]);
+    expect(collectNonStringParams(zeroCall?.[0])).toEqual([]);
   });
 
   it('gates the eligible set behind WHERE total_plays >= minPlays when a positive floor is passed, bound to the exact value', async () => {
@@ -196,7 +189,7 @@ describe('enumerateFreetextPairs — play floor + play-descending drain (BS#1822
     const call = findExecuteCallMatching(/SELECT\s+DISTINCT\s+ON/i);
     const text = renderSql(call?.[0]);
     expect(text).toMatch(/WHERE\s+"total_plays"\s*>=/i);
-    expect(collectParams(call?.[0])).toEqual([3]);
+    expect(collectNonStringParams(call?.[0])).toEqual([3]);
   });
 
   it('re-evaluates the floor fresh on every call from live play counts — no persisted exclusion side-table (no permanent exclusion)', async () => {
@@ -218,7 +211,7 @@ describe('enumerateFreetextPairs — play floor + play-descending drain (BS#1822
     (db.execute as jest.Mock).mockResolvedValue([]);
     await enumerateFreetextPairs(300_000, 5);
     const call2 = findExecuteCallMatching(/SELECT\s+DISTINCT\s+ON/i);
-    expect(collectParams(call2?.[0])).toEqual([5]);
+    expect(collectNonStringParams(call2?.[0])).toEqual([5]);
   });
 
   it('wraps the DISTINCT ON pick in an outer query that re-orders pairs by total_plays DESC, leaving the inner representative-track ORDER BY untouched', async () => {
