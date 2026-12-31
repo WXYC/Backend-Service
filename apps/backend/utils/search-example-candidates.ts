@@ -51,6 +51,9 @@ export function playWindow(day: string): { from: Date; to: Date } {
 
 const ANY_BUT_LETTERS_AND_DIGITS = /[^\p{L}\p{N}]+/gu;
 
+/** A word as written, and, if it ends in `in`, as the `ing` it may stand for (`pimpin'`). */
+const readings = (word: string): string[] => (word.endsWith('in') ? [word, `${word}g`] : [word]);
+
 /**
  * Whether the block list holds a text back, read lower case and without accents. It is split into words at anything
  * that is not a letter or digit; each spaced part is also read with its punctuation taken out, so that a hyphen does
@@ -64,10 +67,15 @@ const isBlocked = (text: string): boolean => {
   const plain = lower.replace(INNOCENT_PHRASES, ' ');
   const split = plain.split(ANY_BUT_LETTERS_AND_DIGITS).filter(Boolean);
   const stripped = plain.split(' ').map((part) => part.replace(ANY_BUT_LETTERS_AND_DIGITS, ''));
+  const pairs = split
+    .slice(1)
+    .flatMap((word, i) => readings(split[i]).flatMap((first) => readings(word).map((second) => first + second)));
   return (
-    [...split, ...stripped].some(
-      (word) => BLOCKED_WORDS.has(word) || TWO_WORD_TERMS.has(word) || BLOCKED_STEMS.some((stem) => stem.test(word))
-    ) || split.slice(1).some((word, i) => TWO_WORD_TERMS.has(split[i] + word))
+    [...split, ...stripped]
+      .flatMap(readings)
+      .some(
+        (word) => BLOCKED_WORDS.has(word) || TWO_WORD_TERMS.has(word) || BLOCKED_STEMS.some((stem) => stem.test(word))
+      ) || pairs.some((pair) => TWO_WORD_TERMS.has(pair))
   );
 };
 

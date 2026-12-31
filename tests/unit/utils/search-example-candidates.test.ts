@@ -138,6 +138,34 @@ describe('isUsable', () => {
     expect(isUsable(text)).toBe(false);
   });
 
+  // Common spellings of listed words.
+  it.each(
+    [
+      ["big pimpin'", 'pimpin', 'pissin', 'rapin', 'humpin', 'wankin', 'jackin off', 'jerkin off', 'gang bangin'],
+      ['sexxx', 'sexxy', 'sexxxy', 'xxx', 'XXXX', 'fatass', 'fatasses', 'dickface', 'dickfaces', 'cocksuck'],
+      ['cocksucker', 'cocksuckers', 'cocksucking', 'cocksuckin', 'trannie', 'fagot', 'fagots', 'negress'],
+      ['negresses', 'nignog', 'nignogs', 'nig-nog'],
+    ].flat()
+  )('refuses %p', (text) => {
+    expect(isUsable(text)).toBe(false);
+  });
+
+  it.each([
+    'cumin',
+    'basin street',
+    'robin',
+    'latin',
+    'martin',
+    'cabin',
+    'muffin',
+    'assassin',
+    'fagotto',
+    'jerkin',
+    'xxi',
+  ])('takes %p, which only looks close', (text) => {
+    expect(isUsable(text)).toBe(true);
+  });
+
   it.each(['mother-fucker', 'blow-job', 'hand-job', 'butt-hole', 'ass-hole', "mind'fuck", 'shit-head'])(
     'refuses %p, joined or split at its punctuation',
     (text) => {
