@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadArchive } from './archive.js';
+import { parseLabelMapping } from './files.js';
 import { measureRule } from './measure-rule.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -24,11 +25,9 @@ async function main(): Promise<void> {
     throw new Error('--dump <path-to-mysqldump.sql.gz> is required');
   }
 
-  const listed = readFileSync(join(HERE, 'label-mapping.tsv'), 'utf8')
-    .split('\n')
-    .slice(1)
-    .filter((line) => line !== '')
-    .map((line) => Number(line.split('\t')[0]));
+  const listed = parseLabelMapping(readFileSync(join(HERE, 'label-mapping.tsv'), 'utf8')).map(
+    (row) => row.legacyReleaseId
+  );
 
   const { records, evidence } = await loadArchive(dump, new Set(listed));
   const { found, passed, failed } = measureRule(listed, records, evidence);
