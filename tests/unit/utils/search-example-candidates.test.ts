@@ -124,6 +124,20 @@ describe('isUsable', () => {
     expect(isUsable(text)).toBe(true);
   });
 
+  it.each(
+    [
+      ['the space negros', 'motherfu', 'superpowerpusssy', 'pussssy'],
+      ['porch monkeys', 'jungle bunnies', 'half breeds', 'halfbreeds', 'nutsacks', 'nut sacks'],
+      ['gang banger', 'gang bangers', 'gangbanger', 'jacked off', 'jacks off', 'phuk', 'phukk'],
+      ['a hard on', 'My Hard On'],
+      // Listed once, as a two-word term or by the stem.
+      ['ballsack', 'chinaman', 'deepthroat', 'halfbreed', 'nutsack', 'raghead', 'ragheads', 'towelhead'],
+      ['towelheads', 'shitass', 'shitasses'],
+    ].flat()
+  )('refuses %p', (text) => {
+    expect(isUsable(text)).toBe(false);
+  });
+
   it.each(['mother-fucker', 'blow-job', 'hand-job', 'butt-hole', 'ass-hole', "mind'fuck", 'shit-head'])(
     'refuses %p, joined or split at its punctuation',
     (text) => {
