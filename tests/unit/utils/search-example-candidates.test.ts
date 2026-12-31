@@ -70,6 +70,8 @@ describe('isUsable', () => {
       ['erotica', 'orgy', 'orgies', 'nipples', 'stripper', 'prostitute', 'pimps', 'pimping', 'mofo', 'bugger'],
       ['badasses', 'dumbasses', 'jackasses', 'bitching', 'pissing', 'wanked', 'boobs', 'turds', 'scumbags'],
       ['ejaculates', 'fisting', 'dry humping', 'minge'],
+      // A spared phrase spares only itself.
+      ['negro', 'helado negro shit', 'negro gallo'],
     ].flat()
   )('refuses %p', (text) => {
     expect(isUsable(text)).toBe(false);
