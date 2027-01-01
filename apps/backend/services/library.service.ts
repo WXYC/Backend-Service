@@ -365,6 +365,16 @@ export interface Rotation {
   rotation_bin: RotationBin;
   rotation_kill_date: string | null;
   plays: number | null;
+  // BS#4019: `library.artwork_url`, null for unlinked rows, releases without
+  // cached artwork, or MD-flagged `discogs_unavailable` releases (withheld so
+  // no consumer renders an untrusted Discogs cover).
+  artwork_url: string | null;
+  // BS#4019 / BS#1908: camelCase wire projection matching FlowsheetV2TrackEntry
+  // (`withDiscogsUnavailableCamelCase` convention). Absent on unlinked rows
+  // (where the LEFT JOIN to `library` misses); `discogsUnavailableNote` is
+  // emitted independently when non-null.
+  discogsUnavailable?: boolean;
+  discogsUnavailableNote?: string | null;
   // Nullable (unlike AlbumSearchResult/BinLibraryDetails/AlbumInfoResponse,
   // all of which guarantee a real library row): a library-unlinked rotation
   // row has no library row at all, hence no legacy id (BS#2128).
@@ -392,9 +402,18 @@ export interface Rotation {
  * artist/album/label snapshot fields and have NULL ancillary metadata
  * (`code_letters`, `genre_name`, `format_name`, identity ids).
  */
-type RotationRow = Omit<Rotation, 'reconciled_identity' | 'card' | 'urls'> &
+type RotationDiscogsUnavailableSource = {
+  discogs_unavailable: boolean | null;
+  discogs_unavailable_note: string | null;
+};
+
+type RotationRow = Omit<
+  Rotation,
+  'reconciled_identity' | 'card' | 'urls' | 'discogsUnavailable' | 'discogsUnavailableNote'
+> &
   ReconciledIdentitySource &
-  RotationCardSource;
+  RotationCardSource &
+  RotationDiscogsUnavailableSource;
 
 /**
  * Batch-load `rotation_urls` for a set of rotation ids, grouped by
@@ -518,6 +537,9 @@ export const getRotationFromDB = async (status: RotationStatus = 'active'): Prom
       ${rotation.rotation_bin} AS rotation_bin,
       ${rotation.kill_date} AS rotation_kill_date,
       ${library.plays} AS plays,
+      ${library.artwork_url} AS artwork_url,
+      ${library.discogs_unavailable} AS discogs_unavailable,
+      ${library.discogs_unavailable_note} AS discogs_unavailable_note,
       ${library.legacy_release_id} AS legacy_release_id,
       ${artists.discogs_artist_id} AS discogs_artist_id,
       ${artists.musicbrainz_artist_id} AS musicbrainz_artist_id,
@@ -565,8 +587,15 @@ export const getRotationFromDB = async (status: RotationStatus = 'active'): Prom
   const urlsByRotationId = await fetchRotationUrlsByRotationId(rows.map((row) => row.rotation_id));
 
   return rows.map((row) => {
-    const withCard = withRotationCard(serializeReconciledIdentity(row));
-    return { ...withCard, urls: urlsByRotationId.get(row.rotation_id) ?? [] };
+    const { discogs_unavailable, discogs_unavailable_note, artwork_url, ...rest } = row;
+    const withCard = withRotationCard(serializeReconciledIdentity(rest));
+    return {
+      ...withCard,
+      artwork_url: discogs_unavailable === true ? null : artwork_url,
+      ...(discogs_unavailable != null ? { discogsUnavailable: discogs_unavailable } : {}),
+      ...(discogs_unavailable_note != null ? { discogsUnavailableNote: discogs_unavailable_note } : {}),
+      urls: urlsByRotationId.get(row.rotation_id) ?? [],
+    };
   });
 };
 

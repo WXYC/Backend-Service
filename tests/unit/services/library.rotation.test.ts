@@ -58,6 +58,9 @@ type RawRotationRow = {
   rotation_bin: 'S' | 'L' | 'M' | 'H';
   rotation_kill_date: string | null;
   plays: number | null;
+  artwork_url: string | null;
+  discogs_unavailable: boolean | null;
+  discogs_unavailable_note: string | null;
   discogs_artist_id: number | null;
   musicbrainz_artist_id: string | null;
   wikidata_qid: string | null;
@@ -90,6 +93,9 @@ function joinedRow(overrides: Partial<RawRotationRow> = {}): RawRotationRow {
     rotation_bin: 'H',
     rotation_kill_date: null,
     plays: 5,
+    artwork_url: null,
+    discogs_unavailable: false,
+    discogs_unavailable_note: null,
     discogs_artist_id: null,
     musicbrainz_artist_id: null,
     wikidata_qid: null,
@@ -131,6 +137,9 @@ function orphanRow(overrides: Partial<RawRotationRow> = {}): RawRotationRow {
     rotation_bin: 'L',
     rotation_kill_date: null,
     plays: null, // library.plays
+    artwork_url: null, // library.artwork_url
+    discogs_unavailable: null, // library.discogs_unavailable
+    discogs_unavailable_note: null, // library.discogs_unavailable_note
     discogs_artist_id: null,
     musicbrainz_artist_id: null,
     wikidata_qid: null,
@@ -389,7 +398,10 @@ describe('library.service / getRotationFromDB', () => {
     it.each([
       ['genre_id', 'library.genre_id'],
       ['code_volume_letters', 'library.code_volume_letters'],
-    ])('projects %s from %s (BS#2917)', async (alias, source) => {
+      ['artwork_url', 'library.artwork_url'],
+      ['discogs_unavailable', 'library.discogs_unavailable'],
+      ['discogs_unavailable_note', 'library.discogs_unavailable_note'],
+    ])('projects %s from %s (BS#2917 / BS#4019)', async (alias, source) => {
       db.execute.mockResolvedValueOnce([]);
 
       await getRotationFromDB();
@@ -497,6 +509,96 @@ describe('library.service / getRotationFromDB', () => {
       await getRotationFromDB();
 
       expect(db.execute).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('artwork_url and discogs_unavailable gating (BS#4019)', () => {
+    const mockExecute = db.execute as unknown as jest.Mock<() => Promise<unknown>>;
+
+    it.each(['active', 'killed', 'all'] as const)('selects library.artwork_url for status=%s', async (status) => {
+      mockExecute.mockResolvedValueOnce([]);
+
+      await getRotationFromDB(status);
+
+      const stringified = JSON.stringify(db.execute.mock.calls[0][0]);
+      expect(stringified).toContain('library.artwork_url');
+      expect(stringified).toContain(' AS artwork_url,');
+    });
+
+    it('returns artwork_url and camelCase discogsUnavailable for catalogued rows with cached art', async () => {
+      const row = joinedRow({
+        rotation_id: 401,
+        artwork_url: 'https://i.discogs.com/example-cover.jpg',
+        discogs_unavailable: false,
+        discogs_unavailable_note: null,
+      });
+      mockExecute.mockResolvedValueOnce([row]);
+      mockExecute.mockResolvedValueOnce([]);
+
+      const [result] = await getRotationFromDB();
+
+      expect(result.artwork_url).toBe('https://i.discogs.com/example-cover.jpg');
+      expect(result.discogsUnavailable).toBe(false);
+      expect(result).not.toHaveProperty('discogsUnavailableNote');
+      expect(result).not.toHaveProperty('discogs_unavailable');
+      expect(result).not.toHaveProperty('discogs_unavailable_note');
+    });
+
+    it('returns artwork_url: null for catalogued rows without cached art', async () => {
+      const row = joinedRow({
+        rotation_id: 402,
+        artwork_url: null,
+        discogs_unavailable: false,
+      });
+      mockExecute.mockResolvedValueOnce([row]);
+      mockExecute.mockResolvedValueOnce([]);
+
+      const [result] = await getRotationFromDB();
+
+      expect(result.artwork_url).toBeNull();
+      expect(result.discogsUnavailable).toBe(false);
+    });
+
+    it('returns artwork_url: null and omits discogsUnavailable for unlinked rotation rows', async () => {
+      const row = orphanRow({ rotation_id: 403 });
+      mockExecute.mockResolvedValueOnce([row]);
+      mockExecute.mockResolvedValueOnce([]);
+
+      const [result] = await getRotationFromDB();
+
+      expect(result.id).toBeNull();
+      expect(result.artwork_url).toBeNull();
+      expect(result).not.toHaveProperty('discogsUnavailable');
+      expect(result).not.toHaveProperty('discogsUnavailableNote');
+      expect(result).not.toHaveProperty('discogs_unavailable');
+      expect(result).not.toHaveProperty('discogs_unavailable_note');
+    });
+
+    it('withholds artwork_url when discogs_unavailable is true and surfaces discogsUnavailable + note', async () => {
+      const flaggedWithNote = joinedRow({
+        rotation_id: 404,
+        artwork_url: 'https://i.discogs.com/wrong-match.jpg',
+        discogs_unavailable: true,
+        discogs_unavailable_note: 'Self-released promo CDr',
+      });
+      const flaggedWithoutNote = joinedRow({
+        rotation_id: 405,
+        artwork_url: 'https://i.discogs.com/another-wrong-match.jpg',
+        discogs_unavailable: true,
+        discogs_unavailable_note: null,
+      });
+      mockExecute.mockResolvedValueOnce([flaggedWithNote, flaggedWithoutNote]);
+      mockExecute.mockResolvedValueOnce([]);
+
+      const [withNote, withoutNote] = await getRotationFromDB();
+
+      expect(withNote.artwork_url).toBeNull();
+      expect(withNote.discogsUnavailable).toBe(true);
+      expect(withNote.discogsUnavailableNote).toBe('Self-released promo CDr');
+
+      expect(withoutNote.artwork_url).toBeNull();
+      expect(withoutNote.discogsUnavailable).toBe(true);
+      expect(withoutNote).not.toHaveProperty('discogsUnavailableNote');
     });
   });
 });
