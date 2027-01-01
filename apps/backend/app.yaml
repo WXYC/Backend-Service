@@ -1421,6 +1421,26 @@ components:
           nullable: true
         plays:
           type: integer
+        artwork_url:
+          type: string
+          nullable: true
+          description: >-
+            BS#4019. `library.artwork_url`. Null for unlinked rotation rows,
+            releases without cached artwork, or MD-flagged `discogs_unavailable`
+            releases (withheld so no consumer renders untrusted Discogs artwork).
+        discogsUnavailable:
+          type: boolean
+          description: >-
+            BS#4019. MD-set "Not on Discogs" flag from `library.discogs_unavailable`
+            (camelCase, matching `Album.discogsUnavailable`). Absent on unlinked
+            rotation rows (`album_id IS NULL`).
+        discogsUnavailableNote:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: >-
+            BS#4019. Optional MD note from `library.discogs_unavailable_note`,
+            emitted when non-null.
 
     RestoreSlotConflicts:
       type: array

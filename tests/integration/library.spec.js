@@ -609,6 +609,81 @@ describe('Library Rotation', () => {
       expect(orphan).toMatchObject({ id: null, genre_id: null, code_volume_letters: null });
     });
 
+    test('returns library.artwork_url, null for unlinked rows, and withholds artwork when discogs_unavailable is true (BS#4019)', async () => {
+      const sql = getTestDb();
+      const [original] = await sql`
+        SELECT artwork_url, discogs_unavailable, discogs_unavailable_note
+        FROM ${sql(SCHEMA)}.library
+        WHERE id = 7000
+      `;
+      const testArtworkUrl = 'https://i.discogs.com/bs4019-rotation-cover.jpg';
+      const testNote = 'Promo CDr not on Discogs (BS#4019)';
+
+      try {
+        // 1. Catalogued row with cached artwork_url
+        await sql`
+          UPDATE ${sql(SCHEMA)}.library
+          SET artwork_url = ${testArtworkUrl},
+              discogs_unavailable = false,
+              discogs_unavailable_note = NULL
+          WHERE id = 7000
+        `;
+
+        for (const query of [{}, { status: 'all' }]) {
+          const res = await auth.get('/library/rotation').query(query).expect(200);
+          const linked = res.body.find((r) => r.id === 7000 && r.rotation_bin === 'H');
+          expect(linked).toMatchObject({
+            artwork_url: testArtworkUrl,
+            discogsUnavailable: false,
+          });
+          expect(linked).not.toHaveProperty('discogsUnavailableNote');
+          expect(linked).not.toHaveProperty('discogs_unavailable');
+
+          // Unlinked row has artwork_url: null and omits discogsUnavailable.
+          const orphan = res.body.find((r) => r.artist_name === 'Shape Fixture Orphan One');
+          expect(orphan).toMatchObject({ id: null, artwork_url: null });
+          expect(orphan).not.toHaveProperty('discogsUnavailable');
+        }
+
+        // 2. Catalogued row without artwork_url
+        await sql`
+          UPDATE ${sql(SCHEMA)}.library
+          SET artwork_url = NULL
+          WHERE id = 7000
+        `;
+        const noArtRes = await auth.get('/library/rotation').expect(200);
+        const noArtLinked = noArtRes.body.find((r) => r.id === 7000 && r.rotation_bin === 'H');
+        expect(noArtLinked).toMatchObject({
+          artwork_url: null,
+          discogsUnavailable: false,
+        });
+
+        // 3. MD-flagged discogs_unavailable row withholds artwork_url even if cached
+        await sql`
+          UPDATE ${sql(SCHEMA)}.library
+          SET artwork_url = ${testArtworkUrl},
+              discogs_unavailable = true,
+              discogs_unavailable_note = ${testNote}
+          WHERE id = 7000
+        `;
+        const flaggedRes = await auth.get('/library/rotation').expect(200);
+        const flaggedLinked = flaggedRes.body.find((r) => r.id === 7000 && r.rotation_bin === 'H');
+        expect(flaggedLinked).toMatchObject({
+          artwork_url: null,
+          discogsUnavailable: true,
+          discogsUnavailableNote: testNote,
+        });
+      } finally {
+        await sql`
+          UPDATE ${sql(SCHEMA)}.library
+          SET artwork_url = ${original.artwork_url},
+              discogs_unavailable = ${original.discogs_unavailable},
+              discogs_unavailable_note = ${original.discogs_unavailable_note}
+          WHERE id = 7000
+        `;
+      }
+    });
+
     test('collapses NULL-album rows sharing (artist, album, rotation_bin) to one (#862)', async () => {
       // The shape fixture seeds two NULL-album_id rotation rows (ids
       // 7007 and 7015) with identical artist/album/bin. The pre-#862
