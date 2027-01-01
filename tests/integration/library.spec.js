@@ -2028,7 +2028,11 @@ describe('Library Rotation', () => {
         'rotation_id',
         'rotation_kill_date',
       ];
-      expect(Object.keys(row).sort()).toEqual([...pre2473Keys, 'card', 'urls'].sort());
+      // BS#4019 added `artwork_url` and `discogsUnavailable` (when linked to a
+      // library row; `discogsUnavailableNote` is omitted when null).
+      expect(Object.keys(row).sort()).toEqual(
+        [...pre2473Keys, 'card', 'urls', 'artwork_url', 'discogsUnavailable'].sort()
+      );
     });
 
     test('urls round-trip on the catalogued write arm', async () => {
